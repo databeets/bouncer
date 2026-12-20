@@ -1,0 +1,21 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "bouncer"
+version = "0.1.0"
+description = "Local capability-enforcing MCP gateway for AI coding agents."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [
+    { name = "Dmitry Kachaev", email = "dmitry.kachaev@gmail.com" },
+]
+dependencies = []
+
+[project.scripts]
+bouncer = "bouncer.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/bouncer"]

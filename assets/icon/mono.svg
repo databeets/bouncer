@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36" width="36" height="36">
+  <title>Bouncer menubar template — Option 3 Slightly Open Door</title>
+  <!-- Door frame (open gap on right) -->
+  <path fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" d="M8 31.5 L8 4.5 L28 4.5 L28 31.5"/>
+  <!-- Slightly ajar solid door leaf with round doorknob cutout (evenodd) -->
+  <path fill="currentColor" fill-rule="evenodd" d="M8.5 5 L22.5 7.6 L22.5 29.8 L8.5 31.5 Z M18.2 16.5 A2.3 2.3 0 1 0 18.2 21.1 A2.3 2.3 0 1 0 18.2 16.5 Z"/>
+  <!-- Crisp threshold -->
+  <line x1="5" y1="31.5" x2="31" y2="31.5" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/>
+</svg>

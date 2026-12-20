@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <title>Bouncer app icon — Option 3 Slightly Open Door (Dark)</title>
+  <!-- Exact Kaban dark squircle frame -->
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="#1B1E24"/>
+
+  <!-- Doorway opening with warm golden light spilling through the ajar gap -->
+  <rect x="292" y="218" width="440" height="588" rx="22" fill="#F7CD3E"/>
+  <rect x="292" y="218" width="440" height="588" rx="22" fill="none" stroke="#535F76" stroke-width="22" stroke-linejoin="round"/>
+
+  <!-- Slightly ajar dark-slate door leaf -->
+  <path d="M304 224 L616 266 L616 764 L304 796 Z" fill="#252B36"/>
+  <path d="M330 254 L590 288 L590 742 L330 768 Z" fill="#303847"/>
+  <!-- Door edge thickness -->
+  <path d="M616 266 L638 269 L638 761 L616 764 Z" fill="#4B566C"/>
+
+  <!-- Round glowing gold doorknob -->
+  <circle cx="548" cy="526" r="46" fill="#F7CD3E" stroke="#1B1E24" stroke-width="12"/>
+  <circle cx="536" cy="514" r="11" fill="#FFF3B8" opacity="0.9"/>
+
+  <!-- Floor threshold -->
+  <rect x="244" y="794" width="536" height="24" rx="12" fill="#535F76"/>
+</svg>
