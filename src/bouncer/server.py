@@ -2,12 +2,12 @@
 
 Single credential chokepoint sitting between untrusted/ephemeral agent runs
 (or local coding agents) and upstream MCP servers:
-- Admin control plane (Unix socket IPC OR loopback-only + Bearer admin secret / UI session token):
+- Admin control plane (Unix socket IPC OR loopback-only + Bearer UI session token):
   - GET    /                                   (Web UI SPA shell when enable_ui=True)
   - GET    /login?code=...                     (302 redirect to /#code=... when enable_ui=True)
-  - POST   /admin/ui/login-code                (Unix socket / Bearer admin only: mint 60s single-use code)
+  - POST   /admin/ui/login-code                (Unix socket only: mint 60s single-use code)
   - POST   /admin/session/exchange             (same-origin: consume 60s code -> 12h Bearer session token)
-  - POST   /admin/logout                       (invalidate current UI session token)
+  - POST   /admin/logout                       (invalidate current or ?all=1 UI session tokens)
   - GET    /admin/oauth-flash/<flash_id>       (single-use server-side OAuth callback status)
   - POST   /admin/reload                       (live reload bouncer.toml without dropping credentials)
   - POST   /admin/grants
@@ -15,15 +15,16 @@ Single credential chokepoint sitting between untrusted/ephemeral agent runs
   - PATCH  /admin/grants/<grant_id_or_name>
   - POST   /admin/grants/<grant_id_or_name>/rotate
   - DELETE /admin/grants/<grant_id_or_name>
-  - POST   /admin/providers                    (dynamic provider registration: http or stdio)
-  - DELETE /admin/providers/<provider>         (dynamic provider removal)
+  - POST   /admin/providers                    (dynamic provider registration; stdio/secrets Unix socket only)
+  - GET    /admin/providers/<provider>/tools   (lazy cached tool list for a provider)
+  - DELETE /admin/providers/<provider>         (dynamic provider removal; always deletes credentials)
   - POST   /admin/providers/<provider>/oauth/start
   - POST   /admin/providers/<provider>/refresh
   - POST   /admin/providers/<provider>/reload
-  - POST   /admin/providers/<provider>/credentials (Unix socket / Bearer admin only)
+  - POST   /admin/providers/<provider>/credentials (Unix socket only)
   - GET    /admin/audit
   - GET    /admin/health
-  - GET    /admin/overview
+  - GET    /admin/overview                     (?include_tools=1 to include tools_detail)
 - Browser OAuth callback (loopback-only, state + RFC 9207 iss verified):
   - GET    /oauth/callback
 - Agent data plane (Bearer capability token OR URL-slug grant pairing):
@@ -39,9 +40,9 @@ Pure Python stdlib; zero external dependencies.
 
 from __future__ import annotations
 
-import base64
 import concurrent.futures
 import contextlib
+import copy
 import hashlib
 import hmac
 import html as html_lib
@@ -60,29 +61,28 @@ import stat
 import sys
 import threading
 import time
-import urllib.request
 from collections import deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, TextIO
-from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from . import ui as _ui
-from .audit_store import AuditStore
+from .audit_store import AuditStore, escape_log_field
 from .config import (
     ProviderEntry,
-    is_loopback_url,
+    default_refresh_lock_path,
     load_config,
+    safe_url_for_display,
     save_config,
     validate_auth_header,
     validate_auth_scheme,
-    validate_discovered_url,
+    validate_stdio_secret_env_name,
 )
 from .grants_store import GrantStore, PersistentGrantRecord, sanitize_client_label
 from .oauth import (
-    DEFAULT_USER_AGENT,
     OAuthError,
     OAuthLoginRequiredError,
     OAuthStoreError,
@@ -90,9 +90,10 @@ from .oauth import (
     OAuthTokenRecord,
     OAuthTokenStore,
     PendingOAuthFlow,
-    _urlopen as _oauth_urlopen,
     complete_oauth_flow,
+    cross_process_lock,
     refresh_token_ex as oauth_refresh_token_ex,
+    revoke_oauth_token,
     sanitize_secret_text,
     start_oauth_flow,
 )
@@ -101,26 +102,26 @@ from .policy import (
     PolicyRule,
     ProviderPolicy,
     classify_tool,
+    effective_mode_summary,
     evaluate_tool_policy,
+    lint_policy_rules,
     make_exposed_name,
     resolve_effective_mode,
     split_exposed_name,
     tool_matches_allowlist,
 )
 from .protocol import (
-    DEFAULT_PROTOCOL_VERSION,
+    DEFAULT_MAX_JSON_DEPTH,
     ERR_INTERNAL,
     ERR_INVALID_PARAMS,
     ERR_INVALID_REQUEST,
     ERR_METHOD_NOT_FOUND,
-    ERR_NEEDS_AUTH,
     ERR_PARSE,
-    ERR_TOOL_DENIED,
     ERR_UNAUTHORIZED,
     ERR_UPSTREAM,
     MAX_BODY_BYTES,
+    check_json_depth,
     extract_bearer_token,
-    http_form_post,
     is_loopback_ip,
     jsonrpc_error,
     jsonrpc_result,
@@ -139,7 +140,7 @@ from .upstream import (
     UpstreamUnauthorizedError,
 )
 
-BOUNCER_VERSION = "0.1.1"
+BOUNCER_VERSION = "0.1.2"
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_NEGOTIATED_PROTOCOL_VERSION = "2025-11-25"
 
@@ -156,12 +157,25 @@ _MAX_RECENT_SECRETS = 512
 _GRANT_EXPIRY_GRACE_S = 60.0
 _GRANT_PRUNE_THRESHOLD = 512
 _GRANT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_STRICT_CONTENT_LENGTH_RE = re.compile(r"[0-9]+")
+_RFC9110_HEADER_NAME_RE = re.compile(rb"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 _SAVE_RETRY_BACKOFFS = (2.0, 5.0, 15.0, 60.0)
 _DISCOVERY_BACKOFF_SCHEDULE = (5.0, 15.0, 60.0)
 _UNKNOWN_TOOL_CACHE_TTL_S = 15.0
 _LAST_SEEN_DEBOUNCE_S = 30.0
 _HEADER_READ_DEADLINE_S = 5.0
 _KEEPALIVE_TIMEOUT_S = 10.0
+_BODY_READ_DEADLINE_S = 10.0
+_MAX_SSE_PER_GRANT = 2
+_MAX_SSE_TOTAL = 16
+_TOOLS_LIST_BUDGET_S = 1.0
+_AUDIT_DEFAULT_LIMIT = 200
+_AUDIT_MAX_LIMIT = 2000
+_MAX_TOOL_NAME_LEN = 128
+_MAX_SCHEMA_DEPTH = 64
+_STDIO_FORBIDDEN_BROWSER_KEYS = frozenset({"command", "args", "env", "cwd", "secret_env"})
+_REVOKE_TIMEOUT_S = 5.0
+_REFRESH_LOCK_TIMEOUT_S = 15.0
 
 # Kept as an empty set for compatibility; per-provider policy replaces global demo names (S2/D2).
 DEFAULT_WRITE_TOOLS: frozenset[str] = frozenset()
@@ -203,11 +217,18 @@ class ProviderOAuthCallbackError(OAuthError):
         self.provider = provider
 
 
+class ProviderExistsError(ValueError):
+    """Raised when adding a provider whose name already exists (HTTP 409, T2)."""
+
+
+class SavePendingError(OAuthError):
+    """Raised when reloading credentials while a rotated token save is pending (HTTP 409, T13)."""
+
+
 @dataclass(frozen=True)
 class ProviderConfig:
     name: str
     mcp_url: str = ""
-    token_url: str = ""
     reauth_url: str = ""
     client_id: str | None = None
     expiring_soon_seconds: int = 3600
@@ -229,8 +250,52 @@ class ProviderConfig:
     command: str | None = None
     args: tuple[str, ...] = ()
     env: dict[str, str] = field(default_factory=dict)
+    secret_env: dict[str, str] = field(default_factory=dict)
     cwd: str | None = None
     revocation_endpoint: str | None = None
+
+    @classmethod
+    def from_entry(
+        cls,
+        entry: ProviderEntry,
+        *,
+        token_store: OAuthTokenStore | None = None,
+        store_account: str | None = None,
+        existing: ProviderConfig | None = None,
+    ) -> ProviderConfig:
+        """Build a runtime `ProviderConfig` from a validated `ProviderEntry` (T33)."""
+        return cls(
+            name=entry.name,
+            mcp_url=entry.url,
+            reauth_url=existing.reauth_url if existing is not None else "",
+            client_id=entry.client_id,
+            expiring_soon_seconds=existing.expiring_soon_seconds if existing is not None else 3600,
+            token_store=existing.token_store if existing is not None else token_store,
+            store_account=(
+                existing.store_account
+                if existing is not None
+                else (store_account if store_account is not None else entry.name)
+            ),
+            extra_headers=dict(existing.extra_headers) if existing is not None else {},
+            auth_mode=entry.auth,
+            scope=entry.scope,
+            resource=entry.resource,
+            auth_header=entry.auth_header,
+            auth_scheme=entry.auth_scheme,
+            read_tools=tuple(entry.read_tools),
+            write_tools=tuple(entry.write_tools),
+            trust_annotations=entry.trust_annotations,
+            name_heuristic=entry.name_heuristic,
+            allow_unverified_pkce=entry.allow_unverified_pkce,
+            allow_missing_iss=entry.allow_missing_iss,
+            transport=entry.transport,
+            command=entry.command,
+            args=tuple(entry.args),
+            env=dict(entry.env),
+            secret_env=dict(getattr(entry, "secret_env", {}) or {}),
+            cwd=entry.cwd,
+            revocation_endpoint=existing.revocation_endpoint if existing is not None else None,
+        )
 
 
 @dataclass
@@ -245,6 +310,7 @@ class CredentialState:
     oauth_record: OAuthTokenRecord | None = None
     save_pending: bool = False
     save_error: str | None = None
+    tombstone: int = 0
 
 
 @dataclass
@@ -325,23 +391,91 @@ def _is_allowed_loopback_origin(
     return hostname in _LOOPBACK_HOSTS and port == bound_port
 
 
-def _is_loopback_origin(origin_header: str) -> bool:
-    """Verify an Origin header on /mcp targets a loopback host (any port, http/https)."""
-    if not origin_header or origin_header == "null":
+def _normalize_url_binding(url: str) -> str:
+    """Normalize a URL to lowercase scheme/host, normalized port, stripped trailing slash, no query/fragment (T2)."""
+    if not isinstance(url, str):
+        return ""
+    raw = url.strip()
+    if not raw:
+        return ""
+    try:
+        parts = urlsplit(raw)
+        port = parts.port
+    except ValueError:
+        return ""
+    scheme = parts.scheme.lower()
+    hostname = (parts.hostname or "").lower()
+    if not scheme or not hostname:
+        return ""
+    if (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
+        port = None
+    host_fmt = f"[{hostname}]" if ":" in hostname and not hostname.startswith("[") else hostname
+    netloc = f"{host_fmt}:{port}" if port is not None else host_fmt
+    path = (parts.path or "").rstrip("/")
+    return f"{scheme}://{netloc}{path}"
+
+
+def _credential_matches_provider(pcfg: ProviderConfig, record: OAuthTokenRecord) -> bool:
+    """Verify stored credential's `mcp_url` and `resource` match `pcfg.mcp_url` (T2)."""
+    rec_mcp = (record.mcp_url or "").strip()
+    rec_res = (record.resource or "").strip()
+    if pcfg.transport == "stdio":
+        if not rec_mcp and not rec_res:
+            return True
+        if not pcfg.mcp_url.strip():
+            return False
+        expected = _normalize_url_binding(pcfg.mcp_url)
+        if not expected:
+            return False
+        if rec_mcp and _normalize_url_binding(rec_mcp) != expected:
+            return False
+        if rec_res and _normalize_url_binding(rec_res) != expected:
+            return False
+        return True
+
+    expected = _normalize_url_binding(pcfg.mcp_url)
+    if not expected:
         return False
-    if any(ch.isspace() or ord(ch) < 32 for ch in origin_header):
+    if rec_mcp and _normalize_url_binding(rec_mcp) != expected:
+        return False
+    if rec_res and _normalize_url_binding(rec_res) != expected:
+        return False
+    return True
+
+
+def _validate_tool_name(name: Any) -> bool:
+    """Validate upstream MCP tool name: non-empty str, <=128 chars, no ASCII/C1 control chars (T28)."""
+    if not isinstance(name, str) or not (1 <= len(name) <= _MAX_TOOL_NAME_LEN):
+        return False
+    return not any(ord(ch) < 32 or (127 <= ord(ch) <= 159) for ch in name)
+
+
+def _is_valid_jsonrpc_id(value: Any) -> bool:
+    """Return True iff `value` is a valid JSON-RPC 2.0 id (str, int, or None; never bool/float/dict/list)."""
+    if value is None:
+        return True
+    if isinstance(value, bool):
+        return False
+    return isinstance(value, (str, int))
+
+
+def _is_socket_closed(sock: socket.socket) -> bool:
+    """Best-effort immediate EOF check for plain TCP SSE client sockets (T15)."""
+    if isinstance(sock, ssl.SSLSocket):
         return False
     try:
-        parsed = urlsplit(origin_header)
-        _ = parsed.port
-    except ValueError:
+        rlist, _, _ = select.select([sock], [], [], 0.0)
+    except (OSError, ValueError):
+        return True
+    if not rlist:
         return False
-    if parsed.scheme.lower() not in ("http", "https"):
+    try:
+        data = sock.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+        return len(data) == 0
+    except BlockingIOError:
         return False
-    if parsed.username or parsed.password or parsed.path or parsed.query or parsed.fragment:
-        return False
-    hostname = (parsed.hostname or "").lower()
-    return hostname in _LOOPBACK_HOSTS
+    except OSError:
+        return True
 
 
 def _validate_grant_name(name: str | None) -> str | None:
@@ -578,7 +712,13 @@ class Grant:
             last_seen_client=sanitize_client_label(rec.last_seen_client),
         )
 
-    def public_view(self, *, now: float | None = None, base_url: str | None = None) -> dict[str, Any]:
+    def public_view(
+        self,
+        *,
+        now: float | None = None,
+        base_url: str | None = None,
+        known_tools: Sequence[str] = (),
+    ) -> dict[str, Any]:
         current = time.time() if now is None else now
         expires_in = (
             None if self.expires_at is None else max(0.0, round(self.expires_at - current, 1))
@@ -597,6 +737,12 @@ class Grant:
             "allowed_providers": list(self.allowed_providers),
             "policy_rules": [r.to_dict() for r in self.policy_rules],
             "mode": self.mode,
+            "effective_mode": effective_mode_summary(self.mode, self.policy_rules),
+            "policy_warnings": lint_policy_rules(
+                self.policy_rules,
+                allowed_tools=self.allowed_tools,
+                known_tools=known_tools,
+            ),
             "created_at": self.created_at,
             "expires_at": self.expires_at,
             "expires_in_seconds": expires_in,
@@ -655,12 +801,14 @@ class BouncerCore:
         max_audit_entries: int = 2000,
         audit_dir: Path | str | None = None,
         audit_retention_days: int = 30,
+        socket_path: Path | str | None = None,
+        refresh_lock_path: Path | str | None = None,
+        tools_list_budget_s: float = _TOOLS_LIST_BUDGET_S,
     ) -> None:
-        resolved_admin_secret = self._resolve_admin_secret(admin_secret, token_store)
-        if not resolved_admin_secret or len(resolved_admin_secret) < 16:
-            raise ValueError("admin_secret must be at least 16 characters")
-        self._admin_secret = resolved_admin_secret
-        self._admin_secret_hash = _hash_token(resolved_admin_secret)
+        # T24 (F2): TCP _admin bearer auth is removed; keep admin_secret optional only for redaction compatibility.
+        self._admin_secret: str | None = (
+            admin_secret if isinstance(admin_secret, str) and admin_secret else None
+        )
         self._providers: dict[str, ProviderConfig] = {p.name: p for p in (providers or [])}
         self._write_tools_override = write_tools_override
         self._upstream_timeout_s = upstream_timeout_s
@@ -673,10 +821,23 @@ class BouncerCore:
         self._allow_dynamic_providers = bool(allow_dynamic_providers)
         self._default_owner = default_owner.strip() or "local"
         self._tool_cache_ttl_s = max(0.0, float(tool_cache_ttl_s))
+        self._tools_list_budget_s = max(0.05, float(tools_list_budget_s))
         self._max_audit_entries = max(1, int(max_audit_entries))
+        self._socket_path: Path | None = (
+            Path(socket_path).expanduser() if socket_path is not None and str(socket_path).strip() else None
+        )
+        self._refresh_lock_path: Path | None = self._resolve_refresh_lock_path(
+            token_store=token_store,
+            config_path=self._config_path,
+            audit_dir=audit_dir,
+            grants_store=grants_store,
+            socket_path=self._socket_path,
+            explicit=refresh_lock_path,
+        )
         self._upstream = UpstreamMcpClient(
             timeout_s=upstream_timeout_s,
             ssl_context=ssl_context,
+            client_version=BOUNCER_VERSION,
         )
 
         self._state_lock = threading.Lock()
@@ -687,30 +848,37 @@ class BouncerCore:
         self._grants_load_error: str | None = None
         self._last_seen_persisted: dict[str, tuple[float, str | None]] = {}
         self._credentials: dict[tuple[str, str], CredentialState] = {}
-        self._refresh_locks: dict[tuple[str, str], threading.Lock] = {}
-        self._provider_tools: dict[str, list[dict[str, Any]]] = {}
-        self._last_discovered_at: dict[str, float] = {}
-        self._discovery_errors: dict[str, str] = {}
-        self._discovery_needs_auth: dict[str, dict[str, Any]] = {}
-        self._discovery_locks: dict[str, threading.Lock] = {}
-        self._discovery_in_flight: set[str] = set()
-        self._discovery_failures: dict[str, int] = {}
-        self._discovery_backoff_until: dict[str, float] = {}
-        self._unknown_tool_cache: dict[tuple[str, str], float] = {}
-        self._unknown_tool_rediscover_after: dict[str, float] = {}
+        self._refresh_locks: dict[str, threading.Lock] = {}
+        self._credential_tombstones: dict[str, int] = {}
+        self._provider_tools: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        self._last_discovered_at: dict[tuple[str, str], float] = {}
+        self._discovery_errors: dict[tuple[str, str], str] = {}
+        self._discovery_needs_auth: dict[tuple[str, str], dict[str, Any]] = {}
+        self._discovery_locks: dict[tuple[str, str], threading.Lock] = {}
+        self._discovery_in_flight: set[tuple[str, str]] = set()
+        self._discovery_sync_events: dict[tuple[str, str], tuple[threading.Event, float]] = {}
+        self._discovery_failures: dict[tuple[str, str], int] = {}
+        self._discovery_backoff_until: dict[tuple[str, str], float] = {}
+        self._unknown_tool_cache: dict[tuple[str, str, str], float] = {}
+        self._unknown_tool_rediscover_after: dict[tuple[str, str], float] = {}
         self._discovery_pool = concurrent.futures.ThreadPoolExecutor(
-            max_workers=8,
+            max_workers=16,
             thread_name_prefix="bouncer-discover",
         )
-        self._tool_cache: dict[tuple[str, str], CachedTool] = {}
-        self._tool_cache_by_exposed: dict[str, CachedTool] = {}
+        self._tool_cache: dict[tuple[str, str, str], CachedTool] = {}
+        self._tool_cache_by_exposed: dict[tuple[str, str], CachedTool] = {}
         self._audit_store = AuditStore(
             audit_dir,
             retention_days=audit_retention_days,
             max_memory_entries=self._max_audit_entries,
         )
         self._recent_secrets: deque[str] = deque(maxlen=_MAX_RECENT_SECRETS)
-        self._known_secrets: set[str] = {resolved_admin_secret}
+        self._known_secrets: set[str] = set()
+        if self._admin_secret:
+            self._known_secrets.add(self._admin_secret)
+        self._active_stdio_secrets: dict[str, set[str]] = {}
+        for pcfg in self._providers.values():
+            self._register_provider_env_secrets_locked(pcfg)
         self._pending_oauth: dict[str, PendingOAuthFlow] = {}
         self._provider_client_secrets: dict[str, str] = {}
         self._provider_revocation_endpoints: dict[str, str] = {}
@@ -718,8 +886,9 @@ class BouncerCore:
         self._ui_sessions: dict[str, _AdminSessionEntry] = {}
         self._oauth_flashes: dict[str, _OAuthFlashEntry] = {}
         self._sse_subscribers: dict[str, set[queue.Queue[str | None]]] = {}
+        self._sse_meta: dict[queue.Queue[str | None], tuple[str, tuple[str, ...]]] = {}
         self._stdio_clients: dict[str, StdioMcpClient] = {}
-        self._inflight_stdio_requests: dict[Any, str] = {}
+        self._stdio_owner_keys: dict[str, str] = {}
 
         # R8: Background pending-save retry loop state
         self._save_retry_event = threading.Event()
@@ -729,24 +898,87 @@ class BouncerCore:
         self._shutdown_done = False
 
         if self._grants_store is not None:
-            loaded_grants = self._grants_store.load_all()
-            self._grants_load_error = getattr(self._grants_store, "load_error", None)
-            for rec in loaded_grants:
-                grant = Grant.from_persistent_record(rec)
-                self._grants_by_id[grant.grant_id] = grant
-                self._grant_id_by_hash[grant.token_hash] = grant.grant_id
+            # T5: Hold server-lifetime owner lock so offline CLI refuses concurrent writes.
+            self._grants_store.acquire_owner_lock(socket_path=self._socket_path)
+            try:
+                loaded_grants = self._grants_store.load_all()
+                self._grants_load_error = getattr(self._grants_store, "load_error", None)
+                for rec in loaded_grants:
+                    grant = Grant.from_persistent_record(rec)
+                    self._grants_by_id[grant.grant_id] = grant
+                    self._grant_id_by_hash[grant.token_hash] = grant.grant_id
+            except Exception:
+                with contextlib.suppress(Exception):
+                    self._grants_store.release_owner_lock()
+                raise
+
+    @staticmethod
+    def _resolve_refresh_lock_path(
+        *,
+        token_store: OAuthTokenStore | None,
+        config_path: Path | None,
+        audit_dir: Path | str | None,
+        grants_store: GrantStore | None,
+        socket_path: Path | str | None,
+        explicit: Path | str | None = None,
+    ) -> Path | None:
+        if explicit is not None and str(explicit).strip():
+            return Path(explicit).expanduser()
+        store_path = getattr(token_store, "path", None) if token_store is not None else None
+        if store_path is not None and str(store_path).strip():
+            return default_refresh_lock_path(base_dir=Path(store_path).expanduser().parent)
+        if config_path is not None:
+            return default_refresh_lock_path(base_dir=config_path.parent)
+        if socket_path is not None and str(socket_path).strip():
+            return default_refresh_lock_path(base_dir=Path(socket_path).expanduser().parent)
+        if grants_store is not None:
+            return default_refresh_lock_path(base_dir=grants_store.path.parent)
+        if audit_dir is not None and str(audit_dir).strip():
+            return default_refresh_lock_path(base_dir=Path(audit_dir).expanduser())
+        if token_store is not None and getattr(token_store, "backend_name", None) == "keychain":
+            return default_refresh_lock_path()
+        return None
+
+    def set_admin_socket_path(self, socket_path: Path | str | None) -> None:
+        """Record the active Unix admin socket path in the GrantStore owner lock (T5)."""
+        norm = (
+            Path(socket_path).expanduser()
+            if socket_path is not None and str(socket_path).strip()
+            else None
+        )
+        with self._state_lock:
+            self._socket_path = norm
+            if self._refresh_lock_path is None and norm is not None:
+                self._refresh_lock_path = default_refresh_lock_path(base_dir=norm.parent)
+        if self._grants_store is not None:
+            self._grants_store.acquire_owner_lock(socket_path=norm)
+
+    def _emit_warning(self, message: str) -> None:
+        stream = self._log_stream if self._log_stream is not None else sys.stderr
+        safe_msg = redact_secrets(message, self._secrets_snapshot())
+        with contextlib.suppress(OSError):
+            stream.write(f"[bouncer] warning: {escape_log_field(safe_msg, max_len=512)}\n")
+            stream.flush()
 
     def shutdown(self) -> None:
-        """Stop background retries, flush pending credential saves, close SSE & stdio upstreams."""
+        """Stop background retries, wait for refreshes, flush pending saves, close SSE/stdio, release owner lock."""
         with self._state_lock:
             if self._shutdown_done:
                 return
             self._shutdown_done = True
             retry_thread = self._save_retry_thread
+            lock_names = sorted(set(self._providers.keys()) | set(self._refresh_locks.keys()))
         self._save_retry_stop.set()
         self._save_retry_event.set()
         if retry_thread is not None and retry_thread is not threading.current_thread():
             retry_thread.join(timeout=2.0)
+
+        # T13: Wait for any in-flight refresh per provider before final pending-save flush.
+        wait_limit = min(max(self._upstream_timeout_s + 2.0, 2.0), _REFRESH_LOCK_TIMEOUT_S)
+        for pname in lock_names:
+            lock = self._get_refresh_lock(pname)
+            if lock.acquire(timeout=wait_limit):
+                lock.release()
 
         self.flush_pending_saves()
         self.close_all_sse_streams()
@@ -754,84 +986,122 @@ class BouncerCore:
         with self._state_lock:
             stdio_clients = list(self._stdio_clients.values())
             self._stdio_clients.clear()
-            self._inflight_stdio_requests.clear()
+            self._stdio_owner_keys.clear()
         for client in stdio_clients:
             with contextlib.suppress(Exception):
                 client.close()
 
         self._discovery_pool.shutdown(wait=False, cancel_futures=True)
+        if self._grants_store is not None:
+            with contextlib.suppress(Exception):
+                self._grants_store.release_owner_lock()
 
     # ------------------------------------------------------------------
-    # SSE subscriptions for notifications/tools/list_changed (P1)
+    # SSE subscriptions for notifications/tools/list_changed (P1/T15/T19)
     # ------------------------------------------------------------------
 
-    def subscribe_sse(self, grant_id: str) -> queue.Queue[str | None]:
+    def subscribe_sse(
+        self,
+        grant_id: str,
+        *,
+        allowed_providers: tuple[str, ...] = ("*",),
+    ) -> queue.Queue[str | None]:
         q: queue.Queue[str | None] = queue.Queue(maxsize=64)
         with self._sse_lock:
             self._sse_subscribers.setdefault(grant_id, set()).add(q)
+            self._sse_meta[q] = (grant_id, tuple(allowed_providers))
+        return q
+
+    def try_subscribe_sse(
+        self,
+        grant_id: str,
+        *,
+        allowed_providers: tuple[str, ...] = ("*",),
+        max_per_grant: int = _MAX_SSE_PER_GRANT,
+        max_total: int = _MAX_SSE_TOTAL,
+    ) -> queue.Queue[str | None] | None:
+        """Subscribe an SSE client only if per-grant and global stream caps permit (T15)."""
+        q: queue.Queue[str | None] = queue.Queue(maxsize=64)
+        with self._sse_lock:
+            total = sum(len(bucket) for bucket in self._sse_subscribers.values())
+            per_grant = len(self._sse_subscribers.get(grant_id, ()))
+            if per_grant >= max_per_grant or total >= max_total:
+                return None
+            self._sse_subscribers.setdefault(grant_id, set()).add(q)
+            self._sse_meta[q] = (grant_id, tuple(allowed_providers))
         return q
 
     def unsubscribe_sse(self, grant_id: str, q: queue.Queue[str | None]) -> None:
         with self._sse_lock:
+            self._sse_meta.pop(q, None)
             bucket = self._sse_subscribers.get(grant_id)
             if bucket is not None:
                 bucket.discard(q)
                 if not bucket:
                     self._sse_subscribers.pop(grant_id, None)
 
-    def notify_tools_list_changed(self, *, grant_ids: Iterable[str] | None = None) -> int:
-        """Emit MCP `notifications/tools/list_changed` to subscribed SSE clients (P1)."""
+    @staticmethod
+    def _push_sse_item(q: queue.Queue[str | None], item: str | None) -> bool:
+        try:
+            q.put_nowait(item)
+            return True
+        except queue.Full:
+            with contextlib.suppress(queue.Empty):
+                q.get_nowait()
+            try:
+                q.put_nowait(item)
+                return True
+            except queue.Full:
+                return False
+
+    def notify_tools_list_changed(
+        self,
+        *,
+        grant_ids: Iterable[str] | None = None,
+        provider: str | None = None,
+    ) -> int:
+        """Emit MCP `notifications/tools/list_changed` scoped to eligible grants (P1/T19)."""
         payload = 'event: message\ndata: {"jsonrpc":"2.0","method":"notifications/tools/list_changed"}\n\n'
+        with self._state_lock:
+            grant_providers_snapshot = {
+                gid: g.allowed_providers
+                for gid, g in self._grants_by_id.items()
+            }
+        allowed_grant_set = set(grant_ids) if grant_ids is not None else None
+        targets: list[queue.Queue[str | None]] = []
         with self._sse_lock:
-            if grant_ids is None:
-                targets = [q for bucket in self._sse_subscribers.values() for q in bucket]
-            else:
-                targets = []
-                for gid in grant_ids:
-                    bucket = self._sse_subscribers.get(gid)
-                    if bucket:
-                        targets.extend(bucket)
+            for gid, bucket in self._sse_subscribers.items():
+                if allowed_grant_set is not None and gid not in allowed_grant_set:
+                    continue
+                for q in bucket:
+                    if provider is not None:
+                        meta = self._sse_meta.get(q)
+                        live_allowed = grant_providers_snapshot.get(
+                            gid, meta[1] if meta is not None else ()
+                        )
+                        if "*" not in live_allowed and provider not in live_allowed:
+                            continue
+                    targets.append(q)
         delivered = 0
         for q in targets:
-            try:
-                q.put_nowait(payload)
+            if self._push_sse_item(q, payload):
                 delivered += 1
-            except queue.Full:
-                with contextlib.suppress(queue.Empty):
-                    q.get_nowait()
-                with contextlib.suppress(queue.Full):
-                    q.put_nowait(payload)
-                    delivered += 1
         return delivered
+
+    def close_grant_sse_streams(self, grant_id: str) -> int:
+        """Immediately close all active SSE streams for `grant_id` (T5/T19)."""
+        with self._sse_lock:
+            targets = list(self._sse_subscribers.get(grant_id, ()))
+        for q in targets:
+            self._push_sse_item(q, None)
+        return len(targets)
 
     def close_all_sse_streams(self) -> None:
         """Signal all active SSE stream subscribers to exit cleanly on shutdown."""
         with self._sse_lock:
             targets = [q for bucket in self._sse_subscribers.values() for q in bucket]
         for q in targets:
-            try:
-                q.put_nowait(None)
-            except queue.Full:
-                with contextlib.suppress(queue.Empty):
-                    q.get_nowait()
-                with contextlib.suppress(queue.Full):
-                    q.put_nowait(None)
-
-    @staticmethod
-    def _resolve_admin_secret(
-        admin_secret: str | None,
-        token_store: OAuthTokenStore | None,
-    ) -> str:
-        if admin_secret is not None:
-            return admin_secret
-        if token_store is not None:
-            loaded = token_store.load_raw_secret("_admin")
-            if loaded and len(loaded) >= 16:
-                return loaded
-            generated = f"adm_{secrets.token_urlsafe(32)}"
-            token_store.save_raw_secret("_admin", generated)
-            return generated
-        return f"adm_{secrets.token_urlsafe(32)}"
+            self._push_sse_item(q, None)
 
     @property
     def allow_dynamic_providers(self) -> bool:
@@ -850,8 +1120,16 @@ class BouncerCore:
             return "memory"
         return str(getattr(self._token_store, "backend_name", "memory"))
 
+    def _register_provider_env_secrets_locked(self, pcfg: ProviderConfig) -> None:
+        if pcfg.transport == "stdio":
+            for val in pcfg.env.values():
+                if val:
+                    self._register_secret_locked(val)
+
     def _active_secrets_locked(self) -> set[str]:
-        active: set[str] = {self._admin_secret}
+        active: set[str] = set()
+        if self._admin_secret:
+            active.add(self._admin_secret)
         for cred in self._credentials.values():
             if cred.access_token:
                 active.add(cred.access_token)
@@ -862,6 +1140,13 @@ class BouncerCore:
         for sec in self._provider_client_secrets.values():
             if sec:
                 active.add(sec)
+        for pcfg in self._providers.values():
+            if pcfg.transport == "stdio":
+                for val in pcfg.env.values():
+                    if val:
+                        active.add(val)
+        for sec_set in self._active_stdio_secrets.values():
+            active.update(sec_set)
         for flow in self._pending_oauth.values():
             if flow.code_verifier:
                 active.add(flow.code_verifier)
@@ -888,13 +1173,12 @@ class BouncerCore:
             return frozenset(self._known_secrets | self._active_secrets_locked())
 
     # ------------------------------------------------------------------
-    # Admin authentication: Bearer secret, single-use login codes, sessions
+    # Admin authentication: Unix socket + single-use login codes + sessions (T24/F2)
     # ------------------------------------------------------------------
 
     def verify_admin(self, token: str | None) -> bool:
-        if not token:
-            return False
-        return hmac.compare_digest(_hash_token(token), self._admin_secret_hash)
+        """Deprecated: TCP `_admin` bearer secret authentication is removed (T24/F2)."""
+        return False
 
     def create_ui_login_code(self, *, base_url: str) -> dict[str, Any]:
         """Mint a single-use 256-bit login code (60s TTL, max 16 pending)."""
@@ -997,6 +1281,13 @@ class BouncerCore:
         with self._state_lock:
             return self._ui_sessions.pop(sid_hash, None) is not None
 
+    def revoke_all_admin_sessions(self) -> int:
+        """Revoke all active Web UI admin sessions immediately (T22)."""
+        with self._state_lock:
+            count = len(self._ui_sessions)
+            self._ui_sessions.clear()
+            return count
+
     # ------------------------------------------------------------------
     # Server-side OAuth flash tokens (S11)
     # ------------------------------------------------------------------
@@ -1055,10 +1346,13 @@ class BouncerCore:
         with self._state_lock:
             if provider not in self._providers:
                 raise ValueError(f"Unknown provider: {provider}")
+            tomb = self._credential_tombstones.get(provider, 0) + 1
+            self._credential_tombstones[provider] = tomb
             self._credentials[(owner, provider)] = CredentialState(
                 access_token=access_token,
                 refresh_token=refresh_token,
                 expires_at=expires_at,
+                tombstone=tomb,
             )
             self._register_secret_locked(access_token)
             self._register_secret_locked(refresh_token)
@@ -1071,38 +1365,92 @@ class BouncerCore:
         *,
         save_pending: bool = False,
         save_error: str | None = None,
-    ) -> None:
-        """Register a stored OAuthTokenRecord (or static bearer/API-key record) for a provider."""
+    ) -> bool:
+        """Register a URL-bound OAuthTokenRecord (or static record) for a provider (T2)."""
         expires_at = record.expires_at if record.expires_at is not None else float("inf")
+        mismatch_info: tuple[str, str, str] | None = None
         with self._state_lock:
-            if provider not in self._providers:
+            pcfg = self._providers.get(provider)
+            if pcfg is None:
                 raise ValueError(f"Unknown provider: {provider}")
-            self._credentials[(owner, provider)] = CredentialState(
-                access_token=record.access_token,
-                refresh_token=record.refresh_token or "",
-                expires_at=expires_at,
-                oauth_record=record,
-                save_pending=save_pending,
-                save_error=save_error,
+            if not _credential_matches_provider(pcfg, record):
+                mismatch_info = (
+                    safe_url_for_display(pcfg.mcp_url),
+                    safe_url_for_display(record.mcp_url or ""),
+                    safe_url_for_display(record.resource or ""),
+                )
+            else:
+                tomb = self._credential_tombstones.get(provider, 0) + 1
+                self._credential_tombstones[provider] = tomb
+                self._credentials[(owner, provider)] = CredentialState(
+                    access_token=record.access_token,
+                    refresh_token=record.refresh_token or "",
+                    expires_at=expires_at,
+                    oauth_record=record,
+                    save_pending=save_pending,
+                    save_error=save_error,
+                    tombstone=tomb,
+                )
+                self._register_secret_locked(record.access_token)
+                self._register_secret_locked(record.refresh_token)
+                self._register_secret_locked(record.client_secret)
+                rev_ep = getattr(record, "revocation_endpoint", None)
+                if isinstance(rev_ep, str) and rev_ep.strip():
+                    self._provider_revocation_endpoints[provider] = rev_ep.strip()
+        if mismatch_info is not None:
+            cfg_u, rec_u, rec_r = mismatch_info
+            self._emit_warning(
+                f"refused credential for provider={provider}: URL mismatch "
+                f"(configured={cfg_u!r}, record_mcp_url={rec_u!r}, record_resource={rec_r!r})"
             )
-            self._register_secret_locked(record.access_token)
-            self._register_secret_locked(record.refresh_token)
-            self._register_secret_locked(record.client_secret)
-            rev_ep = getattr(record, "revocation_endpoint", None)
-            if isinstance(rev_ep, str) and rev_ep.strip():
-                self._provider_revocation_endpoints[provider] = rev_ep.strip()
+            return False
         if save_pending:
             self._schedule_pending_save_retry((owner, provider))
+        return True
 
-    def _clear_provider_discovery_state_locked(self, pname: str) -> None:
-        self._last_discovered_at.pop(pname, None)
-        self._discovery_errors.pop(pname, None)
-        self._discovery_needs_auth.pop(pname, None)
-        self._discovery_failures.pop(pname, None)
-        self._discovery_backoff_until.pop(pname, None)
-        for key in [k for k in self._unknown_tool_cache if k[0] == pname]:
-            self._unknown_tool_cache.pop(key, None)
-        self._unknown_tool_rediscover_after.pop(pname, None)
+    def _provider_owner_key_locked(
+        self,
+        owner: str | None,
+        pname: str,
+        *,
+        extra_secret_env: Mapping[str, str] | None = None,
+    ) -> str:
+        """Compute lightweight owner key isolating caches/backoff/stdio across credential owners (T19)."""
+        eff_owner = owner or self._default_owner
+        cred = self._credentials.get((eff_owner, pname))
+        parts: list[str] = []
+        if cred is not None and cred.access_token and not cred.revoked:
+            parts.append(cred.access_token)
+        if extra_secret_env:
+            for k in sorted(extra_secret_env):
+                parts.append(f"{k}={extra_secret_env[k]}")
+        if not parts:
+            return "none"
+        digest = hashlib.sha256("\x00".join(parts).encode("utf-8")).hexdigest()[:16]
+        return f"{eff_owner}:{digest}"
+
+    def _clear_provider_discovery_state_locked(
+        self,
+        pname: str,
+        *,
+        owner_key: str | None = None,
+    ) -> None:
+        def _match(key: tuple[str, str]) -> bool:
+            return key[1] == pname and (owner_key is None or key[0] == owner_key)
+
+        for d in (
+            self._last_discovered_at,
+            self._discovery_errors,
+            self._discovery_needs_auth,
+            self._discovery_failures,
+            self._discovery_backoff_until,
+        ):
+            for k in [k for k in d if _match(k)]:
+                d.pop(k, None)
+        for k in [k for k in self._unknown_tool_cache if k[1] == pname]:
+            self._unknown_tool_cache.pop(k, None)
+        for k in [k for k in self._unknown_tool_rediscover_after if k[1] == pname]:
+            self._unknown_tool_rediscover_after.pop(k, None)
 
     def _stdio_secret_env_locked(self, owner: str, pname: str, pcfg: ProviderConfig) -> dict[str, str]:
         cred = self._credentials.get((owner, pname))
@@ -1115,26 +1463,89 @@ class BouncerCore:
             else pcfg.auth_header
         )
         if eff_header and eff_header.lower() != "authorization":
-            return {eff_header: cred.access_token}
+            try:
+                safe_key = validate_stdio_secret_env_name(eff_header, label="auth_header")
+            except ValueError:
+                return {}
+            return {safe_key: cred.access_token}
         env_key = f"{pname.upper().replace('-', '_')}_TOKEN"
-        return {env_key: cred.access_token}
+        try:
+            safe_key = validate_stdio_secret_env_name(env_key, label="secret_env key")
+        except ValueError:
+            return {}
+        return {safe_key: cred.access_token}
+
+    def _resolve_stdio_store_secret_env(self, pcfg: ProviderConfig) -> dict[str, str]:
+        """Resolve `pcfg.secret_env` mappings from the token store outside `_state_lock` (T1/T18)."""
+        if not pcfg.secret_env:
+            return {}
+        store = pcfg.token_store or self._token_store
+        if store is None:
+            return {}
+        resolved: dict[str, str] = {}
+        for env_name, acct in pcfg.secret_env.items():
+            try:
+                safe_key = validate_stdio_secret_env_name(env_name, label="secret_env key")
+            except ValueError:
+                continue
+            val: str | None = None
+            with contextlib.suppress(OAuthStoreError, OSError):
+                val = store.load_raw_secret(acct)
+            if not val:
+                with contextlib.suppress(OAuthStoreError, OSError):
+                    rec = store.load(acct)
+                    if rec is not None and rec.access_token:
+                        val = rec.access_token
+            if val:
+                resolved[safe_key] = val
+        return resolved
 
     def _handle_stdio_notification(self, provider: str, msg: dict[str, Any]) -> None:
         if msg.get("method") == "notifications/tools/list_changed":
             with self._state_lock:
                 self._clear_provider_discovery_state_locked(provider)
-            self.notify_tools_list_changed()
+            self.notify_tools_list_changed(provider=provider)
 
     def _get_or_create_stdio_client(self, owner: str, pname: str) -> StdioMcpClient:
         with self._state_lock:
             pcfg = self._providers.get(pname)
             if pcfg is None or pcfg.transport != "stdio" or not pcfg.command:
                 raise UpstreamError(pname, None, f"Provider '{pname}' is not configured for stdio transport.")
-            secret_env = self._stdio_secret_env_locked(owner, pname, pcfg)
+
+        store_secret_env = self._resolve_stdio_store_secret_env(pcfg)
+        old_to_close: StdioMcpClient | None = None
+        with self._state_lock:
+            pcfg = self._providers.get(pname)
+            if pcfg is None or pcfg.transport != "stdio" or not pcfg.command:
+                raise UpstreamError(pname, None, f"Provider '{pname}' is not configured for stdio transport.")
+            secret_env = dict(store_secret_env)
+            secret_env.update(self._stdio_secret_env_locked(owner, pname, pcfg))
+            if secret_env:
+                sec_bucket = self._active_stdio_secrets.setdefault(pname, set())
+                for val in secret_env.values():
+                    sec_bucket.add(val)
+                    self._register_secret_locked(val)
+            owner_key = self._provider_owner_key_locked(owner, pname, extra_secret_env=store_secret_env)
             existing = self._stdio_clients.get(pname)
             if existing is not None:
-                if secret_env:
-                    existing.set_secrets(secret_env)
+                if self._stdio_owner_keys.get(pname) == owner_key:
+                    if secret_env:
+                        existing.set_secrets(secret_env)
+                    return existing
+                # T19/F4: Owner changed — restart stdio child so it never serves under previous owner's env.
+                old_to_close = self._stdio_clients.pop(pname, None)
+                self._stdio_owner_keys.pop(pname, None)
+
+        if old_to_close is not None:
+            with contextlib.suppress(Exception):
+                old_to_close.close()
+
+        with self._state_lock:
+            pcfg = self._providers.get(pname)
+            if pcfg is None or pcfg.transport != "stdio" or not pcfg.command:
+                raise UpstreamError(pname, None, f"Provider '{pname}' is not configured for stdio transport.")
+            existing = self._stdio_clients.get(pname)
+            if existing is not None and self._stdio_owner_keys.get(pname) == owner_key:
                 return existing
             cfg = StdioUpstreamConfig(
                 provider=pname,
@@ -1151,115 +1562,65 @@ class BouncerCore:
                 client_version=BOUNCER_VERSION,
             )
             self._stdio_clients[pname] = client
+            self._stdio_owner_keys[pname] = owner_key
             return client
 
     def forward_cancellation(self, grant: Grant, params: Any) -> None:
-        """Forward MCP `notifications/cancelled` to active stdio upstreams (P4)."""
+        """Forward MCP `notifications/cancelled` strictly scoped to `(grant.grant_id, requestId)` (T7)."""
         if not isinstance(params, dict):
             return
         req_id = params.get("requestId")
+        if req_id is None or isinstance(req_id, bool) or not isinstance(req_id, (str, int)):
+            return
+        reason = params.get("reason")
+        cancel_key = (grant.grant_id, req_id)
         with self._state_lock:
-            target_clients: list[StdioMcpClient] = []
-            mapped_provider = self._inflight_stdio_requests.get(req_id) if req_id is not None else None
-            if mapped_provider is not None and grant.allows_provider(mapped_provider):
-                client = self._stdio_clients.get(mapped_provider)
-                if client is not None:
-                    target_clients.append(client)
-            else:
-                for pname, client in self._stdio_clients.items():
-                    if grant.allows_provider(pname):
-                        target_clients.append(client)
+            target_clients = [
+                client
+                for pname, client in self._stdio_clients.items()
+                if grant.allows_provider(pname)
+            ]
         for client in target_clients:
             with contextlib.suppress(StdioTransportError, Exception):
-                client.send_notification("notifications/cancelled", params)
+                client.cancel_request(cancel_key, reason=reason)
 
-    def _best_effort_revoke_oauth_record(
+    def _revoke_oauth_records_best_effort(
         self,
         provider: str,
-        pcfg: ProviderConfig,
-        cred: CredentialState | None,
-    ) -> bool:
-        """Best-effort RFC 7009 token revocation on logout/removal via non-redirecting validated HTTP (C14)."""
-        if cred is None:
-            return False
-        oauth_rec = cred.oauth_record
-        rev_ep = (
-            getattr(oauth_rec, "revocation_endpoint", None)
-            or self._provider_revocation_endpoints.get(provider)
-            or pcfg.revocation_endpoint
-        )
-        if not isinstance(rev_ep, str) or not rev_ep.strip():
-            return False
-        rev_ep = rev_ep.strip()
-        ref_mcp_url = pcfg.mcp_url or (oauth_rec.mcp_url if oauth_rec is not None else "")
-        allow_loopback = is_loopback_url(ref_mcp_url)
-        try:
-            validated_url = validate_discovered_url(rev_ep, allow_loopback=allow_loopback)
-        except ValueError:
-            return False
-
-        client_id = (oauth_rec.client_id if oauth_rec is not None else None) or pcfg.client_id
-        client_secret = oauth_rec.client_secret if oauth_rec is not None else None
-        auth_method = (
-            oauth_rec.token_endpoint_auth_method
-            if (oauth_rec is not None and oauth_rec.token_endpoint_auth_method)
-            else ("client_secret_post" if client_secret is not None else "none")
-        )
-        tokens_to_revoke: list[tuple[str, str]] = []
-        if cred.refresh_token:
-            tokens_to_revoke.append((cred.refresh_token, "refresh_token"))
-        if cred.access_token:
-            tokens_to_revoke.append((cred.access_token, "access_token"))
-        if not tokens_to_revoke:
-            return False
-
-        revoked_any = False
-        for tok, hint in tokens_to_revoke:
-            form_params: dict[str, str] = {"token": tok, "token_type_hint": hint}
-            req_headers = {
-                "Content-Type": "application/x-www-form-urlencoded",
-                "Accept": "application/json",
-                "User-Agent": DEFAULT_USER_AGENT,
-            }
-            if (
-                auth_method == "client_secret_basic"
-                and client_id is not None
-                and client_secret is not None
-            ):
-                creds_str = f"{quote(client_id, safe='')}:{quote(client_secret, safe='')}"
-                req_headers["Authorization"] = "Basic " + base64.b64encode(
-                    creds_str.encode("ascii")
-                ).decode("ascii")
-            elif auth_method == "client_secret_post":
-                if client_id:
-                    form_params["client_id"] = client_id
-                if client_secret is not None:
-                    form_params["client_secret"] = client_secret
-            else:
-                if client_id:
-                    form_params["client_id"] = client_id
-
-            req = urllib.request.Request(
-                validated_url,
-                data=urlencode(form_params).encode("ascii"),
-                headers=req_headers,
-                method="POST",
+        records: Sequence[tuple[OAuthTokenRecord, str | None]],
+        *,
+        total_timeout_s: float = _REVOKE_TIMEOUT_S,
+    ) -> dict[str, Any]:
+        """Run RFC 7009 token revocation via `oauth.revoke_oauth_token` under one total deadline (T6)."""
+        deadline = time.monotonic() + float(total_timeout_s)
+        summary: dict[str, Any] = {
+            "attempted": False,
+            "revoked": False,
+            "revoked_tokens": [],
+            "errors": [],
+            "timed_out": False,
+        }
+        for rec, fallback_ep in records:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                summary["timed_out"] = True
+                break
+            res = revoke_oauth_token(
+                rec,
+                total_timeout_s=remaining,
+                ssl_context=self._ssl_context,
+                revocation_endpoint=fallback_ep,
             )
-            try:
-                with _oauth_urlopen(
-                    req,
-                    timeout=min(5.0, self._upstream_timeout_s),
-                    ssl_context=self._ssl_context,
-                    allow_loopback=allow_loopback,
-                ) as resp:
-                    status = getattr(resp, "status", 200)
-                    with contextlib.suppress(OSError):
-                        resp.read(4096)
-                    if 200 <= status < 300:
-                        revoked_any = True
-            except Exception:
-                continue
-        return revoked_any
+            if res.get("attempted"):
+                summary["attempted"] = True
+            if res.get("revoked"):
+                summary["revoked"] = True
+            summary["revoked_tokens"].extend(res.get("revoked_tokens") or [])
+            summary["errors"].extend(res.get("errors") or [])
+            if res.get("timed_out"):
+                summary["timed_out"] = True
+                break
+        return summary
 
     def _provider_summary_locked(
         self,
@@ -1271,10 +1632,22 @@ class BouncerCore:
         tool_counts: dict[str, int],
         tools_detail: list[dict[str, Any]],
         secrets_snap: frozenset[str],
+        include_tools: bool = True,
     ) -> dict[str, Any]:
+        eff_owner = owner or self._default_owner
+        owner_key = self._provider_owner_key_locked(eff_owner, pname)
         cred = self._credentials.get((owner, pname)) if owner else None
-        disc_err = self._discovery_errors.get(pname)
+        disc_err = (
+            self._discovery_errors.get((owner_key, pname))
+            or self._discovery_errors.get(("none", pname))
+            if owner is None
+            else self._discovery_errors.get((owner_key, pname))
+        )
         safe_disc_err = redact_secrets(disc_err, secrets_snap) if disc_err else None
+        safe_mcp_url = safe_url_for_display(pcfg.mcp_url)
+        total_tools = int(tool_counts.get("total", 0))
+        read_tools_count = int(tool_counts.get("read_only", 0))
+        write_tools_count = int(tool_counts.get("write", 0))
 
         if pcfg.transport == "stdio":
             stdio_client = self._stdio_clients.get(pname)
@@ -1282,11 +1655,11 @@ class BouncerCore:
             stdio_err = stdio_health.get("last_error") if stdio_health else None
             safe_stdio_err = redact_secrets(stdio_err, secrets_snap) if stdio_err else None
             status = "error" if (safe_disc_err or safe_stdio_err) else "healthy"
-            return {
+            out: dict[str, Any] = {
                 "provider": pname,
                 "owner": owner,
                 "transport": "stdio",
-                "mcp_url": pcfg.mcp_url,
+                "mcp_url": safe_mcp_url,
                 "command": pcfg.command,
                 "auth_mode": "stdio",
                 "configured_auth": pcfg.auth_mode,
@@ -1309,15 +1682,20 @@ class BouncerCore:
                 "discovery_error": safe_disc_err,
                 "stdio": stdio_health,
                 "tools": dict(tool_counts),
-                "tools_detail": list(tools_detail),
+                "tool_count": total_tools,
+                "read_count": read_tools_count,
+                "write_count": write_tools_count,
             }
+            if include_tools:
+                out["tools_detail"] = list(tools_detail)
+            return out
 
         if cred is None:
-            return {
+            out = {
                 "provider": pname,
                 "owner": owner,
                 "transport": pcfg.transport,
-                "mcp_url": pcfg.mcp_url,
+                "mcp_url": safe_mcp_url,
                 "auth_mode": "missing",
                 "configured_auth": pcfg.auth_mode,
                 "auth_header": pcfg.auth_header,
@@ -1338,8 +1716,13 @@ class BouncerCore:
                 "save_error": None,
                 "discovery_error": safe_disc_err,
                 "tools": dict(tool_counts),
-                "tools_detail": list(tools_detail),
+                "tool_count": total_tools,
+                "read_count": read_tools_count,
+                "write_count": write_tools_count,
             }
+            if include_tools:
+                out["tools_detail"] = list(tools_detail)
+            return out
 
         oauth_rec = cred.oauth_record
         has_rt = self._has_refresh_token(pcfg, cred)
@@ -1374,11 +1757,11 @@ class BouncerCore:
         )
         effective_header = oauth_rec.auth_header if oauth_rec is not None else pcfg.auth_header
         effective_scheme = oauth_rec.auth_scheme if oauth_rec is not None else pcfg.auth_scheme
-        return {
+        out = {
             "provider": pname,
             "owner": owner,
             "transport": pcfg.transport,
-            "mcp_url": pcfg.mcp_url,
+            "mcp_url": safe_mcp_url,
             "auth_mode": auth_mode,
             "configured_auth": pcfg.auth_mode,
             "auth_header": effective_header,
@@ -1399,18 +1782,31 @@ class BouncerCore:
             "save_error": redact_secrets(cred.save_error, secrets_snap) if cred.save_error else None,
             "discovery_error": safe_disc_err,
             "tools": dict(tool_counts),
-            "tools_detail": list(tools_detail),
+            "tool_count": total_tools,
+            "read_count": read_tools_count,
+            "write_count": write_tools_count,
         }
+        if include_tools:
+            out["tools_detail"] = list(tools_detail)
+        return out
 
     def _provider_tool_stats_locked(
         self,
         pname: str,
+        *,
+        owner_key: str | None = None,
     ) -> tuple[dict[str, int], list[dict[str, Any]]]:
         counts = {"total": 0, "read_only": 0, "write": 0}
         details: list[dict[str, Any]] = []
-        for ct in self._tool_cache.values():
-            if ct.provider != pname:
+        seen_names: set[str] = set()
+        for (ok_key, prov, _raw), ct in self._tool_cache.items():
+            if prov != pname:
                 continue
+            if owner_key is not None and ok_key != owner_key:
+                continue
+            if ct.exposed_name in seen_names:
+                continue
+            seen_names.add(ct.exposed_name)
             counts["total"] += 1
             if ct.is_read_only:
                 counts["read_only"] += 1
@@ -1427,6 +1823,35 @@ class BouncerCore:
         details.sort(key=lambda item: item["name"])
         return counts, details
 
+    def get_provider_tools(self, provider: str, *, owner: str | None = None) -> dict[str, Any]:
+        """Return cached tools for a single provider for lazy Web UI drawer loading (T22)."""
+        with self._state_lock:
+            pcfg = self._providers.get(provider)
+            if pcfg is None:
+                raise KeyError(provider)
+            eff_owner = owner.strip() if isinstance(owner, str) and owner.strip() else self._default_owner
+            owner_key = self._provider_owner_key_locked(eff_owner, provider)
+            _, details = self._provider_tool_stats_locked(provider, owner_key=owner_key)
+            if not details and owner is None:
+                _, details = self._provider_tool_stats_locked(provider, owner_key=None)
+            disc_err = (
+                self._discovery_errors.get((owner_key, provider))
+                or (
+                    next((v for (ok_k, p), v in self._discovery_errors.items() if p == provider), None)
+                    if owner is None
+                    else None
+                )
+            )
+            secrets_snap = frozenset(self._known_secrets | self._active_secrets_locked())
+            safe_details = redact_secrets(details, secrets_snap)
+            safe_disc_err = redact_secrets(disc_err, secrets_snap) if disc_err else None
+        return {
+            "provider": provider,
+            "tools": safe_details,
+            "tool_count": len(safe_details),
+            "discovery_error": safe_disc_err,
+        }
+
     def add_provider(
         self,
         entry: ProviderEntry,
@@ -1437,7 +1862,7 @@ class BouncerCore:
         persist: bool = True,
         auth_method: str | None = None,
     ) -> dict[str, Any]:
-        """Dynamically register or update a provider, saving non-secret config to TOML and secrets to store."""
+        """Dynamically register a NEW provider (refuses duplicates with 409/ProviderExistsError, T2/T33)."""
         t0 = time.perf_counter()
         clean_entry = ProviderEntry(
             name=entry.name,
@@ -1458,31 +1883,14 @@ class BouncerCore:
             command=entry.command,
             args=list(entry.args),
             env=dict(entry.env),
+            secret_env=dict(getattr(entry, "secret_env", {}) or {}),
             cwd=entry.cwd,
         )
         ow = owner.strip() if isinstance(owner, str) and owner.strip() else self._default_owner
-        pcfg = ProviderConfig(
-            name=clean_entry.name,
-            mcp_url=clean_entry.url,
-            client_id=clean_entry.client_id,
+        pcfg = ProviderConfig.from_entry(
+            clean_entry,
             token_store=self._token_store,
             store_account=clean_entry.name,
-            auth_mode=clean_entry.auth,
-            scope=clean_entry.scope,
-            resource=clean_entry.resource,
-            auth_header=clean_entry.auth_header,
-            auth_scheme=clean_entry.auth_scheme,
-            read_tools=tuple(clean_entry.read_tools),
-            write_tools=tuple(clean_entry.write_tools),
-            trust_annotations=clean_entry.trust_annotations,
-            name_heuristic=clean_entry.name_heuristic,
-            allow_unverified_pkce=clean_entry.allow_unverified_pkce,
-            allow_missing_iss=clean_entry.allow_missing_iss,
-            transport=clean_entry.transport,
-            command=clean_entry.command,
-            args=tuple(clean_entry.args),
-            env=dict(clean_entry.env),
-            cwd=clean_entry.cwd,
         )
 
         clean_token = token.strip() if isinstance(token, str) and token.strip() else None
@@ -1492,27 +1900,19 @@ class BouncerCore:
             else None
         )
 
-        old_stdio: StdioMcpClient | None = None
         with self._state_lock:
+            if clean_entry.name in self._providers:
+                raise ProviderExistsError(
+                    f"Provider {clean_entry.name!r} already exists. Remove it first before adding a new one."
+                )
             self._providers[clean_entry.name] = pcfg
-            self._provider_tools.pop(clean_entry.name, None)
             self._clear_provider_discovery_state_locked(clean_entry.name)
-            old_stdio = self._stdio_clients.pop(clean_entry.name, None)
-            self._rebuild_tool_cache_locked()
-            owners_to_invalidate = {ow} | {
-                o for (o, p) in self._credentials if p == clean_entry.name
-            }
+            self._register_provider_env_secrets_locked(pcfg)
             if clean_secret:
                 self._provider_client_secrets[clean_entry.name] = clean_secret
                 self._register_secret_locked(clean_secret)
             if clean_token:
                 self._register_secret_locked(clean_token)
-
-        if old_stdio is not None:
-            with contextlib.suppress(Exception):
-                old_stdio.close()
-        for inv_owner in owners_to_invalidate:
-            self._upstream.invalidate_session(inv_owner, clean_entry.name)
 
         now = time.time()
         if (clean_entry.auth == "static" or clean_entry.transport == "stdio") and clean_token:
@@ -1529,12 +1929,12 @@ class BouncerCore:
                 self._token_store.save(clean_entry.name, rec)
             self.register_oauth_record(ow, clean_entry.name, rec)
         elif self._token_store is not None:
-            with self._state_lock:
-                has_mem_cred = (ow, clean_entry.name) in self._credentials
-            if not has_mem_cred:
+            existing: OAuthTokenRecord | None = None
+            with contextlib.suppress(OAuthStoreError, OSError):
                 existing = self._token_store.load(clean_entry.name)
-                if existing is not None:
-                    self.register_oauth_record(ow, clean_entry.name, existing)
+            if existing is not None:
+                # T2: register_oauth_record refuses mismatched mcp_url/resource and logs a warning.
+                self.register_oauth_record(ow, clean_entry.name, existing)
 
         if persist and self._config_path is not None:
             with self._config_lock:
@@ -1542,10 +1942,14 @@ class BouncerCore:
                 cfg.providers[clean_entry.name] = clean_entry
                 save_config(cfg, self._config_path)
 
-        self.notify_tools_list_changed()
+        self.notify_tools_list_changed(provider=clean_entry.name)
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        target_desc = clean_entry.command if clean_entry.transport == "stdio" else clean_entry.url
+        target_desc = (
+            clean_entry.command
+            if clean_entry.transport == "stdio"
+            else safe_url_for_display(clean_entry.url)
+        )
         self._record_audit(
             decision="allowed",
             method="admin/provider_add",
@@ -1578,26 +1982,57 @@ class BouncerCore:
         persist: bool = True,
         auth_method: str | None = None,
     ) -> bool:
-        """Remove a provider from runtime state, optional credential store, and bouncer.toml."""
+        """Remove a provider under refresh lock, tombstone credentials, delete store record, and revoke (T2/T6)."""
         t0 = time.perf_counter()
-        old_stdio: StdioMcpClient | None = None
-        removed_creds: list[CredentialState] = []
+        # T6: Bump tombstone and clear pending save retries BEFORE waiting on refresh lock.
         with self._state_lock:
-            pcfg = self._providers.pop(name, None)
-            if pcfg is None:
+            if name not in self._providers:
                 return False
-            self._provider_tools.pop(name, None)
-            self._clear_provider_discovery_state_locked(name)
-            old_stdio = self._stdio_clients.pop(name, None)
-            self._rebuild_tool_cache_locked()
-            removed_owners = [o for (o, p) in list(self._credentials) if p == name]
-            for ow_key in removed_owners:
-                evicted = self._credentials.pop((ow_key, name), None)
-                if evicted is not None:
-                    removed_creds.append(evicted)
-            self._provider_client_secrets.pop(name, None)
-            for st_key in [k for k, f in self._pending_oauth.items() if f.provider == name]:
-                self._pending_oauth.pop(st_key, None)
+            self._credential_tombstones[name] = self._credential_tombstones.get(name, 0) + 1
+            for k in [k for k in self._save_retry_backoffs if k[1] == name]:
+                self._save_retry_backoffs.pop(k, None)
+            for (ow_k, p_k), cred in self._credentials.items():
+                if p_k == name:
+                    cred.save_pending = False
+
+        lock = self._get_refresh_lock(name)
+        records_to_revoke: list[tuple[OAuthTokenRecord, str | None]] = []
+        old_stdio: StdioMcpClient | None = None
+        removed_owners: list[str] = []
+        with lock:
+            with self._state_lock:
+                pcfg = self._providers.pop(name, None)
+                if pcfg is None:
+                    return False
+                self._credential_tombstones[name] = self._credential_tombstones.get(name, 0) + 1
+                for k in [k for k in self._provider_tools if k[1] == name]:
+                    self._provider_tools.pop(k, None)
+                self._clear_provider_discovery_state_locked(name)
+                old_stdio = self._stdio_clients.pop(name, None)
+                self._stdio_owner_keys.pop(name, None)
+                self._active_stdio_secrets.pop(name, None)
+                self._rebuild_tool_cache_locked()
+                fallback_rev_ep = self._provider_revocation_endpoints.pop(name, None) or pcfg.revocation_endpoint
+                removed_owners = [o for (o, p) in list(self._credentials) if p == name]
+                for ow_key in removed_owners:
+                    evicted = self._credentials.pop((ow_key, name), None)
+                    if evicted is not None and evicted.oauth_record is not None:
+                        records_to_revoke.append((evicted.oauth_record, fallback_rev_ep))
+                self._provider_client_secrets.pop(name, None)
+                for st_key in [k for k, f in self._pending_oauth.items() if f.provider == name]:
+                    self._pending_oauth.pop(st_key, None)
+
+            # T2: Always delete stored credential on provider removal so re-adding cannot inherit it.
+            store = pcfg.token_store or self._token_store
+            account = pcfg.store_account or name
+            if store is not None:
+                if not records_to_revoke:
+                    with contextlib.suppress(OAuthStoreError, OSError):
+                        disk_rec = store.load(account)
+                        if disk_rec is not None:
+                            records_to_revoke.append((disk_rec, fallback_rev_ep))
+                with contextlib.suppress(OAuthStoreError, OSError):
+                    store.delete(account)
 
         if old_stdio is not None:
             with contextlib.suppress(Exception):
@@ -1605,14 +2040,8 @@ class BouncerCore:
         for ow_key in removed_owners:
             self._upstream.invalidate_session(ow_key, name)
 
-        if delete_credentials:
-            for cred in removed_creds:
-                self._best_effort_revoke_oauth_record(name, pcfg, cred)
-            store = pcfg.token_store or self._token_store
-            if store is not None:
-                store.delete(pcfg.store_account or name)
-            with self._state_lock:
-                self._provider_revocation_endpoints.pop(name, None)
+        if records_to_revoke:
+            self._revoke_oauth_records_best_effort(name, records_to_revoke, total_timeout_s=_REVOKE_TIMEOUT_S)
 
         if persist and self._config_path is not None:
             with self._config_lock:
@@ -1621,7 +2050,7 @@ class BouncerCore:
                     del cfg.providers[name]
                     save_config(cfg, self._config_path)
 
-        self.notify_tools_list_changed()
+        self.notify_tools_list_changed(provider=name)
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         self._record_audit(
@@ -1631,7 +2060,7 @@ class BouncerCore:
             provider=name,
             owner=owner or self._default_owner,
             auth_method=auth_method,
-            reason="removed provider" + (" and deleted credentials" if delete_credentials else " (kept credentials)"),
+            reason="removed provider and deleted credentials",
         )
         return True
 
@@ -1647,6 +2076,7 @@ class BouncerCore:
         added: list[str] = []
         updated: list[str] = []
         removed: list[str] = []
+        url_mismatch_evictions: list[tuple[str, str, str]] = []
         stdio_to_close: list[StdioMcpClient] = []
         sessions_to_invalidate: list[tuple[str, str]] = []
         new_providers_to_load: list[tuple[str, ProviderConfig]] = []
@@ -1659,9 +2089,12 @@ class BouncerCore:
 
             for pname in sorted(existing_names - new_names):
                 self._providers.pop(pname, None)
-                self._provider_tools.pop(pname, None)
+                for k in [k for k in self._provider_tools if k[1] == pname]:
+                    self._provider_tools.pop(k, None)
                 self._clear_provider_discovery_state_locked(pname)
                 old_stdio = self._stdio_clients.pop(pname, None)
+                self._stdio_owner_keys.pop(pname, None)
+                self._active_stdio_secrets.pop(pname, None)
                 if old_stdio is not None:
                     stdio_to_close.append(old_stdio)
                 for (ow_k, p_k) in list(self._credentials):
@@ -1671,53 +2104,59 @@ class BouncerCore:
 
             for pname, entry in cfg.providers.items():
                 old_cfg = self._providers.get(pname)
-                new_cfg = ProviderConfig(
-                    name=entry.name,
-                    mcp_url=entry.url,
-                    token_url=old_cfg.token_url if old_cfg is not None else "",
-                    reauth_url=old_cfg.reauth_url if old_cfg is not None else "",
-                    client_id=entry.client_id,
-                    expiring_soon_seconds=old_cfg.expiring_soon_seconds if old_cfg is not None else 3600,
-                    token_store=old_cfg.token_store if old_cfg is not None else self._token_store,
-                    store_account=old_cfg.store_account if old_cfg is not None else entry.name,
-                    extra_headers=dict(old_cfg.extra_headers) if old_cfg is not None else {},
-                    auth_mode=entry.auth,
-                    scope=entry.scope,
-                    resource=entry.resource,
-                    auth_header=entry.auth_header,
-                    auth_scheme=entry.auth_scheme,
-                    read_tools=tuple(entry.read_tools),
-                    write_tools=tuple(entry.write_tools),
-                    trust_annotations=entry.trust_annotations,
-                    name_heuristic=entry.name_heuristic,
-                    allow_unverified_pkce=entry.allow_unverified_pkce,
-                    allow_missing_iss=entry.allow_missing_iss,
-                    transport=entry.transport,
-                    command=entry.command,
-                    args=tuple(entry.args),
-                    env=dict(entry.env),
-                    cwd=entry.cwd,
-                    revocation_endpoint=old_cfg.revocation_endpoint if old_cfg is not None else None,
+                new_cfg = ProviderConfig.from_entry(
+                    entry,
+                    token_store=self._token_store,
+                    existing=old_cfg,
                 )
                 self._providers[pname] = new_cfg
+                self._register_provider_env_secrets_locked(new_cfg)
                 if old_cfg is None:
                     added.append(pname)
                     self._clear_provider_discovery_state_locked(pname)
                     new_providers_to_load.append((pname, new_cfg))
                 elif old_cfg != new_cfg:
                     updated.append(pname)
+                    url_changed = (
+                        _normalize_url_binding(old_cfg.mcp_url)
+                        != _normalize_url_binding(new_cfg.mcp_url)
+                    )
                     transport_changed = (
                         old_cfg.transport != new_cfg.transport
                         or old_cfg.mcp_url != new_cfg.mcp_url
                         or old_cfg.command != new_cfg.command
                         or old_cfg.args != new_cfg.args
                         or old_cfg.env != new_cfg.env
+                        or old_cfg.secret_env != new_cfg.secret_env
                         or old_cfg.cwd != new_cfg.cwd
                     )
+                    if url_changed or old_cfg.transport != new_cfg.transport:
+                        # T2: Evict any in-memory credentials that no longer match the provider URL.
+                        for (ow_k, p_k) in list(self._credentials):
+                            if p_k != pname:
+                                continue
+                            cred = self._credentials.get((ow_k, p_k))
+                            if cred is None:
+                                continue
+                            if cred.oauth_record is None or not _credential_matches_provider(
+                                new_cfg, cred.oauth_record
+                            ):
+                                self._credentials.pop((ow_k, p_k), None)
+                                url_mismatch_evictions.append(
+                                    (
+                                        pname,
+                                        safe_url_for_display(old_cfg.mcp_url),
+                                        safe_url_for_display(new_cfg.mcp_url),
+                                    )
+                                )
+                                sessions_to_invalidate.append((ow_k, pname))
                     if transport_changed:
-                        self._provider_tools.pop(pname, None)
+                        for k in [k for k in self._provider_tools if k[1] == pname]:
+                            self._provider_tools.pop(k, None)
                         self._clear_provider_discovery_state_locked(pname)
                         old_stdio = self._stdio_clients.pop(pname, None)
+                        self._stdio_owner_keys.pop(pname, None)
+                        self._active_stdio_secrets.pop(pname, None)
                         if old_stdio is not None:
                             stdio_to_close.append(old_stdio)
                         for (ow_k, p_k) in list(self._credentials):
@@ -1726,6 +2165,12 @@ class BouncerCore:
 
             self._rebuild_tool_cache_locked()
             current_providers = sorted(self._providers.keys())
+
+        for pname, old_u, new_u in url_mismatch_evictions:
+            self._emit_warning(
+                f"evicted credential for provider={pname} after URL change "
+                f"(old={old_u!r}, new={new_u!r})"
+            )
 
         for client in stdio_to_close:
             with contextlib.suppress(Exception):
@@ -1739,10 +2184,11 @@ class BouncerCore:
                 with contextlib.suppress(OAuthStoreError, OSError):
                     existing_rec = store.load(pcfg.store_account or pname)
                     if existing_rec is not None:
+                        # T2: register_oauth_record refuses mismatched mcp_url/resource.
                         self.register_oauth_record(self._default_owner, pname, existing_rec)
 
-        if added or updated or removed:
-            self.notify_tools_list_changed()
+        for changed_name in sorted(set(added) | set(updated) | set(removed)):
+            self.notify_tools_list_changed(provider=changed_name)
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         self._record_audit(
@@ -1769,42 +2215,71 @@ class BouncerCore:
         owner: str | None = None,
         auth_method: str | None = None,
     ) -> dict[str, Any]:
-        """Reload a provider's credential from the token store into live memory (C4)."""
+        """Reload a provider's credential from the token store (refuses when save_pending, T2/T13)."""
         t0 = time.perf_counter()
         with self._state_lock:
             pcfg = self._providers.get(provider)
             if pcfg is None:
                 raise KeyError(provider)
             ow = owner.strip() if isinstance(owner, str) and owner.strip() else self._default_owner
+            existing_cred = self._credentials.get((ow, provider))
+            if existing_cred is not None and existing_cred.save_pending:
+                raise SavePendingError(
+                    f"Cannot reload credentials for '{provider}' while a rotated token save is pending."
+                )
             store = pcfg.token_store or self._token_store
             account = pcfg.store_account or provider
 
         if store is None:
             raise OAuthError(f"No token store configured for provider '{provider}'.")
 
-        rec = store.load(account)
-        if rec is not None:
-            self.register_oauth_record(ow, provider, rec, save_pending=False, save_error=None)
-            reason = "reloaded credential from store"
-        else:
+        lock = self._get_refresh_lock(provider)
+        old_stdio: StdioMcpClient | None = None
+        with lock:
             with self._state_lock:
-                self._credentials.pop((ow, provider), None)
-            reason = "no credential found in store; cleared in-memory credential"
+                pcfg = self._providers.get(provider)
+                if pcfg is None:
+                    raise KeyError(provider)
+                existing_cred = self._credentials.get((ow, provider))
+                if existing_cred is not None and existing_cred.save_pending:
+                    raise SavePendingError(
+                        f"Cannot reload credentials for '{provider}' while a rotated token save is pending."
+                    )
+            rec = store.load(account)
+            if rec is not None:
+                attached = self.register_oauth_record(ow, provider, rec, save_pending=False, save_error=None)
+                if attached:
+                    reason = "reloaded credential from store"
+                else:
+                    with self._state_lock:
+                        self._credentials.pop((ow, provider), None)
+                    reason = "refused stored credential due to URL mismatch"
+            else:
+                with self._state_lock:
+                    self._credentials.pop((ow, provider), None)
+                reason = "no credential found in store; cleared in-memory credential"
 
-        with self._state_lock:
-            self._clear_provider_discovery_state_locked(provider)
-            tcounts, tdetail = self._provider_tool_stats_locked(provider)
-            secrets_snap = frozenset(self._known_secrets | self._active_secrets_locked())
-            summary = self._provider_summary_locked(
-                provider,
-                pcfg,
-                owner=ow,
-                now=time.time(),
-                tool_counts=tcounts,
-                tools_detail=tdetail,
-                secrets_snap=secrets_snap,
-            )
+            with self._state_lock:
+                self._clear_provider_discovery_state_locked(provider)
+                if pcfg.transport == "stdio":
+                    old_stdio = self._stdio_clients.pop(provider, None)
+                    self._stdio_owner_keys.pop(provider, None)
+                ok_key = self._provider_owner_key_locked(ow, provider)
+                tcounts, tdetail = self._provider_tool_stats_locked(provider, owner_key=ok_key)
+                secrets_snap = frozenset(self._known_secrets | self._active_secrets_locked())
+                summary = self._provider_summary_locked(
+                    provider,
+                    pcfg,
+                    owner=ow,
+                    now=time.time(),
+                    tool_counts=tcounts,
+                    tools_detail=tdetail,
+                    secrets_snap=secrets_snap,
+                )
 
+        if old_stdio is not None:
+            with contextlib.suppress(Exception):
+                old_stdio.close()
         self._upstream.invalidate_session(ow, provider)
         self._record_audit(
             decision="allowed",
@@ -1815,6 +2290,115 @@ class BouncerCore:
             auth_method=auth_method,
             reason=reason,
         )
+        return summary
+
+    def logout_provider(
+        self,
+        provider: str,
+        *,
+        owner: str | None = None,
+        auth_method: str | None = None,
+    ) -> dict[str, Any]:
+        """Log out a provider under refresh lock: tombstone, delete local creds, then revoke upstream (T6)."""
+        t0 = time.perf_counter()
+        with self._state_lock:
+            pcfg = self._providers.get(provider)
+            if pcfg is None:
+                raise KeyError(provider)
+            ow = owner.strip() if isinstance(owner, str) and owner.strip() else self._default_owner
+            # T6: Increment tombstone and cancel pending saves BEFORE waiting on refresh lock.
+            self._credential_tombstones[provider] = self._credential_tombstones.get(provider, 0) + 1
+            for k in [k for k in self._save_retry_backoffs if k[1] == provider]:
+                self._save_retry_backoffs.pop(k, None)
+            if owner and owner.strip():
+                pre_owners = [ow]
+            else:
+                pre_owners = list({ow} | {o for (o, p) in self._credentials if p == provider})
+            for ev_ow in pre_owners:
+                existing_cred = self._credentials.get((ev_ow, provider))
+                if existing_cred is not None:
+                    existing_cred.save_pending = False
+
+        lock = self._get_refresh_lock(provider)
+        records_to_revoke: list[tuple[OAuthTokenRecord, str | None]] = []
+        old_stdio: StdioMcpClient | None = None
+        deleted = False
+        evict_owners: list[str] = []
+        with lock:
+            with self._state_lock:
+                pcfg = self._providers.get(provider)
+                if pcfg is None:
+                    raise KeyError(provider)
+                self._credential_tombstones[provider] = self._credential_tombstones.get(provider, 0) + 1
+                if owner and owner.strip():
+                    evict_owners = [ow]
+                else:
+                    evict_owners = list({ow} | {o for (o, p) in self._credentials if p == provider})
+                store = pcfg.token_store or self._token_store
+                account = pcfg.store_account or provider
+                fallback_rev_ep = self._provider_revocation_endpoints.get(provider) or pcfg.revocation_endpoint
+                for ev_ow in evict_owners:
+                    evicted = self._credentials.pop((ev_ow, provider), None)
+                    if evicted is not None and evicted.oauth_record is not None:
+                        records_to_revoke.append((evicted.oauth_record, fallback_rev_ep))
+                for k in [k for k in self._provider_tools if k[1] == provider]:
+                    self._provider_tools.pop(k, None)
+                self._clear_provider_discovery_state_locked(provider)
+                old_stdio = self._stdio_clients.pop(provider, None)
+                self._stdio_owner_keys.pop(provider, None)
+                self._active_stdio_secrets.pop(provider, None)
+                self._rebuild_tool_cache_locked()
+
+            if store is not None:
+                if not records_to_revoke:
+                    with contextlib.suppress(OAuthStoreError, OSError):
+                        disk_rec = store.load(account)
+                        if disk_rec is not None:
+                            records_to_revoke.append((disk_rec, fallback_rev_ep))
+                with contextlib.suppress(OAuthStoreError, OSError):
+                    deleted = store.delete(account)
+
+            with self._state_lock:
+                self._provider_revocation_endpoints.pop(provider, None)
+                secrets_snap = frozenset(self._known_secrets | self._active_secrets_locked())
+                summary = self._provider_summary_locked(
+                    provider,
+                    pcfg,
+                    owner=ow,
+                    now=time.time(),
+                    tool_counts={"total": 0, "read_only": 0, "write": 0},
+                    tools_detail=[],
+                    secrets_snap=secrets_snap,
+                )
+
+        if old_stdio is not None:
+            with contextlib.suppress(Exception):
+                old_stdio.close()
+        for ev_ow in evict_owners:
+            self._upstream.invalidate_session(ev_ow, provider)
+
+        # T6: Best-effort RFC 7009 revocation AFTER local deletion with 5s total deadline.
+        rev_result = self._revoke_oauth_records_best_effort(
+            provider,
+            records_to_revoke,
+            total_timeout_s=_REVOKE_TIMEOUT_S,
+        )
+        revoked_upstream = bool(rev_result.get("revoked"))
+        self.notify_tools_list_changed(provider=provider)
+        self._record_audit(
+            decision="allowed",
+            method="admin/provider_credentials",
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
+            provider=provider,
+            owner=ow,
+            auth_method=auth_method,
+            reason="logged out and deleted provider credentials"
+            + (" (revoked upstream)" if revoked_upstream else ""),
+        )
+        summary["logged_out"] = True
+        summary["deleted_from_store"] = deleted
+        summary["revoked_upstream"] = revoked_upstream
+        summary["revocation"] = rev_result
         return summary
 
     def set_provider_credentials(
@@ -1828,7 +2412,10 @@ class BouncerCore:
         auth_scheme: str | None = None,
         auth_method: str | None = None,
     ) -> dict[str, Any]:
-        """Set a static bearer/API token or log out a provider in store + live memory (C4)."""
+        """Set a static bearer/API token or log out a provider in store + live memory (C4/T1/T2/T6)."""
+        if logout:
+            return self.logout_provider(provider, owner=owner, auth_method=auth_method)
+
         t0 = time.perf_counter()
         with self._state_lock:
             pcfg = self._providers.get(provider)
@@ -1838,69 +2425,12 @@ class BouncerCore:
             store = pcfg.token_store or self._token_store
             account = pcfg.store_account or provider
 
-        if logout:
-            creds_to_revoke: list[CredentialState] = []
-            old_stdio: StdioMcpClient | None = None
-            with self._state_lock:
-                if owner and owner.strip():
-                    evict_owners = [ow]
-                else:
-                    evict_owners = list({ow} | {o for (o, p) in self._credentials if p == provider})
-                for ev_ow in evict_owners:
-                    existing_cred = self._credentials.get((ev_ow, provider))
-                    if existing_cred is not None:
-                        creds_to_revoke.append(existing_cred)
-
-            # C14: Best-effort RFC 7009 revocation before deleting credentials locally.
-            revoked_upstream = False
-            for cred_item in creds_to_revoke:
-                if self._best_effort_revoke_oauth_record(provider, pcfg, cred_item):
-                    revoked_upstream = True
-
-            deleted = False
-            if store is not None:
-                deleted = store.delete(account)
-            with self._state_lock:
-                for ev_ow in evict_owners:
-                    self._credentials.pop((ev_ow, provider), None)
-                self._provider_tools.pop(provider, None)
-                self._clear_provider_discovery_state_locked(provider)
-                old_stdio = self._stdio_clients.pop(provider, None)
-                self._rebuild_tool_cache_locked()
-                secrets_snap = frozenset(self._known_secrets | self._active_secrets_locked())
-                summary = self._provider_summary_locked(
-                    provider,
-                    pcfg,
-                    owner=ow,
-                    now=time.time(),
-                    tool_counts={"total": 0, "read_only": 0, "write": 0},
-                    tools_detail=[],
-                    secrets_snap=secrets_snap,
-                )
-            if old_stdio is not None:
-                with contextlib.suppress(Exception):
-                    old_stdio.close()
-            for ev_ow in evict_owners:
-                self._upstream.invalidate_session(ev_ow, provider)
-            self._record_audit(
-                decision="allowed",
-                method="admin/provider_credentials",
-                latency_ms=(time.perf_counter() - t0) * 1000.0,
-                provider=provider,
-                owner=ow,
-                auth_method=auth_method,
-                reason="logged out and deleted provider credentials"
-                + (" (revoked upstream)" if revoked_upstream else ""),
-            )
-            summary["logged_out"] = True
-            summary["deleted_from_store"] = deleted
-            summary["revoked_upstream"] = revoked_upstream
-            return summary
-
         clean_token = token.strip() if isinstance(token, str) and token.strip() else ""
         if not clean_token:
             raise ValueError("Provide a non-empty 'token' or set 'logout': true")
         eff_header = validate_auth_header(auth_header) if auth_header is not None else pcfg.auth_header
+        if pcfg.transport == "stdio" and eff_header != "Authorization":
+            validate_stdio_secret_env_name(eff_header, label="auth_header")
         eff_scheme = validate_auth_scheme(auth_scheme) if auth_scheme is not None else pcfg.auth_scheme
         now = time.time()
         rec = OAuthTokenRecord(
@@ -1912,25 +2442,29 @@ class BouncerCore:
             auth_header=eff_header,
             auth_scheme=eff_scheme,
         )
-        if store is not None:
-            store.save(account, rec)
-        self.register_oauth_record(ow, provider, rec, save_pending=False, save_error=None)
+        lock = self._get_refresh_lock(provider)
         old_stdio_restart: StdioMcpClient | None = None
-        with self._state_lock:
-            self._clear_provider_discovery_state_locked(provider)
-            if pcfg.transport == "stdio":
-                old_stdio_restart = self._stdio_clients.pop(provider, None)
-            tcounts, tdetail = self._provider_tool_stats_locked(provider)
-            secrets_snap = frozenset(self._known_secrets | self._active_secrets_locked())
-            summary = self._provider_summary_locked(
-                provider,
-                pcfg,
-                owner=ow,
-                now=time.time(),
-                tool_counts=tcounts,
-                tools_detail=tdetail,
-                secrets_snap=secrets_snap,
-            )
+        with lock:
+            if store is not None:
+                store.save(account, rec)
+            self.register_oauth_record(ow, provider, rec, save_pending=False, save_error=None)
+            with self._state_lock:
+                self._clear_provider_discovery_state_locked(provider)
+                if pcfg.transport == "stdio":
+                    old_stdio_restart = self._stdio_clients.pop(provider, None)
+                    self._stdio_owner_keys.pop(provider, None)
+                ok_key = self._provider_owner_key_locked(ow, provider)
+                tcounts, tdetail = self._provider_tool_stats_locked(provider, owner_key=ok_key)
+                secrets_snap = frozenset(self._known_secrets | self._active_secrets_locked())
+                summary = self._provider_summary_locked(
+                    provider,
+                    pcfg,
+                    owner=ow,
+                    now=time.time(),
+                    tool_counts=tcounts,
+                    tools_detail=tdetail,
+                    secrets_snap=secrets_snap,
+                )
         if old_stdio_restart is not None:
             with contextlib.suppress(Exception):
                 old_stdio_restart.close()
@@ -2148,10 +2682,18 @@ class BouncerCore:
             save_pending=save_pending,
             save_error=save_err,
         )
+        old_stdio_restart: StdioMcpClient | None = None
         with self._state_lock:
-            self._provider_tools.pop(flow.provider, None)
+            for k in [k for k in self._provider_tools if k[1] == flow.provider]:
+                self._provider_tools.pop(k, None)
             self._clear_provider_discovery_state_locked(flow.provider)
+            if pcfg.transport == "stdio":
+                old_stdio_restart = self._stdio_clients.pop(flow.provider, None)
+                self._stdio_owner_keys.pop(flow.provider, None)
             self._rebuild_tool_cache_locked()
+        if old_stdio_restart is not None:
+            with contextlib.suppress(Exception):
+                old_stdio_restart.close()
         self._upstream.invalidate_session(flow.owner, flow.provider)
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -2176,7 +2718,24 @@ class BouncerCore:
     # Grants (ephemeral + named persistent grants, A3 / D4)
     # ------------------------------------------------------------------
 
+    def _known_tool_names_for_grant_locked(self, grant: Grant) -> list[str]:
+        allow_all = "*" in grant.allowed_providers
+        names: list[str] = []
+        seen: set[str] = set()
+        for pname in self._providers:
+            if not (allow_all or pname in grant.allowed_providers):
+                continue
+            ok_key = self._provider_owner_key_locked(grant.owner, pname)
+            for (k_owner, k_prov, _k_raw), ct in self._tool_cache.items():
+                if k_prov == pname and k_owner == ok_key and ct.exposed_name not in seen:
+                    seen.add(ct.exposed_name)
+                    names.append(ct.exposed_name)
+        names.sort()
+        return names
+
     def _find_grant_locked(self, identifier: str, *, now: float | None = None) -> Grant | None:
+        if not isinstance(identifier, str) or not identifier:
+            return None
         direct = self._grants_by_id.get(identifier)
         if direct is not None:
             return direct
@@ -2308,20 +2867,14 @@ class BouncerCore:
                 name=clean_name,
                 persistent=persistent,
             )
+            # R13: Do NOT register grant tokens in _known_secrets (kept strictly for upstream/admin secrets).
+            if persistent and self._grants_store is not None:
+                record_to_save = grant.to_persistent_record()
+                self._grants_store.upsert(record_to_save)
             self._grants_by_id[grant_id] = grant
             self._grant_id_by_hash[token_hash] = grant_id
-            # R13: Do NOT register grant tokens in _known_secrets (kept strictly for upstream/admin secrets).
-            if persistent:
-                record_to_save = grant.to_persistent_record()
-
-        if record_to_save is not None and self._grants_store is not None:
-            try:
-                self._grants_store.upsert(record_to_save)
-            except Exception:
-                with self._state_lock:
-                    self._grants_by_id.pop(grant_id, None)
-                    self._grant_id_by_hash.pop(token_hash, None)
-                raise
+            known_tools = self._known_tool_names_for_grant_locked(grant)
+            out = grant.public_view(now=now, base_url=base_url, known_tools=known_tools)
 
         self._record_audit(
             decision="allowed",
@@ -2336,7 +2889,6 @@ class BouncerCore:
             ),
         )
 
-        out = grant.public_view(now=now, base_url=base_url)
         out["token"] = raw_token
         return out
 
@@ -2347,14 +2899,12 @@ class BouncerCore:
         base_url: str | None = None,
         auth_method: str | None = None,
     ) -> dict[str, Any] | None:
-        """Rotate a grant's capability token (by grant_id or name), returning the new raw token once."""
+        """Atomically rotate a grant's capability token via GrantStore and close its SSE streams (T5/T19)."""
         t0 = time.perf_counter()
         new_token = f"cap_{secrets.token_urlsafe(32)}"
         new_hash = _hash_token(new_token)
+        new_masked = _mask_token(new_token)
         now = time.time()
-        record_to_save: PersistentGrantRecord | None = None
-        old_hash = ""
-        old_masked = ""
 
         with self._state_lock:
             grant = self._find_grant_locked(identifier, now=now)
@@ -2362,27 +2912,31 @@ class BouncerCore:
                 return None
             if grant.revoked:
                 raise ValueError("Cannot rotate a revoked grant")
+            if grant.expires_at is not None and grant.expires_at <= now:
+                raise ValueError("Cannot rotate an expired grant")
+            if grant.persistent and self._grants_store is not None:
+                updated_rec = self._grants_store.rotate(
+                    grant.grant_id,
+                    new_token_hash=new_hash,
+                    new_token_masked=new_masked,
+                    now=now,
+                )
+                if updated_rec is None:
+                    return None
+                if updated_rec.revoked:
+                    grant.revoked = True
+                    raise ValueError("Cannot rotate a revoked grant")
             old_hash = grant.token_hash
-            old_masked = grant.token_masked
             self._grant_id_by_hash.pop(old_hash, None)
             grant.token_hash = new_hash
-            grant.token_masked = _mask_token(new_token)
+            grant.token_masked = new_masked
             self._grant_id_by_hash[new_hash] = grant.grant_id
-            # R13: Do NOT register grant tokens in _known_secrets.
-            if grant.persistent:
-                record_to_save = grant.to_persistent_record()
-            out = grant.public_view(now=now, base_url=base_url)
+            real_grant_id = grant.grant_id
+            known_tools = self._known_tool_names_for_grant_locked(grant)
+            out = grant.public_view(now=now, base_url=base_url, known_tools=known_tools)
 
-        if record_to_save is not None and self._grants_store is not None:
-            try:
-                self._grants_store.upsert(record_to_save)
-            except Exception:
-                with self._state_lock:
-                    self._grant_id_by_hash.pop(new_hash, None)
-                    grant.token_hash = old_hash
-                    grant.token_masked = old_masked
-                    self._grant_id_by_hash[old_hash] = grant.grant_id
-                raise
+        # T19: Immediately terminate any SSE stream opened with the old token.
+        self.close_grant_sse_streams(real_grant_id)
 
         self._record_audit(
             decision="allowed",
@@ -2418,12 +2972,13 @@ class BouncerCore:
         if policy_rules is not None:
             normalized_rules = _normalize_policy_rules(policy_rules)
         changes: list[str] = []
-        record_to_save: PersistentGrantRecord | None = None
         now = time.time()
         with self._state_lock:
             grant = self._find_grant_locked(grant_id, now=now)
             if grant is None:
                 return None
+            if grant.revoked:
+                raise ValueError("Cannot update a revoked grant")
             normalized_providers: tuple[str, ...] | None = None
             if allowed_providers is not None:
                 normalized_providers = _normalize_allowed_providers(
@@ -2431,25 +2986,40 @@ class BouncerCore:
                     known_providers=set(self._providers.keys()),
                 )
             if mode is not None:
-                grant.mode = mode
                 changes.append(f"mode={mode}")
             if allowed_tools is not None:
-                grant.allowed_tools = tuple(allowed_tools)
                 changes.append(f"allowed_tools={','.join(allowed_tools)}")
             if normalized_providers is not None:
-                grant.allowed_providers = normalized_providers
                 changes.append(f"allowed_providers={','.join(normalized_providers)}")
             if normalized_rules is not None:
-                grant.policy_rules = normalized_rules
                 changes.append(f"policy_rules={len(normalized_rules)}")
+            if grant.persistent and changes and self._grants_store is not None:
+                # T5: Update atomically via GrantStore.update_fields under _state_lock (never clobber revoked).
+                updated_rec = self._grants_store.update_fields(
+                    grant.grant_id,
+                    mode=mode,
+                    allowed_tools=allowed_tools,
+                    allowed_providers=list(normalized_providers) if normalized_providers is not None else None,
+                    policy_rules=[r.to_dict() for r in normalized_rules] if normalized_rules is not None else None,
+                    now=now,
+                )
+                if updated_rec is None:
+                    return None
+                if updated_rec.revoked:
+                    grant.revoked = True
+                    raise ValueError("Cannot update a revoked grant")
+            if mode is not None:
+                grant.mode = mode
+            if allowed_tools is not None:
+                grant.allowed_tools = tuple(allowed_tools)
+            if normalized_providers is not None:
+                grant.allowed_providers = normalized_providers
+            if normalized_rules is not None:
+                grant.policy_rules = normalized_rules
             effective_mode = grant.mode
             real_grant_id = grant.grant_id
-            if grant.persistent and changes:
-                record_to_save = grant.to_persistent_record()
-            out = grant.public_view(now=now, base_url=base_url)
-
-        if record_to_save is not None and self._grants_store is not None:
-            self._grants_store.upsert(record_to_save)
+            known_tools = self._known_tool_names_for_grant_locked(grant)
+            out = grant.public_view(now=now, base_url=base_url, known_tools=known_tools)
 
         if changes:
             self.notify_tools_list_changed(grant_ids=(real_grant_id,))
@@ -2471,21 +3041,24 @@ class BouncerCore:
         *,
         auth_method: str | None = None,
     ) -> str | None:
-        """Revoke a grant by grant_id or active name and return its real `grant_id`, or `None` (R3)."""
+        """Atomically revoke a grant by grant_id or unique active name and close SSE streams (T5/T19)."""
         t0 = time.perf_counter()
         now = time.time()
-        record_to_save: PersistentGrantRecord | None = None
         with self._state_lock:
             grant = self._find_grant_locked(identifier, now=now)
             if grant is None:
                 return None
+            if grant.persistent and self._grants_store is not None:
+                revoked_rec = self._grants_store.revoke(grant.grant_id, now=now)
+                if revoked_rec is not None:
+                    real_grant_id = revoked_rec.grant_id
+                else:
+                    real_grant_id = grant.grant_id
+            else:
+                real_grant_id = grant.grant_id
             grant.revoked = True
-            real_grant_id = grant.grant_id
-            if grant.persistent:
-                record_to_save = grant.to_persistent_record()
 
-        if record_to_save is not None and self._grants_store is not None:
-            self._grants_store.upsert(record_to_save)
+        self.close_grant_sse_streams(real_grant_id)
 
         self._record_audit(
             decision="allowed",
@@ -2534,7 +3107,14 @@ class BouncerCore:
             self._prune_expired_grants_locked(now)
             grants = list(self._grants_by_id.values())
             grants.sort(key=lambda g: (g.revoked, -g.created_at))
-            return [g.public_view(now=now, base_url=base_url) for g in grants]
+            return [
+                g.public_view(
+                    now=now,
+                    base_url=base_url,
+                    known_tools=self._known_tool_names_for_grant_locked(g),
+                )
+                for g in grants
+            ]
 
     def authenticate_grant(self, token: str | None) -> tuple[Grant | None, str]:
         if not token:
@@ -2599,12 +3179,13 @@ class BouncerCore:
         self._audit_store.append(entry)
         if self._log_requests:
             stream = self._log_stream if self._log_stream is not None else sys.stderr
-            mode_label = entry["mode"] or "-"
-            tool_label = entry["tool"] or entry["method"]
-            wf_label = entry["workflow"] or "-"
-            lane_label = entry["lane"] or "-"
+            mode_label = escape_log_field(entry["mode"] or "-", max_len=64)
+            dec_label = escape_log_field(decision, max_len=64)
+            tool_label = escape_log_field(entry["tool"] or entry["method"], max_len=192)
+            wf_label = escape_log_field(entry["workflow"] or "-", max_len=128)
+            lane_label = escape_log_field(entry["lane"] or "-", max_len=64)
             line = (
-                f"[bouncer] {mode_label} {decision} tool={tool_label} "
+                f"[bouncer] {mode_label} {dec_label} tool={tool_label} "
                 f"wf={wf_label} lane={lane_label} ({latency_ms:.1f}ms)"
             )
             safe_line = redact_secrets(line, secrets_snap)
@@ -2626,6 +3207,7 @@ class BouncerCore:
         tool: str | None = None,
         limit: int | None = None,
     ) -> list[dict[str, Any]]:
+        eff_limit = _AUDIT_DEFAULT_LIMIT if limit is None else min(max(0, int(limit)), _AUDIT_MAX_LIMIT)
         return self._audit_store.query(
             run_id=run_id,
             workflow=workflow,
@@ -2634,7 +3216,7 @@ class BouncerCore:
             grant=grant,
             provider=provider,
             tool=tool,
-            limit=limit,
+            limit=eff_limit,
         )
 
     # ------------------------------------------------------------------
@@ -2645,105 +3227,20 @@ class BouncerCore:
     def _has_refresh_token(pcfg: ProviderConfig, cred: CredentialState | None) -> bool:
         if cred is None or not cred.refresh_token:
             return False
-        return bool(
-            (cred.oauth_record is not None and cred.oauth_record.token_endpoint)
-            or pcfg.token_url
-        )
+        return bool(cred.oauth_record is not None and cred.oauth_record.token_endpoint)
 
     def get_public_health(self) -> dict[str, Any]:
-        """Return unauthenticated `/health` readiness summary (O2, zero secrets)."""
-        now = time.time()
-        providers_summary: list[dict[str, Any]] = []
+        """Return minimal unauthenticated `/health` readiness summary (T25: zero paths, raw errors, or provider names)."""
         with self._state_lock:
-            tool_counts: dict[str, int] = {pname: 0 for pname in self._providers}
-            for ct in self._tool_cache.values():
-                if ct.provider in tool_counts:
-                    tool_counts[ct.provider] += 1
-            for pname, pcfg in sorted(self._providers.items()):
-                disc_err = bool(self._discovery_errors.get(pname))
-                if pcfg.transport == "stdio":
-                    stdio_client = self._stdio_clients.get(pname)
-                    s_health = stdio_client.health() if stdio_client is not None else None
-                    has_err = disc_err or bool(s_health and s_health.get("last_error"))
-                    providers_summary.append(
-                        {
-                            "provider": pname,
-                            "transport": "stdio",
-                            "status": "error" if has_err else "healthy",
-                            "needs_auth": False,
-                            "tools_count": tool_counts.get(pname, 0),
-                            "running": bool(s_health and s_health.get("running")),
-                            "restart_count": int(s_health["restart_count"]) if s_health else 0,
-                        }
-                    )
-                    continue
-                matched_creds = [
-                    cred for (ow, p), cred in self._credentials.items() if p == pname
-                ]
-                if not matched_creds:
-                    providers_summary.append(
-                        {
-                            "provider": pname,
-                            "transport": pcfg.transport,
-                            "status": "missing",
-                            "needs_auth": True,
-                            "tools_count": tool_counts.get(pname, 0),
-                            "save_pending": False,
-                            "has_discovery_error": disc_err,
-                        }
-                    )
-                    continue
-                # Pick default_owner cred if present, else first registered owner.
-                cred = self._credentials.get((self._default_owner, pname)) or matched_creds[0]
-                expires_in = (
-                    None if cred.expires_at == float("inf") else round(cred.expires_at - now, 1)
-                )
-                if cred.revoked:
-                    status = "revoked"
-                    needs_auth = True
-                elif expires_in is not None and expires_in <= 0:
-                    status = "expired"
-                    needs_auth = not bool(cred.refresh_token)
-                elif expires_in is not None and expires_in <= pcfg.expiring_soon_seconds:
-                    status = "expiring_soon"
-                    needs_auth = False
-                else:
-                    status = "healthy"
-                    needs_auth = False
-                providers_summary.append(
-                    {
-                        "provider": pname,
-                        "transport": pcfg.transport,
-                        "status": status,
-                        "needs_auth": needs_auth,
-                        "tools_count": tool_counts.get(pname, 0),
-                        "save_pending": cred.save_pending,
-                        "has_discovery_error": disc_err,
-                    }
-                )
-            grants_load_error = self._grants_load_error
-
+            provider_count = len(self._providers)
+            grants_load_error = self._grants_load_error is not None
         audit_stats = self._audit_store.stats()
-        overall = "ok"
-        if any(p["status"] in ("revoked", "missing") for p in providers_summary):
-            overall = "needs_auth"
-        elif (
-            any(
-                p["status"] in ("expired", "expiring_soon", "error")
-                or p.get("save_pending")
-                or p.get("has_discovery_error")
-                for p in providers_summary
-            )
-            or audit_stats.get("write_errors", 0) > 0
-            or grants_load_error is not None
-        ):
-            overall = "warning"
+        audit_ok = bool(audit_stats.get("write_errors", 0) == 0)
         return {
-            "status": overall,
+            "ok": audit_ok and not grants_load_error,
             "version": BOUNCER_VERSION,
-            "providers": providers_summary,
-            "audit": audit_stats,
-            "grants_load_error": grants_load_error,
+            "providers": provider_count,
+            "audit_ok": audit_ok,
         }
 
     def get_health(self, owner: str | None = None) -> dict[str, Any]:
@@ -2759,7 +3256,8 @@ class BouncerCore:
             for ow in owners:
                 for pname, pcfg in self._providers.items():
                     cred = self._credentials.get((ow, pname))
-                    disc_err = self._discovery_errors.get(pname)
+                    ok_key = self._provider_owner_key_locked(ow, pname)
+                    disc_err = self._discovery_errors.get((ok_key, pname))
                     safe_disc_err = redact_secrets(disc_err, secrets_snap) if disc_err else None
                     if pcfg.transport == "stdio":
                         stdio_client = self._stdio_clients.get(pname)
@@ -2875,46 +3373,22 @@ class BouncerCore:
         owner: str | None = None,
         base_url: str | None = None,
         audit_limit: int = 100,
+        include_tools: bool = False,
     ) -> dict[str, Any]:
-        """Return providers, cached tool details, grants, summary counters, and newest audit entries."""
+        """Return providers (omitting bulky `tools_detail` unless `include_tools=True`), grants, summary, and audit."""
         now = time.time()
         providers_report: list[dict[str, Any]] = []
         with self._state_lock:
             self._prune_expired_grants_locked(now)
             secrets_snap = frozenset(self._known_secrets | self._active_secrets_locked())
-            tool_counts: dict[str, dict[str, int]] = {
-                pname: {"total": 0, "read_only": 0, "write": 0} for pname in self._providers
-            }
-            tools_detail_by_provider: dict[str, list[dict[str, Any]]] = {
-                pname: [] for pname in self._providers
-            }
-            for ct in self._tool_cache.values():
-                bucket = tool_counts.get(ct.provider)
-                if bucket is not None:
-                    bucket["total"] += 1
-                    if ct.is_read_only:
-                        bucket["read_only"] += 1
-                    else:
-                        bucket["write"] += 1
-                detail_list = tools_detail_by_provider.get(ct.provider)
-                if detail_list is not None:
-                    detail_list.append(
-                        {
-                            "name": ct.exposed_name,
-                            "upstream_name": ct.upstream_name,
-                            "is_read_only": ct.is_read_only,
-                            "reason": ct.classification_reason,
-                        }
-                    )
-            for detail_list in tools_detail_by_provider.values():
-                detail_list.sort(key=lambda item: item["name"])
-
             cred_owners = sorted({owner} if owner else {k[0] for k in self._credentials})
             for pname, pcfg in self._providers.items():
                 matched_owners = [ow for ow in cred_owners if (ow, pname) in self._credentials]
-                tcounts = dict(tool_counts.get(pname, {"total": 0, "read_only": 0, "write": 0}))
-                tdetail = list(tools_detail_by_provider.get(pname, []))
                 if not matched_owners:
+                    ok_key = self._provider_owner_key_locked(owner or self._default_owner, pname)
+                    tcounts, tdetail = self._provider_tool_stats_locked(pname, owner_key=ok_key)
+                    if not tcounts["total"] and owner is None:
+                        tcounts, tdetail = self._provider_tool_stats_locked(pname, owner_key=None)
                     providers_report.append(
                         self._provider_summary_locked(
                             pname,
@@ -2924,10 +3398,13 @@ class BouncerCore:
                             tool_counts=tcounts,
                             tools_detail=tdetail,
                             secrets_snap=secrets_snap,
+                            include_tools=include_tools,
                         )
                     )
                     continue
                 for ow in matched_owners:
+                    ok_key = self._provider_owner_key_locked(ow, pname)
+                    tcounts, tdetail = self._provider_tool_stats_locked(pname, owner_key=ok_key)
                     providers_report.append(
                         self._provider_summary_locked(
                             pname,
@@ -2937,14 +3414,23 @@ class BouncerCore:
                             tool_counts=tcounts,
                             tools_detail=tdetail,
                             secrets_snap=secrets_snap,
+                            include_tools=include_tools,
                         )
                     )
 
             grants_list = list(self._grants_by_id.values())
             grants_list.sort(key=lambda g: (g.revoked, -g.created_at))
-            grants_report = [g.public_view(now=now, base_url=base_url) for g in grants_list]
+            grants_report = [
+                g.public_view(
+                    now=now,
+                    base_url=base_url,
+                    known_tools=self._known_tool_names_for_grant_locked(g),
+                )
+                for g in grants_list
+            ]
 
         audit_list = self._audit_store.query()
+        audit_stats = self._audit_store.stats()
         summary = {
             "allowed": 0,
             "shadowed": 0,
@@ -2957,7 +3443,8 @@ class BouncerCore:
             dec = entry.get("decision")
             if dec in summary:
                 summary[dec] += 1
-        latest_audit = list(reversed(audit_list[-audit_limit:])) if audit_limit > 0 else []
+        eff_audit_limit = min(max(0, int(audit_limit)), _AUDIT_MAX_LIMIT)
+        latest_audit = list(reversed(audit_list[-eff_audit_limit:])) if eff_audit_limit > 0 else []
 
         overall = "ok"
         if any(p["status"] in ("revoked", "missing") for p in providers_report):
@@ -2967,7 +3454,7 @@ class BouncerCore:
             or p.get("save_pending")
             or p.get("discovery_error")
             for p in providers_report
-        ):
+        ) or audit_stats.get("write_errors", 0) > 0:
             overall = "warning"
 
         return {
@@ -2979,6 +3466,7 @@ class BouncerCore:
             "providers": providers_report,
             "grants": grants_report,
             "summary": summary,
+            "audit_stats": audit_stats,
             "audit": latest_audit,
         }
 
@@ -2986,13 +3474,18 @@ class BouncerCore:
     # Single-flight OAuth refresh & pending save retry (C1 / C4)
     # ------------------------------------------------------------------
 
-    def _get_refresh_lock(self, owner: str, provider: str) -> threading.Lock:
-        key = (owner, provider)
+    def _get_refresh_lock(
+        self,
+        owner_or_provider: str,
+        provider: str | None = None,
+    ) -> threading.Lock:
+        """Return per-provider refresh lock (accepts `(provider)` or `(owner, provider)`)."""
+        pname = provider if provider is not None else owner_or_provider
         with self._state_lock:
-            lock = self._refresh_locks.get(key)
+            lock = self._refresh_locks.get(pname)
             if lock is None:
                 lock = threading.Lock()
-                self._refresh_locks[key] = lock
+                self._refresh_locks[pname] = lock
             return lock
 
     def _auth_hint(self, provider: str, pcfg: ProviderConfig | None = None) -> str:
@@ -3000,7 +3493,7 @@ class BouncerCore:
             with self._state_lock:
                 pcfg = self._providers.get(provider)
         if pcfg is not None:
-            return f"bouncer auth login {provider} --url {pcfg.mcp_url}"
+            return f"bouncer auth login {provider} --url {safe_url_for_display(pcfg.mcp_url)}"
         return f"bouncer auth login {provider}"
 
     def _schedule_pending_save_retry(self, key: tuple[str, str] | None = None) -> None:
@@ -3072,11 +3565,11 @@ class BouncerCore:
                 self._save_retry_event.wait(timeout=wait_s)
 
     def _retry_pending_save(self, owner: str, provider: str) -> bool:
-        """Retry saving a rotated credential under per-(owner, provider) refresh lock (C1/R8).
+        """Retry saving a rotated credential under per-provider refresh lock with tombstone check (C1/R8/T6).
 
-        Returns True if saved (or no longer pending), False if save still failed.
+        Returns True if saved (or no longer pending/deleted), False if save still failed.
         """
-        lock = self._get_refresh_lock(owner, provider)
+        lock = self._get_refresh_lock(provider)
         with lock:
             with self._state_lock:
                 pcfg = self._providers.get(provider)
@@ -3087,6 +3580,11 @@ class BouncerCore:
                     or not cred.save_pending
                     or cred.oauth_record is None
                 ):
+                    return True
+                expected_tomb = cred.tombstone
+                if self._credential_tombstones.get(provider, 0) != expected_tomb:
+                    cred.save_pending = False
+                    cred.save_error = None
                     return True
                 store = pcfg.token_store or self._token_store
                 if store is None:
@@ -3100,22 +3598,27 @@ class BouncerCore:
                 err = redact_secrets(str(exc) or type(exc).__name__, self._secrets_snapshot())
                 with self._state_lock:
                     cred = self._credentials.get((owner, provider))
-                    if cred is not None and cred.oauth_record is record:
+                    if (
+                        cred is not None
+                        and cred.oauth_record is record
+                        and self._credential_tombstones.get(provider, 0) == expected_tomb
+                    ):
                         cred.save_error = err
                 return False
 
             with self._state_lock:
                 cred = self._credentials.get((owner, provider))
-                if cred is not None and cred.oauth_record is record:
+                if (
+                    cred is not None
+                    and cred.oauth_record is record
+                    and self._credential_tombstones.get(provider, 0) == expected_tomb
+                ):
                     cred.save_pending = False
                     cred.save_error = None
             return True
 
     def flush_pending_saves(self) -> int:
-        """Flush all pending credential saves (called on shutdown, R8).
-
-        Returns the count of credentials that still could not be persisted.
-        """
+        """Flush all pending credential saves (called on shutdown, R8/T13)."""
         with self._state_lock:
             pending_keys = [
                 k
@@ -3133,7 +3636,10 @@ class BouncerCore:
                     err = redact_secrets(cred.save_error or "unknown error", secrets_snap)
                     still_pending.append((ow, prov, err))
         if still_pending:
-            summary = ", ".join(f"{prov} ({err})" for _, prov, err in still_pending)
+            summary = ", ".join(
+                f"{escape_log_field(prov, max_len=64)} ({escape_log_field(err, max_len=256)})"
+                for _, prov, err in still_pending
+            )
             with contextlib.suppress(OSError):
                 sys.stderr.write(
                     f"[bouncer] warning: {len(still_pending)} rotated credential(s) could not be "
@@ -3185,196 +3691,247 @@ class BouncerCore:
             return self._single_flight_refresh(owner, provider, failed_token=need_proactive_refresh)
         return token
 
+    def _migrate_owner_tool_cache_locked(
+        self,
+        pname: str,
+        old_owner_key: str,
+        new_owner_key: str,
+    ) -> None:
+        if old_owner_key == new_owner_key or old_owner_key == "none" or new_owner_key == "none":
+            return
+        old_key = (old_owner_key, pname)
+        new_key = (new_owner_key, pname)
+        if old_key in self._provider_tools and new_key not in self._provider_tools:
+            self._provider_tools[new_key] = self._provider_tools[old_key]
+            if old_key in self._last_discovered_at:
+                self._last_discovered_at[new_key] = self._last_discovered_at[old_key]
+            self._rebuild_tool_cache_locked()
+
     def _single_flight_refresh(self, owner: str, provider: str, failed_token: str) -> str:
-        """Guarantee at most one OAuth refresh-token rotation across concurrent 401 callers (C1/C4/R2)."""
-        lock = self._get_refresh_lock(owner, provider)
+        """Single-flight OAuth 2.1 refresh under per-provider + cross-process locks, generation, and tombstones (T6/T13/T29)."""
+        lock = self._get_refresh_lock(provider)
         with lock:
-            with self._state_lock:
-                pcfg = self._providers.get(provider)
-                if pcfg is None:
-                    raise NeedsAuthError(provider, "", f"Unknown provider '{provider}'.")
-                hint = self._auth_hint(provider, pcfg)
-                cred = self._credentials.get((owner, provider))
-                if cred is None:
-                    raise NeedsAuthError(
-                        provider,
-                        pcfg.reauth_url,
-                        f"No credentials configured for '{provider}'.",
-                        hint=hint,
-                    )
-                if cred.revoked:
-                    raise NeedsAuthError(
-                        provider,
-                        pcfg.reauth_url,
-                        cred.last_error or f"Credential for '{provider}' is revoked.",
-                        hint=hint,
-                    )
-                # Double-check: another concurrent thread already rotated the token while we waited.
-                if (
-                    cred.access_token != failed_token
-                    and cred.access_token
-                    and time.time() < cred.expires_at
-                ):
-                    return cred.access_token
-                refresh_tok = cred.refresh_token
-                oauth_record = cred.oauth_record
-                save_pending = cred.save_pending
-                current_updated_at = (
-                    oauth_record.updated_at
-                    if (oauth_record is not None and oauth_record.updated_at is not None)
-                    else 0.0
-                )
-                store = pcfg.token_store or self._token_store
-                account = pcfg.store_account or provider
-
-            # C4 + R2: Before spending a single-use refresh token, check if the shared store
-            # already has a strictly NEWER non-expired token (e.g., refreshed by CLI).
-            # NEVER adopt from store if `cred.save_pending` is True (our in-memory token is newer!).
-            if store is not None and not save_pending:
-                stored: OAuthTokenRecord | None = None
-                with contextlib.suppress(OAuthStoreError, OSError):
-                    stored = store.load(account)
-                if (
-                    stored is not None
-                    and stored.access_token
-                    and stored.access_token != failed_token
-                    and not stored.is_expired(skew_seconds=30.0)
-                    and stored.updated_at is not None
-                    and stored.updated_at > current_updated_at
-                ):
-                    with self._state_lock:
-                        cred = self._credentials.get((owner, provider))
-                        if cred is not None:
-                            cred.access_token = stored.access_token
-                            if stored.refresh_token:
-                                cred.refresh_token = stored.refresh_token
-                                self._register_secret_locked(stored.refresh_token)
-                            cred.expires_at = (
-                                stored.expires_at if stored.expires_at is not None else float("inf")
-                            )
-                            cred.oauth_record = stored
-                            cred.revoked = False
-                            cred.last_error = None
-                            cred.save_pending = False
-                            cred.save_error = None
-                        self._register_secret_locked(stored.access_token)
-                    return stored.access_token
-
-            if not refresh_tok:
-                with self._state_lock:
-                    cred = self._credentials.get((owner, provider))
-                    if cred is not None:
-                        cred.revoked = True
-                        cred.last_error = "No refresh token available."
-                raise NeedsAuthError(provider, pcfg.reauth_url, "No refresh token available.", hint=hint)
-
-            # Real OAuth 2.1 token record refresh (C1: update memory FIRST, tolerate save failure).
-            if oauth_record is not None and oauth_record.token_endpoint:
-                try:
-                    updated, save_err = oauth_refresh_token_ex(
-                        oauth_record,
-                        store=store,
-                        account=account,
-                        timeout=self._upstream_timeout_s,
-                        ssl_context=self._ssl_context,
-                    )
-                except OAuthLoginRequiredError as exc:
-                    err_desc = redact_secrets(str(exc), self._secrets_snapshot())
-                    with self._state_lock:
-                        cred = self._credentials.get((owner, provider))
-                        if cred is not None:
-                            cred.revoked = True
-                            cred.last_error = err_desc
-                    raise NeedsAuthError(provider, pcfg.reauth_url, err_desc, hint=hint) from None
-                except OAuthError as exc:
-                    raise UpstreamError(provider, None, redact_secrets(str(exc), self._secrets_snapshot())) from exc
-
-                now = time.time()
-                with self._state_lock:
-                    cred = self._credentials.get((owner, provider))
-                    if cred is not None:
-                        cred.access_token = updated.access_token
-                        if updated.refresh_token:
-                            cred.refresh_token = updated.refresh_token
-                            self._register_secret_locked(updated.refresh_token)
-                        cred.expires_at = (
-                            updated.expires_at if updated.expires_at is not None else float("inf")
-                        )
-                        cred.oauth_record = updated
-                        cred.revoked = False
-                        cred.last_error = None
-                        cred.refresh_count += 1
-                        cred.last_refreshed_at = now
-                        if save_err is not None:
-                            secrets_snap = frozenset(self._known_secrets | self._active_secrets_locked())
-                            cred.save_pending = True
-                            cred.save_error = redact_secrets(save_err, secrets_snap)
-                        else:
-                            cred.save_pending = False
-                            cred.save_error = None
-                    self._register_secret_locked(updated.access_token)
-                if save_err is not None:
-                    self._schedule_pending_save_retry((owner, provider))
-                return updated.access_token
-
-            if not pcfg.token_url:
-                err_desc = f"No OAuth token endpoint configured for '{provider}'."
-                with self._state_lock:
-                    cred = self._credentials.get((owner, provider))
-                    if cred is not None:
-                        cred.revoked = True
-                        cred.last_error = err_desc
-                raise NeedsAuthError(provider, pcfg.reauth_url, err_desc, hint=hint)
-
+            xproc_cm = (
+                cross_process_lock(self._refresh_lock_path, timeout_s=_REFRESH_LOCK_TIMEOUT_S)
+                if self._refresh_lock_path is not None
+                else contextlib.nullcontext()
+            )
             try:
-                status, body = http_form_post(
-                    pcfg.token_url,
-                    {
-                        "grant_type": "refresh_token",
-                        "refresh_token": refresh_tok,
-                        "client_id": pcfg.client_id or "databeets-bouncer",
-                        "provider": provider,
-                    },
-                    timeout=self._upstream_timeout_s,
-                )
-            except OSError as exc:
-                raise UpstreamError(provider, None, f"Token endpoint unreachable: {exc}") from exc
+                with xproc_cm:
+                    with self._state_lock:
+                        pcfg = self._providers.get(provider)
+                        if pcfg is None:
+                            raise NeedsAuthError(provider, "", f"Unknown provider '{provider}'.")
+                        hint = self._auth_hint(provider, pcfg)
+                        cred = self._credentials.get((owner, provider))
+                        if cred is None:
+                            raise NeedsAuthError(
+                                provider,
+                                pcfg.reauth_url,
+                                f"No credentials configured for '{provider}'.",
+                                hint=hint,
+                            )
+                        if cred.revoked:
+                            raise NeedsAuthError(
+                                provider,
+                                pcfg.reauth_url,
+                                cred.last_error or f"Credential for '{provider}' is revoked.",
+                                hint=hint,
+                            )
+                        start_tombstone = self._credential_tombstones.get(provider, 0)
+                        old_owner_key = self._provider_owner_key_locked(owner, provider)
+                        # Double-check: another concurrent thread already rotated the token while we waited.
+                        if (
+                            cred.access_token != failed_token
+                            and cred.access_token
+                            and time.time() < cred.expires_at
+                        ):
+                            return cred.access_token
+                        refresh_tok = cred.refresh_token
+                        oauth_record = cred.oauth_record
+                        save_pending = cred.save_pending
+                        current_gen = oauth_record.generation if oauth_record is not None else -1
+                        store = pcfg.token_store or self._token_store
+                        account = pcfg.store_account or provider
 
-            if status == 200 and body and isinstance(body.get("access_token"), str):
-                new_access = body["access_token"]
-                new_refresh = body.get("refresh_token")
-                expires_in = _coerce_expires_in(body.get("expires_in", 3600))
-                now = time.time()
-                with self._state_lock:
-                    cred = self._credentials.get((owner, provider))
-                    if cred is not None:
-                        cred.access_token = new_access
-                        if isinstance(new_refresh, str) and new_refresh:
-                            cred.refresh_token = new_refresh
-                            self._register_secret_locked(new_refresh)
-                        cred.expires_at = now + expires_in
-                        cred.revoked = False
-                        cred.last_error = None
-                        cred.refresh_count += 1
-                        cred.last_refreshed_at = now
-                    self._register_secret_locked(new_access)
-                return new_access
+                    # T13: Re-read store under both locks; compare monotonic generation (not wall-clock updated_at).
+                    if store is not None and not save_pending:
+                        stored: OAuthTokenRecord | None = None
+                        with contextlib.suppress(OAuthStoreError, OSError):
+                            stored = store.load(account)
+                        if stored is not None and not _credential_matches_provider(pcfg, stored):
+                            self._emit_warning(
+                                f"ignored stored credential for provider={provider} during refresh: URL mismatch"
+                            )
+                            stored = None
+                        if stored is not None and stored.access_token:
+                            gen_newer = stored.generation > current_gen
+                            same_gen_different = (
+                                stored.generation >= current_gen
+                                and stored.access_token != failed_token
+                                and stored.access_token != (oauth_record.access_token if oauth_record else "")
+                            )
+                            if gen_newer or same_gen_different:
+                                if not stored.is_expired(skew_seconds=30.0) and stored.access_token != failed_token:
+                                    with self._state_lock:
+                                        if self._credential_tombstones.get(provider, 0) != start_tombstone:
+                                            raise NeedsAuthError(
+                                                provider,
+                                                pcfg.reauth_url,
+                                                f"Credential for '{provider}' was logged out or removed during refresh.",
+                                                hint=hint,
+                                            )
+                                        cred = self._credentials.get((owner, provider))
+                                        if cred is not None:
+                                            cred.access_token = stored.access_token
+                                            if stored.refresh_token:
+                                                cred.refresh_token = stored.refresh_token
+                                                self._register_secret_locked(stored.refresh_token)
+                                            cred.expires_at = (
+                                                stored.expires_at if stored.expires_at is not None else float("inf")
+                                            )
+                                            cred.oauth_record = stored
+                                            cred.revoked = False
+                                            cred.last_error = None
+                                            cred.save_pending = False
+                                            cred.save_error = None
+                                            cred.tombstone = start_tombstone
+                                            self._register_secret_locked(stored.access_token)
+                                            new_owner_key = self._provider_owner_key_locked(owner, provider)
+                                            self._migrate_owner_tool_cache_locked(provider, old_owner_key, new_owner_key)
+                                    return stored.access_token
+                                if gen_newer and stored.refresh_token:
+                                    # Adopt newer generation's refresh token before spending.
+                                    oauth_record = stored
+                                    refresh_tok = stored.refresh_token
+                                    current_gen = stored.generation
 
-            if status in (400, 401, 403):
-                err_desc = "Refresh token rejected; re-authentication required."
-                if body and isinstance(body.get("error_description"), str):
-                    err_desc = body["error_description"]
-                elif body and isinstance(body.get("error"), str):
-                    err_desc = body["error"]
-                err_desc = redact_secrets(err_desc, self._secrets_snapshot())
-                with self._state_lock:
-                    cred = self._credentials.get((owner, provider))
-                    if cred is not None:
-                        cred.revoked = True
-                        cred.last_error = err_desc
-                raise NeedsAuthError(provider, pcfg.reauth_url, err_desc, hint=hint)
+                    if not refresh_tok:
+                        with self._state_lock:
+                            if self._credential_tombstones.get(provider, 0) == start_tombstone:
+                                cred = self._credentials.get((owner, provider))
+                                if cred is not None:
+                                    cred.revoked = True
+                                    cred.last_error = "No refresh token available."
+                        raise NeedsAuthError(provider, pcfg.reauth_url, "No refresh token available.", hint=hint)
 
-            raise UpstreamError(provider, status, f"OAuth refresh returned HTTP {status}.")
+                    if oauth_record is None or not oauth_record.token_endpoint:
+                        err_desc = f"No OAuth token endpoint configured for '{provider}'."
+                        with self._state_lock:
+                            if self._credential_tombstones.get(provider, 0) == start_tombstone:
+                                cred = self._credentials.get((owner, provider))
+                                if cred is not None:
+                                    cred.revoked = True
+                                    cred.last_error = err_desc
+                        raise NeedsAuthError(provider, pcfg.reauth_url, err_desc, hint=hint)
+
+                    # T6: persist=False so we check tombstone BEFORE writing rotated token to store.
+                    try:
+                        updated, _ = oauth_refresh_token_ex(
+                            oauth_record,
+                            store=store,
+                            account=account,
+                            persist=False,
+                            timeout=self._upstream_timeout_s,
+                            ssl_context=self._ssl_context,
+                        )
+                    except OAuthLoginRequiredError as exc:
+                        err_desc = redact_secrets(str(exc), self._secrets_snapshot())
+                        with self._state_lock:
+                            if self._credential_tombstones.get(provider, 0) == start_tombstone:
+                                cred = self._credentials.get((owner, provider))
+                                if cred is not None:
+                                    cred.revoked = True
+                                    cred.last_error = err_desc
+                        raise NeedsAuthError(provider, pcfg.reauth_url, err_desc, hint=hint) from None
+                    except OAuthError as exc:
+                        raise UpstreamError(
+                            provider, None, redact_secrets(str(exc), self._secrets_snapshot())
+                        ) from exc
+
+                    # T6: Verify credential was NOT logged out or removed while refresh was in flight.
+                    with self._state_lock:
+                        if (
+                            self._credential_tombstones.get(provider, 0) != start_tombstone
+                            or provider not in self._providers
+                            or (owner, provider) not in self._credentials
+                        ):
+                            raise NeedsAuthError(
+                                provider,
+                                pcfg.reauth_url,
+                                f"Credential for '{provider}' was logged out or removed during refresh.",
+                                hint=hint,
+                            )
+
+                    save_err: str | None = None
+                    if store is not None and account:
+                        try:
+                            store.save(account, updated)
+                        except Exception as exc:
+                            save_err = sanitize_secret_text(
+                                str(exc) or type(exc).__name__,
+                                secrets_to_redact=(
+                                    updated.access_token,
+                                    updated.refresh_token,
+                                    updated.client_secret,
+                                    oauth_record.access_token,
+                                    oauth_record.refresh_token,
+                                ),
+                                scrub_b64_slices=True,
+                            )
+
+                    now = time.time()
+                    discarded = False
+                    with self._state_lock:
+                        if (
+                            self._credential_tombstones.get(provider, 0) != start_tombstone
+                            or provider not in self._providers
+                        ):
+                            discarded = True
+                        else:
+                            cred = self._credentials.get((owner, provider))
+                            if cred is None:
+                                discarded = True
+                            else:
+                                cred.access_token = updated.access_token
+                                if updated.refresh_token:
+                                    cred.refresh_token = updated.refresh_token
+                                    self._register_secret_locked(updated.refresh_token)
+                                cred.expires_at = (
+                                    updated.expires_at if updated.expires_at is not None else float("inf")
+                                )
+                                cred.oauth_record = updated
+                                cred.revoked = False
+                                cred.last_error = None
+                                cred.refresh_count += 1
+                                cred.last_refreshed_at = now
+                                cred.tombstone = start_tombstone
+                                if save_err is not None:
+                                    secrets_snap = frozenset(self._known_secrets | self._active_secrets_locked())
+                                    cred.save_pending = True
+                                    cred.save_error = redact_secrets(save_err, secrets_snap)
+                                else:
+                                    cred.save_pending = False
+                                    cred.save_error = None
+                                self._register_secret_locked(updated.access_token)
+                                new_owner_key = self._provider_owner_key_locked(owner, provider)
+                                self._migrate_owner_tool_cache_locked(provider, old_owner_key, new_owner_key)
+                    if discarded:
+                        raise NeedsAuthError(
+                            provider,
+                            pcfg.reauth_url,
+                            f"Credential for '{provider}' was logged out or removed during refresh.",
+                            hint=hint,
+                        )
+                    if save_err is not None:
+                        self._schedule_pending_save_retry((owner, provider))
+                    return updated.access_token
+            except TimeoutError:
+                raise UpstreamError(
+                    provider,
+                    None,
+                    f"Timed out waiting for cross-process refresh lock for '{provider}'.",
+                ) from None
 
     def force_refresh(
         self,
@@ -3526,42 +4083,64 @@ class BouncerCore:
         owner: str,
         provider: str,
         payload: dict[str, Any],
+        *,
+        grant_id: str | None = None,
+        timeout_s: float | None = None,
     ) -> dict[str, Any]:
-        """Forward a JSON-RPC request via Streamable HTTP or supervised stdio child process (L1)."""
+        """Forward a JSON-RPC request via Streamable HTTP or supervised stdio child process (L1/T7)."""
         with self._state_lock:
             pcfg = self._providers.get(provider)
             cred = self._credentials.get((owner, provider))
         if pcfg is None:
             raise UpstreamError(provider, None, f"Unknown provider '{provider}'.")
 
+        eff_timeout = self._upstream_timeout_s if timeout_s is None else max(0.01, float(timeout_s))
         if pcfg.transport == "stdio":
             client = self._get_or_create_stdio_client(owner, provider)
             method = str(payload.get("method", ""))
             params = payload.get("params")
             client_req_id = payload.get("id")
-            if client_req_id is not None:
-                with self._state_lock:
-                    self._inflight_stdio_requests[client_req_id] = provider
+            cancel_key: tuple[str, Any] | None = None
+            if (
+                grant_id is not None
+                and "id" in payload
+                and _is_valid_jsonrpc_id(client_req_id)
+                and client_req_id is not None
+            ):
+                cancel_key = (grant_id, client_req_id)
             try:
+                if (
+                    method == "tools/call"
+                    and isinstance(params, dict)
+                    and isinstance(params.get("name"), str)
+                ):
+                    raw_args = params.get("arguments")
+                    return client.call_tool(
+                        params["name"],
+                        raw_args if isinstance(raw_args, dict) else {},
+                        timeout_s=eff_timeout,
+                        cancel_key=cancel_key,
+                    )
                 return client.request(
                     method,
                     params if isinstance(params, dict) else None,
-                    timeout_s=self._upstream_timeout_s,
+                    timeout_s=eff_timeout,
+                    cancel_key=cancel_key,
                 )
             except StdioTransportError as exc:
                 raise UpstreamError(provider, exc.status, exc.detail) from exc
-            finally:
-                if client_req_id is not None:
-                    with self._state_lock:
-                        if self._inflight_stdio_requests.get(client_req_id) == provider:
-                            self._inflight_stdio_requests.pop(client_req_id, None)
 
         token = self._current_access_token(owner, provider)
         oauth_rec = cred.oauth_record if cred is not None else None
         auth_header = oauth_rec.auth_header if oauth_rec is not None else pcfg.auth_header
         auth_scheme = oauth_rec.auth_scheme if oauth_rec is not None else pcfg.auth_scheme
+        if timeout_s is not None:
+            upstream_client = copy.copy(self._upstream)
+            upstream_client._timeout_s = eff_timeout
+        else:
+            upstream_client = self._upstream
         try:
-            return self._upstream.request(
+            return upstream_client.request(
                 owner,
                 provider,
                 pcfg.mcp_url,
@@ -3599,12 +4178,15 @@ class BouncerCore:
         )
 
     def _rebuild_tool_cache_locked(self) -> None:
-        """Rebuild tool caches with mandatory `<provider>__<tool>` namespacing (A1/D3) and per-provider classification (S2/D2)."""
-        rebuilt: dict[tuple[str, str], CachedTool] = {}
-        rebuilt_by_exposed: dict[str, CachedTool] = {}
-        for pname, pcfg in self._providers.items():
+        """Rebuild owner-keyed tool caches with mandatory `<provider>__<tool>` namespacing (A1/T19)."""
+        rebuilt: dict[tuple[str, str, str], CachedTool] = {}
+        rebuilt_by_exposed: dict[tuple[str, str], CachedTool] = {}
+        for (owner_key, pname), tdefs in self._provider_tools.items():
+            pcfg = self._providers.get(pname)
+            if pcfg is None:
+                continue
             policy = self._provider_policy_locked(pcfg)
-            for tdef in self._provider_tools.get(pname, ()):
+            for tdef in tdefs:
                 raw_name = tdef["name"]
                 exposed_name = make_exposed_name(pname, raw_name)
                 exposed_def = {**tdef, "name": exposed_name}
@@ -3618,43 +4200,87 @@ class BouncerCore:
                     classification_reason=reason,
                     raw_tool_def=dict(tdef),
                 )
-                rebuilt[(pname, raw_name)] = cached
-                rebuilt_by_exposed[exposed_name] = cached
+                rebuilt[(owner_key, pname, raw_name)] = cached
+                rebuilt_by_exposed[(owner_key, exposed_name)] = cached
         self._tool_cache = rebuilt
         self._tool_cache_by_exposed = rebuilt_by_exposed
 
-    def _get_discovery_lock(self, pname: str) -> threading.Lock:
+    def _get_discovery_lock(self, owner_key: str, pname: str) -> threading.Lock:
+        key = (owner_key, pname)
         with self._state_lock:
-            lock = self._discovery_locks.get(pname)
+            lock = self._discovery_locks.get(key)
             if lock is None:
                 lock = threading.Lock()
-                self._discovery_locks[pname] = lock
+                self._discovery_locks[key] = lock
             return lock
+
+    @staticmethod
+    def _filter_discovered_tools(
+        pname: str,
+        raw_defs: Sequence[Any],
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        """Validate tool names, deduplicate keeping first, and enforce JSON depth <= 64 (T16/T28)."""
+        valid: list[dict[str, Any]] = []
+        warnings: list[str] = []
+        seen_names: set[str] = set()
+        for tdef in raw_defs:
+            if not isinstance(tdef, dict):
+                warnings.append("dropped non-object tool entry")
+                continue
+            raw_name = tdef.get("name")
+            if not _validate_tool_name(raw_name):
+                warnings.append(
+                    f"dropped tool with invalid name ({escape_log_field(repr(raw_name), max_len=64)})"
+                )
+                continue
+            if raw_name in seen_names:
+                warnings.append(
+                    f"dropped duplicate tool {escape_log_field(raw_name, max_len=64)}"
+                )
+                continue
+            if not check_json_depth(tdef, max_depth=_MAX_SCHEMA_DEPTH):
+                warnings.append(
+                    f"dropped tool {escape_log_field(raw_name, max_len=64)}: schema nesting exceeds depth {_MAX_SCHEMA_DEPTH}"
+                )
+                continue
+            seen_names.add(raw_name)
+            valid.append(tdef)
+        return valid, warnings
 
     def _fetch_provider_tools(
         self,
         owner: str,
         pname: str,
     ) -> tuple[str, list[dict[str, Any]] | None, dict[str, Any] | None, str | None]:
-        """Fetch paginated `tools/list` from a single HTTP or stdio provider."""
+        """Fetch paginated `tools/list` under a single monotonic deadline with strict validation (T16/T28)."""
         with self._state_lock:
             pcfg = self._providers.get(pname)
         if pcfg is None:
             return pname, None, None, f"Unknown provider '{pname}'."
 
+        deadline = time.monotonic() + max(0.05, float(self._upstream_timeout_s))
         if pcfg.transport == "stdio":
             try:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return pname, None, None, f"Provider '{pname}' tools/list timed out."
                 client = self._get_or_create_stdio_client(owner, pname)
-                defs = client.list_tools(timeout_s=self._upstream_timeout_s)
-                return pname, defs, None, None
+                defs = client.list_tools(timeout_s=remaining)
+                filtered, warnings = self._filter_discovered_tools(pname, defs)
+                warn_msg = "; ".join(warnings) if warnings else None
+                return pname, filtered, None, warn_msg
             except (StdioTransportError, UpstreamError) as exc:
                 return pname, None, None, str(exc)
 
         cursor: str | None = None
+        seen_cursors: set[str] = set()
         provider_ok = False
-        provider_defs: list[dict[str, Any]] = []
+        provider_defs: list[Any] = []
         try:
             for page in range(10):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return pname, None, None, f"Provider '{pname}' tools/list timed out."
                 params: dict[str, Any] = {"cursor": cursor} if cursor else {}
                 resp = self._call_upstream_mcp(
                     owner,
@@ -3665,6 +4291,7 @@ class BouncerCore:
                         "method": "tools/list",
                         "params": params,
                     },
+                    timeout_s=remaining,
                 )
                 result = resp.get("result")
                 if not isinstance(result, dict):
@@ -3677,11 +4304,12 @@ class BouncerCore:
                 if not isinstance(tools, list):
                     break
                 provider_ok = True
-                for tdef in tools:
-                    if isinstance(tdef, dict) and isinstance(tdef.get("name"), str) and tdef["name"]:
-                        provider_defs.append(tdef)
+                provider_defs.extend(tools)
                 next_cursor = result.get("nextCursor")
                 if isinstance(next_cursor, str) and next_cursor:
+                    if next_cursor in seen_cursors:
+                        break
+                    seen_cursors.add(next_cursor)
                     cursor = next_cursor
                 else:
                     break
@@ -3700,45 +4328,47 @@ class BouncerCore:
         except UpstreamError as exc:
             return pname, None, None, exc.detail
         if provider_ok:
-            return pname, provider_defs, None, None
+            filtered, warnings = self._filter_discovered_tools(pname, provider_defs)
+            warn_msg = "; ".join(warnings) if warnings else None
+            return pname, filtered, None, warn_msg
         return pname, None, None, f"Provider '{pname}' returned invalid tools/list response."
 
     def _discover_single_provider(
         self,
         owner: str,
+        owner_key: str,
         pname: str,
         *,
         force: bool = False,
         wait_started_at: float | None = None,
-    ) -> dict[str, Any] | None:
-        """Single-flight per-provider discovery with failure backoff (R10).
+    ) -> tuple[dict[str, Any] | None, bool]:
+        """Single-flight owner-keyed per-provider discovery with failure backoff (R10/T16/T19).
 
-        Returns a `needs_auth_item` dict if the provider requires auth, else `None`.
+        Returns `(needs_auth_item_or_none, updated_tools_flag)`.
         """
         started = time.time() if wait_started_at is None else wait_started_at
-        lock = self._get_discovery_lock(pname)
+        cache_key = (owner_key, pname)
+        lock = self._get_discovery_lock(owner_key, pname)
         with lock:
             now = time.time()
             now_mono = time.monotonic()
             with self._state_lock:
                 if pname not in self._providers:
-                    return None
-                last_ts = self._last_discovered_at.get(pname)
-                # Another concurrent caller just refreshed this provider while we waited.
+                    return None, False
+                last_ts = self._last_discovered_at.get(cache_key)
                 if last_ts is not None:
                     if force and last_ts >= started:
-                        return None
+                        return None, False
                     if (
                         not force
                         and self._tool_cache_ttl_s > 0.0
                         and (now - last_ts) < self._tool_cache_ttl_s
                     ):
-                        return None
-                # Respect failure backoff window (5s -> 15s -> 60s).
-                backoff_until = self._discovery_backoff_until.get(pname, 0.0)
+                        return None, False
+                backoff_until = self._discovery_backoff_until.get(cache_key, 0.0)
                 if now_mono < backoff_until:
-                    cached_na = self._discovery_needs_auth.get(pname)
-                    return dict(cached_na) if cached_na is not None else None
+                    cached_na = self._discovery_needs_auth.get(cache_key)
+                    return (dict(cached_na) if cached_na is not None else None), False
 
             _, defs, needs_auth_item, err_detail = self._fetch_provider_tools(owner, pname)
             fetch_now = time.time()
@@ -3748,39 +4378,66 @@ class BouncerCore:
                 secrets_snap = frozenset(self._known_secrets | self._active_secrets_locked())
                 if defs is not None:
                     if pname in self._providers:
-                        self._provider_tools[pname] = defs
-                        self._last_discovered_at[pname] = fetch_now
-                        self._discovery_errors.pop(pname, None)
-                        self._discovery_needs_auth.pop(pname, None)
-                        self._discovery_failures.pop(pname, None)
-                        self._discovery_backoff_until.pop(pname, None)
-                        for key in [k for k in self._unknown_tool_cache if k[0] == pname]:
+                        self._provider_tools[cache_key] = defs
+                        self._last_discovered_at[cache_key] = fetch_now
+                        if err_detail:
+                            # Preserve diagnostic warnings for dropped invalid/deep/duplicate tools (T16/T28).
+                            self._discovery_errors[cache_key] = redact_secrets(err_detail, secrets_snap)
+                        else:
+                            self._discovery_errors.pop(cache_key, None)
+                        self._discovery_needs_auth.pop(cache_key, None)
+                        self._discovery_failures.pop(cache_key, None)
+                        self._discovery_backoff_until.pop(cache_key, None)
+                        for key in [k for k in self._unknown_tool_cache if k[1] == pname]:
                             self._unknown_tool_cache.pop(key, None)
                         self._rebuild_tool_cache_locked()
-                    return None
+                        return None, True
+                    return None, False
 
-                # Failure path: record exponential backoff (5s -> 15s -> 60s) and retain stale tools.
                 if pname in self._providers:
-                    fails = self._discovery_failures.get(pname, 0) + 1
-                    self._discovery_failures[pname] = fails
+                    fails = self._discovery_failures.get(cache_key, 0) + 1
+                    self._discovery_failures[cache_key] = fails
                     delay = _DISCOVERY_BACKOFF_SCHEDULE[
                         min(fails - 1, len(_DISCOVERY_BACKOFF_SCHEDULE) - 1)
                     ]
-                    self._discovery_backoff_until[pname] = fetch_mono + delay
+                    self._discovery_backoff_until[cache_key] = fetch_mono + delay
                     if err_detail:
-                        self._discovery_errors[pname] = redact_secrets(err_detail, secrets_snap)
+                        self._discovery_errors[cache_key] = redact_secrets(err_detail, secrets_snap)
                     if needs_auth_item is not None:
-                        self._discovery_needs_auth[pname] = dict(needs_auth_item)
+                        self._discovery_needs_auth[cache_key] = dict(needs_auth_item)
                     else:
-                        self._discovery_needs_auth.pop(pname, None)
-                return needs_auth_item
+                        self._discovery_needs_auth.pop(cache_key, None)
+                return needs_auth_item, False
 
-    def _background_refresh_provider(self, owner: str, pname: str) -> None:
+    def _run_background_discovery(
+        self,
+        owner: str,
+        owner_key: str,
+        pname: str,
+        *,
+        force: bool,
+        wait_started_at: float,
+        notify_on_complete: bool = True,
+    ) -> dict[str, Any] | None:
+        cache_key = (owner_key, pname)
+        updated = False
         try:
-            self._discover_single_provider(owner, pname, force=False)
+            na, updated = self._discover_single_provider(
+                owner,
+                owner_key,
+                pname,
+                force=force,
+                wait_started_at=wait_started_at,
+            )
+            return na
         finally:
             with self._state_lock:
-                self._discovery_in_flight.discard(pname)
+                self._discovery_in_flight.discard(cache_key)
+                sync_entry = self._discovery_sync_events.pop(cache_key, None)
+            if sync_entry is not None:
+                sync_entry[0].set()
+            if notify_on_complete and updated:
+                self.notify_tools_list_changed(provider=pname)
 
     def _discover_tools(
         self,
@@ -3788,13 +4445,17 @@ class BouncerCore:
         *,
         allowed_providers: Sequence[str] | None = None,
         force: bool = False,
+        budget_s: float | None = None,
     ) -> tuple[list[CachedTool], list[dict[str, Any]]]:
-        """Single-flight TTL-cached parallel `tools/list` discovery with backoff & background refresh (A6/R10)."""
+        """Owner-keyed, budgeted, single-flight parallel `tools/list` discovery (A6/R10/T16/T19)."""
         now = time.time()
         now_mono = time.monotonic()
-        sync_providers: list[str] = []
-        bg_providers: list[str] = []
+        sync_targets: list[tuple[str, str]] = []
+        bg_targets: list[tuple[str, str]] = []
+        join_events: list[tuple[tuple[str, str], threading.Event, float]] = []
         backoff_needs_auth: list[dict[str, Any]] = []
+        provider_owner_keys: dict[str, str] = {}
+        sync_deadline = now_mono + (30.0 if budget_s is None else max(0.0, budget_s))
 
         with self._state_lock:
             all_provider_names = list(self._providers.keys())
@@ -3805,7 +4466,10 @@ class BouncerCore:
                 provider_names = [pname for pname in all_provider_names if pname in allowed_set]
 
             for pname in provider_names:
-                last_ts = self._last_discovered_at.get(pname)
+                owner_key = self._provider_owner_key_locked(owner, pname)
+                provider_owner_keys[pname] = owner_key
+                cache_key = (owner_key, pname)
+                last_ts = self._last_discovered_at.get(cache_key)
                 is_stale = (
                     force
                     or last_ts is None
@@ -3814,63 +4478,127 @@ class BouncerCore:
                 )
                 if not is_stale:
                     continue
-                backoff_until = self._discovery_backoff_until.get(pname, 0.0)
+                backoff_until = self._discovery_backoff_until.get(cache_key, 0.0)
                 if now_mono < backoff_until:
-                    cached_na = self._discovery_needs_auth.get(pname)
+                    cached_na = self._discovery_needs_auth.get(cache_key)
                     if cached_na is not None:
                         backoff_needs_auth.append(dict(cached_na))
                     continue
-                # Stale-while-revalidate: serve existing cached tools immediately & refresh in background.
+                if cache_key in self._discovery_in_flight and not force:
+                    # Join an in-flight cold discovery only within its initial sync budget;
+                    # stale-while-revalidate refreshes (already cached) return immediately.
+                    if cache_key not in self._provider_tools:
+                        sync_entry = self._discovery_sync_events.get(cache_key)
+                        if sync_entry is not None and now_mono < sync_entry[1]:
+                            join_events.append((cache_key, sync_entry[0], min(sync_deadline, sync_entry[1])))
+                    continue
                 if (
                     not force
                     and self._tool_cache_ttl_s > 0.0
-                    and pname in self._provider_tools
+                    and cache_key in self._provider_tools
                 ):
-                    if pname not in self._discovery_in_flight:
-                        self._discovery_in_flight.add(pname)
-                        bg_providers.append(pname)
+                    self._discovery_in_flight.add(cache_key)
+                    bg_targets.append(cache_key)
                 else:
-                    sync_providers.append(pname)
+                    if not force:
+                        self._discovery_in_flight.add(cache_key)
+                        self._discovery_sync_events[cache_key] = (threading.Event(), sync_deadline)
+                    sync_targets.append(cache_key)
 
-        for pname in bg_providers:
+        for owner_key, pname in bg_targets:
             try:
-                self._discovery_pool.submit(self._background_refresh_provider, owner, pname)
+                self._discovery_pool.submit(
+                    self._run_background_discovery,
+                    owner,
+                    owner_key,
+                    pname,
+                    force=False,
+                    wait_started_at=now,
+                    notify_on_complete=True,
+                )
             except RuntimeError:
                 with self._state_lock:
-                    self._discovery_in_flight.discard(pname)
+                    self._discovery_in_flight.discard((owner_key, pname))
 
         needs_auth_items: list[dict[str, Any]] = list(backoff_needs_auth)
-        if len(sync_providers) == 1:
-            na = self._discover_single_provider(
-                owner,
-                sync_providers[0],
-                force=force,
-                wait_started_at=now,
-            )
-            if na is not None:
-                needs_auth_items.append(na)
-        elif len(sync_providers) > 1:
-            futures = [
-                self._discovery_pool.submit(
-                    self._discover_single_provider,
-                    owner,
-                    pname,
-                    force=force,
-                    wait_started_at=now,
-                )
-                for pname in sync_providers
-            ]
-            for fut in futures:
-                na = fut.result()
+        if sync_targets:
+            if budget_s is None and len(sync_targets) == 1:
+                owner_key, pname = sync_targets[0]
+                if force:
+                    na, _ = self._discover_single_provider(
+                        owner,
+                        owner_key,
+                        pname,
+                        force=True,
+                        wait_started_at=now,
+                    )
+                else:
+                    na = self._run_background_discovery(
+                        owner,
+                        owner_key,
+                        pname,
+                        force=False,
+                        wait_started_at=now,
+                        notify_on_complete=False,
+                    )
                 if na is not None:
                     needs_auth_items.append(na)
+            else:
+                future_map: dict[concurrent.futures.Future[dict[str, Any] | None], tuple[str, str]] = {}
+                for owner_key, pname in sync_targets:
+                    try:
+                        if force:
+                            fut = self._discovery_pool.submit(
+                                lambda ok=owner_key, pn=pname: self._discover_single_provider(
+                                    owner, ok, pn, force=True, wait_started_at=now
+                                )[0]
+                            )
+                        else:
+                            fut = self._discovery_pool.submit(
+                                self._run_background_discovery,
+                                owner,
+                                owner_key,
+                                pname,
+                                force=False,
+                                wait_started_at=now,
+                                notify_on_complete=True,
+                            )
+                        future_map[fut] = (owner_key, pname)
+                    except RuntimeError:
+                        if not force:
+                            with self._state_lock:
+                                self._discovery_in_flight.discard((owner_key, pname))
+                                sync_entry = self._discovery_sync_events.pop((owner_key, pname), None)
+                            if sync_entry is not None:
+                                sync_entry[0].set()
+                if future_map:
+                    done, _not_done = concurrent.futures.wait(
+                        future_map.keys(),
+                        timeout=budget_s,
+                    )
+                    for fut in done:
+                        with contextlib.suppress(Exception):
+                            na = fut.result()
+                            if na is not None:
+                                needs_auth_items.append(na)
 
-        provider_set = set(provider_names)
+        if join_events:
+            seen_na_providers = {item.get("provider") for item in needs_auth_items if isinstance(item, dict)}
+            for cache_key, ev, ev_deadline in join_events:
+                remaining = ev_deadline - time.monotonic()
+                if remaining > 0.0:
+                    ev.wait(timeout=remaining)
+                with self._state_lock:
+                    cached_na = self._discovery_needs_auth.get(cache_key)
+                    if cached_na is not None and cached_na.get("provider") not in seen_na_providers:
+                        needs_auth_items.append(dict(cached_na))
+                        seen_na_providers.add(cached_na.get("provider"))
+
         with self._state_lock:
             discovered = [
                 ct
-                for ct in self._tool_cache.values()
-                if ct.provider in provider_set
+                for (ok_k, pname, _raw), ct in self._tool_cache.items()
+                if provider_owner_keys.get(pname) == ok_k
             ]
         return discovered, needs_auth_items
 
@@ -3884,14 +4612,26 @@ class BouncerCore:
         discovered, needs_auth_items = self._discover_tools(
             grant.owner,
             allowed_providers=allowed_providers,
+            budget_s=self._tools_list_budget_s,
         )
         allow_all_providers = "*" in allowed_providers
         filtered: list[dict[str, Any]] = []
+        with self._state_lock:
+            provider_policies = {
+                pname: self._provider_policy_locked(pcfg)
+                for pname, pcfg in self._providers.items()
+            }
         for ct in discovered:
             if not (allow_all_providers or ct.provider in allowed_providers):
                 continue
             if not tool_matches_allowlist(ct.exposed_name, allowed_tools):
                 continue
+            # T16: Re-evaluate classify_tool live instead of trusting stale cached is_read_only.
+            current_policy = provider_policies.get(ct.provider)
+            if current_policy is not None and ct.raw_tool_def:
+                is_ro, _ = classify_tool(ct.raw_tool_def, current_policy)
+            else:
+                is_ro = ct.is_read_only
             eff_mode = resolve_effective_mode(
                 default_mode=mode,
                 exposed_name=ct.exposed_name,
@@ -3899,10 +4639,10 @@ class BouncerCore:
             )
             if eff_mode == "deny":
                 continue
-            if eff_mode == "readonly" and not ct.is_read_only:
+            if eff_mode == "readonly" and not is_ro:
                 continue
             # P2: Strip outputSchema for shadow-intercepted write tools so clients don't reject plain text receipts.
-            if eff_mode == "shadow" and not ct.is_read_only and "outputSchema" in ct.definition:
+            if eff_mode == "shadow" and not is_ro and "outputSchema" in ct.definition:
                 tool_def = {k: v for k, v in ct.definition.items() if k != "outputSchema"}
             else:
                 tool_def = ct.definition
@@ -3960,8 +4700,13 @@ class BouncerCore:
             allowed_tools = grant.allowed_tools
             allowed_providers = grant.allowed_providers
             policy_rules = grant.policy_rules
-            cached = self._tool_cache.get(split) if split is not None else None
             known_providers = set(self._providers.keys())
+            if split is not None:
+                ok_key = self._provider_owner_key_locked(grant.owner, split[0])
+                cached = self._tool_cache.get((ok_key, split[0], split[1]))
+            else:
+                ok_key = "none"
+                cached = None
 
         allow_all_providers = "*" in allowed_providers
 
@@ -4058,13 +4803,14 @@ class BouncerCore:
             )
             return jsonrpc_error(req_id, ERR_INVALID_PARAMS, msg)
 
-        # 2. On cache miss, consult negative unknown-tool cache (15s TTL) or refresh target provider (A6/R10).
+        # 2. On cache miss, consult grant-scoped negative unknown-tool cache (15s TTL) or refresh (A6/R10/T19).
         if cached is None:
             now_mono = time.monotonic()
             with self._state_lock:
-                neg_until = self._unknown_tool_cache.get((target_provider, upstream_name), 0.0)
-                provider_neg_until = self._unknown_tool_rediscover_after.get(target_provider, 0.0)
-                provider_known_cached = target_provider in self._provider_tools
+                neg_until = self._unknown_tool_cache.get((grant.grant_id, target_provider, upstream_name), 0.0)
+                provider_neg_until = self._unknown_tool_rediscover_after.get((grant.grant_id, target_provider), 0.0)
+                cur_ok_key = self._provider_owner_key_locked(grant.owner, target_provider)
+                provider_known_cached = (cur_ok_key, target_provider) in self._provider_tools
             if now_mono < neg_until or (provider_known_cached and now_mono < provider_neg_until):
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 msg = f"Unknown tool '{tool_name}'."
@@ -4086,12 +4832,13 @@ class BouncerCore:
                 force=True,
             )
             with self._state_lock:
-                cached = self._tool_cache.get((target_provider, upstream_name))
-                disc_err = self._discovery_errors.get(target_provider)
+                cur_ok_key = self._provider_owner_key_locked(grant.owner, target_provider)
+                cached = self._tool_cache.get((cur_ok_key, target_provider, upstream_name))
+                disc_err = self._discovery_errors.get((cur_ok_key, target_provider))
                 if cached is None and not needs_auth_items and not disc_err:
                     neg_expiry = time.monotonic() + _UNKNOWN_TOOL_CACHE_TTL_S
-                    self._unknown_tool_cache[(target_provider, upstream_name)] = neg_expiry
-                    self._unknown_tool_rediscover_after[target_provider] = neg_expiry
+                    self._unknown_tool_cache[(grant.grant_id, target_provider, upstream_name)] = neg_expiry
+                    self._unknown_tool_rediscover_after[(grant.grant_id, target_provider)] = neg_expiry
             if cached is None:
                 for item in needs_auth_items:
                     if item["provider"] == target_provider:
@@ -4230,6 +4977,7 @@ class BouncerCore:
                     "method": "tools/call",
                     "params": {"name": cached.upstream_name, "arguments": arguments},
                 },
+                grant_id=grant.grant_id,
             )
         except NeedsAuthError as exc:
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -4325,8 +5073,12 @@ class _HeaderReadTimeoutError(Exception):
     """Raised when reading request line + headers exceeds the total wall-clock deadline (R9)."""
 
 
+class _BodyReadTimeoutError(Exception):
+    """Raised when reading the request body exceeds the total wall-clock deadline (T15)."""
+
+
 class _DeadlineSocketIO(io.RawIOBase):
-    """RawIOBase wrapper enforcing a strict wall-clock header deadline and prompt keep-alive shutdown (R9)."""
+    """RawIOBase wrapper enforcing wall-clock header/body deadlines and prompt keep-alive shutdown (R9/T15)."""
 
     def __init__(
         self,
@@ -4335,7 +5087,7 @@ class _DeadlineSocketIO(io.RawIOBase):
         shutting_down: threading.Event,
         header_deadline_s: float = _HEADER_READ_DEADLINE_S,
         keepalive_timeout_s: float = _KEEPALIVE_TIMEOUT_S,
-        body_timeout_s: float = 10.0,
+        body_timeout_s: float = _BODY_READ_DEADLINE_S,
     ) -> None:
         self._sock = sock
         self._shutting_down = shutting_down
@@ -4343,6 +5095,7 @@ class _DeadlineSocketIO(io.RawIOBase):
         self._keepalive_timeout_s = float(keepalive_timeout_s)
         self._body_timeout_s = float(body_timeout_s)
         self._deadline: float | None = None
+        self._body_mode = False
         self._idle_mode = False
         self._idle_deadline = 0.0
 
@@ -4351,15 +5104,28 @@ class _DeadlineSocketIO(io.RawIOBase):
 
     def begin_header_read(self) -> None:
         self._idle_mode = False
+        self._body_mode = False
         self._deadline = time.monotonic() + self._header_deadline_s
+
+    def begin_body_read(self, timeout_s: float | None = None) -> None:
+        self._idle_mode = False
+        self._body_mode = True
+        budget = self._body_timeout_s if timeout_s is None else float(timeout_s)
+        self._deadline = time.monotonic() + max(0.01, budget)
+
+    def end_body_read(self) -> None:
+        self._body_mode = False
+        self._deadline = None
 
     def begin_idle_keepalive(self) -> None:
         self._idle_mode = True
+        self._body_mode = False
         self._deadline = None
         self._idle_deadline = time.monotonic() + self._keepalive_timeout_s
 
     def end_header_read(self) -> None:
         self._idle_mode = False
+        self._body_mode = False
         self._deadline = None
 
     def readinto(self, b: Any) -> int:
@@ -4380,21 +5146,105 @@ class _DeadlineSocketIO(io.RawIOBase):
                     return 0
                 if n > 0:
                     self._idle_mode = False
+                    self._body_mode = False
                     self._deadline = time.monotonic() + self._header_deadline_s
                 return n
 
         if self._deadline is not None:
             remaining = self._deadline - time.monotonic()
             if remaining <= 0:
+                if self._body_mode:
+                    raise _BodyReadTimeoutError("body read deadline exceeded")
                 raise _HeaderReadTimeoutError("header read deadline exceeded")
             self._sock.settimeout(remaining)
             try:
                 return self._sock.recv_into(b)
             except TimeoutError:
+                if self._body_mode:
+                    raise _BodyReadTimeoutError("body read deadline exceeded") from None
                 raise _HeaderReadTimeoutError("header read deadline exceeded") from None
 
         self._sock.settimeout(self._body_timeout_s)
         return self._sock.recv_into(b)
+
+
+def _sse_stream_loop(
+    conn: socket.socket,
+    sse_wfile: Any,
+    grant: Grant,
+    q: queue.Queue[str | None],
+    core: BouncerCore,
+    shutting_down: threading.Event,
+) -> None:
+    """Serve an accepted SSE stream outside the 64-worker HTTP request pool (T15)."""
+    last_ping = time.monotonic()
+    try:
+        while not shutting_down.is_set():
+            if grant.revoked or (grant.expires_at is not None and time.time() >= grant.expires_at):
+                break
+            if _is_socket_closed(conn):
+                break
+            try:
+                msg = q.get(timeout=0.25)
+            except queue.Empty:
+                now_mono = time.monotonic()
+                if (now_mono - last_ping) >= 15.0:
+                    last_ping = now_mono
+                    try:
+                        conn.settimeout(5.0)
+                        sse_wfile.write(b": keepalive\n\n")
+                        sse_wfile.flush()
+                    except OSError:
+                        break
+                continue
+            if msg is None:
+                break
+            try:
+                conn.settimeout(5.0)
+                sse_wfile.write(msg.encode("utf-8"))
+                sse_wfile.flush()
+                last_ping = time.monotonic()
+            except OSError:
+                break
+    finally:
+        core.unsubscribe_sse(grant.grant_id, q)
+        with contextlib.suppress(OSError):
+            sse_wfile.close()
+        with contextlib.suppress(OSError):
+            conn.shutdown(socket.SHUT_RDWR)
+        with contextlib.suppress(OSError):
+            conn.close()
+
+
+class _HeaderValidatingReader:
+    """Thin proxy validating raw HTTP header names (RFC 9110 tchar+) during parse_request (T26)."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+        self._line_idx = 0
+        self.bad_header = False
+
+    def readline(self, size: int = -1) -> bytes:
+        line = self._inner.readline(size)
+        idx = self._line_idx
+        self._line_idx += 1
+        # Line 0 is the HTTP request line; validate lines 1..N until blank line.
+        if idx == 0 or not line or line in (b"\r\n", b"\n"):
+            return line
+        stripped = line.rstrip(b"\r\n")
+        if not stripped:
+            return line
+        if stripped[0:1] in (b" ", b"\t") or b":" not in stripped:
+            self.bad_header = True
+            return b"\r\n"
+        name, _ = stripped.split(b":", 1)
+        if _RFC9110_HEADER_NAME_RE.fullmatch(name) is None:
+            self.bad_header = True
+            return b"\r\n"
+        return line
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
 
 
 class BouncerHandler(BaseHTTPRequestHandler):
@@ -4402,7 +5252,7 @@ class BouncerHandler(BaseHTTPRequestHandler):
     server: BouncerServer
     _header_read_deadline_s: float = _HEADER_READ_DEADLINE_S
     _keepalive_timeout_s: float = _KEEPALIVE_TIMEOUT_S
-    _body_timeout_s: float = 10.0
+    _body_timeout_s: float = _BODY_READ_DEADLINE_S
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
@@ -4414,19 +5264,30 @@ class BouncerHandler(BaseHTTPRequestHandler):
 
     def setup(self) -> None:
         super().setup()
-        # Replace default makefile rfile with deadline-enforcing BufferedReader (R9).
         with contextlib.suppress(Exception):
             self.rfile.close()
+        body_timeout = float(getattr(self.server, "body_timeout_s", self._body_timeout_s))
         self._deadline_io = _DeadlineSocketIO(
             self.connection,
             shutting_down=self.server._shutting_down,
             header_deadline_s=self._header_read_deadline_s,
             keepalive_timeout_s=self._keepalive_timeout_s,
-            body_timeout_s=self._body_timeout_s,
+            body_timeout_s=body_timeout,
         )
         self.rfile = io.BufferedReader(self._deadline_io)
         self._req_count = 0
         self._body_consumed = False
+        self._socket_handed_off = False
+
+    def finish(self) -> None:
+        if getattr(self, "_socket_handed_off", False):
+            # Close handler's own rfile/wfile wrappers (sse_wfile keeps the underlying socket open).
+            with contextlib.suppress(Exception):
+                self.wfile.close()
+            with contextlib.suppress(Exception):
+                self.rfile.close()
+            return
+        super().finish()
 
     def handle_one_request(self) -> None:
         self._body_consumed = False
@@ -4452,21 +5313,37 @@ class BouncerHandler(BaseHTTPRequestHandler):
                 self.wfile.flush()
 
     def parse_request(self) -> bool:
-        ok = super().parse_request()
-        self._deadline_io.end_header_read()
+        real_rfile = self.rfile
+        proxy = _HeaderValidatingReader(real_rfile)
+        self.rfile = proxy  # type: ignore[assignment]
+        try:
+            ok = super().parse_request()
+        finally:
+            self.rfile = real_rfile
+            self._deadline_io.end_header_read()
+        if proxy.bad_header:
+            self.close_connection = True
+            self._send_json(400, {"error": "malformed header name"})
+            return False
+        if ok and self.headers:
+            for raw_name in self.headers.keys():
+                if _RFC9110_HEADER_NAME_RE.fullmatch(raw_name.encode("latin-1", "replace")) is None:
+                    self.close_connection = True
+                    self._send_json(400, {"error": "malformed header name"})
+                    return False
         return ok
 
     def _has_unread_body(self) -> bool:
-        """Return True if request carries a non-zero Content-Length body that was not consumed (R18)."""
+        """Return True if request carries a non-zero Content-Length body that was not consumed (R18/T26)."""
         if getattr(self, "_body_consumed", False):
             return False
         raw_cl = self.headers.get("Content-Length") if hasattr(self, "headers") and self.headers else None
         if raw_cl is None:
             return False
-        try:
-            return int(raw_cl) > 0
-        except ValueError:
+        cleaned = raw_cl.strip(" \t")
+        if _STRICT_CONTENT_LENGTH_RE.fullmatch(cleaned) is None or len(cleaned) > 20:
             return True
+        return int(cleaned) > 0
 
     def _send_json(
         self,
@@ -4560,7 +5437,7 @@ class BouncerHandler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def _check_smuggling_headers(self) -> bool:
-        """Strictly reject ANY Transfer-Encoding header or duplicate/invalid Content-Length (S3/R18)."""
+        """Strictly reject ANY Transfer-Encoding header or duplicate/malformed Content-Length (S3/R18/T26)."""
         cl_values = self.headers.get_all("Content-Length") or []
         te_values = self.headers.get_all("Transfer-Encoding") or []
         if te_values or len(cl_values) > 1:
@@ -4568,30 +5445,56 @@ class BouncerHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": "Transfer-Encoding and duplicate Content-Length headers are rejected"})
             return False
         if len(cl_values) == 1:
-            try:
-                parsed_cl = int(cl_values[0].strip())
-                if parsed_cl < 0:
-                    raise ValueError("negative content-length")
-            except ValueError:
+            cleaned = cl_values[0].strip(" \t")
+            if _STRICT_CONTENT_LENGTH_RE.fullmatch(cleaned) is None:
                 self.close_connection = True
                 self._send_json(400, {"error": "invalid content-length"})
+                return False
+            if len(cleaned) > 20:
+                self.close_connection = True
+                self._send_json(413, {"error": "payload too large"})
                 return False
         return True
 
     def _read_json_body(self, *, allow_empty: bool = False) -> tuple[bool, dict[str, Any] | None]:
         if not self._check_smuggling_headers():
             return False, None
-        try:
-            length = int(self.headers.get("Content-Length", "0"))
-        except ValueError:
-            self.close_connection = True
-            self._send_json(400, {"error": "invalid content-length"})
-            return False, None
+        raw_cl = self.headers.get("Content-Length")
+        if raw_cl is None:
+            length = 0
+        else:
+            cleaned = raw_cl.strip(" \t")
+            if _STRICT_CONTENT_LENGTH_RE.fullmatch(cleaned) is None or len(cleaned) > 20:
+                self.close_connection = True
+                self._send_json(400, {"error": "invalid content-length"})
+                return False, None
+            length = int(cleaned)
         if length < 0 or length > MAX_BODY_BYTES:
             self.close_connection = True
             self._send_json(413, {"error": "payload too large"})
             return False, None
-        raw = self.rfile.read(length) if length else b""
+        if length:
+            # T15: Enforce a single monotonic wall-clock deadline across the entire body read.
+            body_timeout = float(getattr(self.server, "body_timeout_s", self._body_timeout_s))
+            self._deadline_io.begin_body_read(timeout_s=body_timeout)
+            try:
+                raw = self.rfile.read(length)
+            except (_BodyReadTimeoutError, TimeoutError):
+                self.close_connection = True
+                self._send_json(408, {"error": "request body timeout"})
+                return False, None
+            except OSError:
+                self.close_connection = True
+                self._send_json(400, {"error": "incomplete request body"})
+                return False, None
+            finally:
+                self._deadline_io.end_body_read()
+            if len(raw) < length:
+                self.close_connection = True
+                self._send_json(400, {"error": "incomplete request body"})
+                return False, None
+        else:
+            raw = b""
         self._body_consumed = True
         if not raw or (allow_empty and not raw.strip()):
             if allow_empty:
@@ -4600,8 +5503,16 @@ class BouncerHandler(BaseHTTPRequestHandler):
             return False, None
         try:
             decoded = json.loads(raw.decode("utf-8"))
+        except RecursionError:
+            self.close_connection = True
+            self._send_json(400, {"error": "JSON nesting too deep"})
+            return False, None
         except (UnicodeDecodeError, json.JSONDecodeError):
             self._send_json(400, jsonrpc_error(None, ERR_PARSE, "Parse error"))
+            return False, None
+        if not check_json_depth(decoded, max_depth=DEFAULT_MAX_JSON_DEPTH):
+            self.close_connection = True
+            self._send_json(400, {"error": "JSON nesting too deep"})
             return False, None
         if not isinstance(decoded, dict):
             self._send_json(400, jsonrpc_error(None, ERR_INVALID_REQUEST, "JSON object required"))
@@ -4649,10 +5560,9 @@ class BouncerHandler(BaseHTTPRequestHandler):
         return True
 
     def _require_admin(self, *, allow_session: bool = True) -> str | None:
-        """Authenticate an admin request via Unix socket, Bearer admin secret, or Bearer UI session (R1/E1/E2/R22).
+        """Authenticate an admin request via Unix socket OR Bearer UI session token (T24/F2: no TCP bearer secret).
 
-        Cookie authentication is completely disabled (cookie-only requests always receive 401).
-        Returns `"unix_socket"`, `"bearer"`, `"session"`, or `None` (having already sent an error response).
+        Cookie authentication is completely disabled. Returns `"unix_socket"`, `"session"`, or `None`.
         """
         if getattr(self.server, "is_unix_socket", False):
             return "unix_socket"
@@ -4668,15 +5578,12 @@ class BouncerHandler(BaseHTTPRequestHandler):
             self._send_json(401, {"error": "unauthorized"}, {"WWW-Authenticate": 'Bearer realm="admin"'})
             return None
 
-        if self.server.core.verify_admin(token):
-            return "bearer"
-
         if self.server.core.verify_admin_session(token):
             if not allow_session:
                 self.close_connection = True
                 self._send_json(
                     403,
-                    {"error": "endpoint requires bearer admin secret or Unix socket"},
+                    {"error": "endpoint requires local Unix socket"},
                 )
                 return None
             if self.command in ("POST", "PATCH", "DELETE"):
@@ -4744,11 +5651,8 @@ class BouncerHandler(BaseHTTPRequestHandler):
         )
 
     def _handle_mcp_sse(self, *, url_token: str | None = None) -> None:
-        """Serve `GET /mcp[/<token>]` SSE stream for `notifications/tools/list_changed` (P1)."""
-        origin = self.headers.get("Origin")
-        if origin is not None and not _is_loopback_origin(origin):
-            self.close_connection = True
-            self._send_json(403, {"error": "cross-origin /mcp request rejected"})
+        """Serve `GET /mcp[/<token>]` SSE stream decoupled from the 64-worker request pool (P1/T15/T26)."""
+        if not self._require_same_origin_if_present():
             return
         if not self._validate_mcp_protocol_header():
             return
@@ -4770,6 +5674,17 @@ class BouncerHandler(BaseHTTPRequestHandler):
             )
             return
 
+        q = self.server.core.try_subscribe_sse(
+            grant.grant_id,
+            allowed_providers=grant.allowed_providers,
+            max_per_grant=_MAX_SSE_PER_GRANT,
+            max_total=_MAX_SSE_TOTAL,
+        )
+        if q is None:
+            self.close_connection = True
+            self._send_json(429, {"error": "too many active SSE streams"})
+            return
+
         self.close_connection = True
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -4780,16 +5695,41 @@ class BouncerHandler(BaseHTTPRequestHandler):
             self.wfile.write(b": connected\n\n")
             self.wfile.flush()
         except OSError:
+            self.server.core.unsubscribe_sse(grant.grant_id, q)
             return
 
-        q = self.server.core.subscribe_sse(grant.grant_id)
+        sse_executor = getattr(self.server, "_sse_executor", None)
+        if sse_executor is not None:
+            conn = self.connection
+            sse_wfile = conn.makefile("wb", buffering=0)
+            try:
+                sse_executor.submit(
+                    _sse_stream_loop,
+                    conn,
+                    sse_wfile,
+                    grant,
+                    q,
+                    self.server.core,
+                    self.server._shutting_down,
+                )
+                self._socket_handed_off = True
+                return
+            except RuntimeError:
+                with contextlib.suppress(OSError):
+                    sse_wfile.close()
+                self.server.core.unsubscribe_sse(grant.grant_id, q)
+                return
+
+        # Fallback (e.g. if served without dedicated SSE pool)
         last_ping = time.monotonic()
         try:
             while not self.server._shutting_down.is_set():
                 if grant.revoked or (grant.expires_at is not None and time.time() >= grant.expires_at):
                     break
+                if _is_socket_closed(self.connection):
+                    break
                 try:
-                    msg = q.get(timeout=0.5)
+                    msg = q.get(timeout=0.25)
                 except queue.Empty:
                     now_mono = time.monotonic()
                     if (now_mono - last_ping) >= 15.0:
@@ -4921,6 +5861,8 @@ class BouncerHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/health":
+            if not self._require_loopback_host():
+                return
             self._send_json(200, self.server.core.get_public_health())
             return
 
@@ -4950,23 +5892,47 @@ class BouncerHandler(BaseHTTPRequestHandler):
                 return
             if path == "/admin/overview":
                 owner = qs.get("owner", [None])[0]
+                inc_raw = qs.get("include_tools", [""])[0].strip().lower()
+                include_tools = inc_raw in ("1", "true", "yes")
                 self._send_json(
                     200,
                     self.server.core.get_overview(
                         owner=owner,
                         base_url=self.server.display_base_url,
                         audit_limit=100,
+                        include_tools=include_tools,
                     ),
                 )
                 return
+            if path.startswith("/admin/providers/") and path.endswith("/tools"):
+                raw_provider = path[len("/admin/providers/") : -len("/tools")]
+                if not raw_provider or "/" in raw_provider:
+                    self._send_json(400, {"error": "invalid provider"})
+                    return
+                provider = unquote(raw_provider)
+                if not provider or "/" in provider:
+                    self._send_json(400, {"error": "invalid provider"})
+                    return
+                owner = qs.get("owner", [None])[0]
+                try:
+                    payload = self.server.core.get_provider_tools(provider, owner=owner)
+                except KeyError:
+                    self._send_json(404, {"error": f"provider '{provider}' not found"})
+                    return
+                self._send_json(200, payload)
+                return
             if path == "/admin/audit":
-                limit_val: int | None = None
+                limit_val: int = _AUDIT_DEFAULT_LIMIT
                 if "limit" in qs:
                     try:
-                        limit_val = int(qs["limit"][0])
+                        parsed_limit = int(qs["limit"][0])
                     except ValueError:
                         self._send_json(400, {"error": "invalid limit"})
                         return
+                    if parsed_limit < 0:
+                        self._send_json(400, {"error": "invalid limit"})
+                        return
+                    limit_val = min(parsed_limit, _AUDIT_MAX_LIMIT)
                 entries = self.server.core.get_audit(
                     run_id=qs.get("run_id", [None])[0],
                     workflow=qs.get("workflow", [None])[0],
@@ -5057,10 +6023,7 @@ class BouncerHandler(BaseHTTPRequestHandler):
         path = parsed.path
         is_mcp, _ = _parse_mcp_route(path)
         if is_mcp:
-            origin = self.headers.get("Origin")
-            if origin is not None and not _is_loopback_origin(origin):
-                self.close_connection = True
-                self._send_json(403, {"error": "cross-origin /mcp request rejected"})
+            if not self._require_same_origin_if_present():
                 return
             if not self._validate_mcp_protocol_header():
                 return
@@ -5106,12 +6069,10 @@ class BouncerHandler(BaseHTTPRequestHandler):
                 self.close_connection = True
                 self._send_json(400, {"error": "invalid provider"})
                 return
-            qs = parse_qs(parsed.query)
-            keep_raw = qs.get("keep_credentials", [""])[0].strip().lower()
-            keep_creds = keep_raw in ("1", "true", "yes")
+            # T2: Always delete stored credentials on provider removal so re-adding cannot inherit them.
             if self.server.core.remove_provider(
                 provider,
-                delete_credentials=not keep_creds,
+                delete_credentials=True,
                 auth_method=auth_method,
             ):
                 self._send_json(
@@ -5119,7 +6080,7 @@ class BouncerHandler(BaseHTTPRequestHandler):
                     {
                         "removed": True,
                         "provider": provider,
-                        "credentials_deleted": not keep_creds,
+                        "credentials_deleted": True,
                     },
                 )
             else:
@@ -5131,10 +6092,11 @@ class BouncerHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         if not self._check_smuggling_headers():
             return
-        path = urlsplit(self.path).path
+        parsed = urlsplit(self.path)
+        path = parsed.path
 
         if path == "/admin/ui/login-code":
-            # R22: Only Unix socket or Bearer admin secret can mint login codes (refuse UI session with 403).
+            # T24/F2: Strictly Unix socket ONLY (403 for session, 401 for TCP bearer/unauth).
             auth_method = self._require_admin(allow_session=False)
             if auth_method is None:
                 return
@@ -5178,8 +6140,33 @@ class BouncerHandler(BaseHTTPRequestHandler):
             auth_method = self._require_admin(allow_session=True)
             if auth_method is None:
                 return
-            ok, _ = self._read_json_body(allow_empty=True)
-            if not ok:
+            ok, body = self._read_json_body(allow_empty=True)
+            if not ok or body is None:
+                return
+            qs = parse_qs(parsed.query)
+            all_qs = qs.get("all", [""])[0].strip().lower() in ("1", "true", "yes")
+            all_body = body.get("all", False)
+            if not isinstance(all_body, bool):
+                self._send_json(400, {"error": "all must be a boolean"})
+                return
+            if all_qs or all_body:
+                revoked_count = self.server.core.revoke_all_admin_sessions()
+                self.server.core._record_audit(
+                    decision="allowed",
+                    method="admin/logout",
+                    latency_ms=0.0,
+                    auth_method=auth_method,
+                    reason=f"revoked all UI sessions (count={revoked_count})",
+                )
+                self._send_json(
+                    200,
+                    {
+                        "logged_out": True,
+                        "session_revoked": revoked_count > 0,
+                        "revoked_count": revoked_count,
+                        "all": True,
+                    },
+                )
                 return
             token = extract_bearer_token(self.headers.get("Authorization"))
             revoked = self.server.core.revoke_admin_session(token) if auth_method == "session" else False
@@ -5305,12 +6292,57 @@ class BouncerHandler(BaseHTTPRequestHandler):
                 return
             name_val = body.get("name")
             transport_val = body.get("transport", "http")
-            url_val = body.get("url", "" if transport_val == "stdio" else None)
+            raw_transport_lc = transport_val.strip().lower() if isinstance(transport_val, str) else ""
+            # T1 + F1 + Zero-Secrets-In-Browser Policy: strictly gate stdio & secrets to local Unix socket.
+            if auth_method != "unix_socket":
+                has_stdio_field = any(k in body for k in _STDIO_FORBIDDEN_BROWSER_KEYS)
+                if raw_transport_lc == "stdio" or has_stdio_field:
+                    self.close_connection = True
+                    self._send_json(
+                        403,
+                        {
+                            "error": (
+                                "stdio providers can only be configured locally via bouncer.toml "
+                                "or the CLI over the Unix socket"
+                            )
+                        },
+                    )
+                    return
+                for sec_key in ("token", "client_secret"):
+                    if sec_key in body:
+                        sec_val = body[sec_key]
+                        if sec_val is not None and (not isinstance(sec_val, str) or bool(sec_val.strip())):
+                            self.close_connection = True
+                            self._send_json(
+                                403,
+                                {
+                                    "error": (
+                                        "Secrets cannot be submitted over TCP/browser. "
+                                        "Use the local CLI with --token-clipboard or --client-secret-clipboard."
+                                    )
+                                },
+                            )
+                            return
+                browser_auth = body.get("auth", "oauth")
+                if not isinstance(browser_auth, str) or browser_auth.strip().lower() not in ("oauth", "none"):
+                    self.close_connection = True
+                    self._send_json(
+                        403,
+                        {
+                            "error": (
+                                "Browser sessions may only configure HTTP/SSE providers with auth 'oauth' or 'none'."
+                            )
+                        },
+                    )
+                    return
+
+            url_val = body.get("url", "" if raw_transport_lc == "stdio" else None)
             command_val = body.get("command")
             args_val = body.get("args", [])
             env_val = body.get("env", {})
+            secret_env_val = body.get("secret_env", {})
             cwd_val = body.get("cwd")
-            auth_val = body.get("auth", "static" if transport_val == "stdio" else "oauth")
+            auth_val = body.get("auth", "static" if raw_transport_lc == "stdio" else "oauth")
             auth_header_val = body.get("auth_header", "Authorization")
             auth_scheme_val = body.get("auth_scheme", "Bearer")
             client_id_val = body.get("client_id")
@@ -5329,7 +6361,7 @@ class BouncerHandler(BaseHTTPRequestHandler):
             if not isinstance(name_val, str) or not isinstance(transport_val, str):
                 self._send_json(400, {"error": "name and transport must be strings"})
                 return
-            if transport_val.strip().lower() != "stdio" and not isinstance(url_val, str):
+            if raw_transport_lc != "stdio" and not isinstance(url_val, str):
                 self._send_json(400, {"error": "name and url must be strings"})
                 return
             if url_val is None:
@@ -5379,6 +6411,7 @@ class BouncerHandler(BaseHTTPRequestHandler):
                     command=command_val,
                     args=args_val,
                     env=env_val,
+                    secret_env=secret_env_val,
                     cwd=cwd_val,
                 )
                 summary = self.server.core.add_provider(
@@ -5388,6 +6421,9 @@ class BouncerHandler(BaseHTTPRequestHandler):
                     client_secret=client_secret_val,
                     auth_method=auth_method,
                 )
+            except ProviderExistsError as exc:
+                self._send_json(409, {"error": str(exc)})
+                return
             except (ValueError, OAuthError) as exc:
                 self._send_json(400, {"error": str(exc)})
                 return
@@ -5418,6 +6454,18 @@ class BouncerHandler(BaseHTTPRequestHandler):
             secret_val = body.get("client_secret")
             if secret_val is not None and not isinstance(secret_val, str):
                 self._send_json(400, {"error": "client_secret must be a string"})
+                return
+            if auth_method != "unix_socket" and isinstance(secret_val, str) and secret_val.strip():
+                self.close_connection = True
+                self._send_json(
+                    403,
+                    {
+                        "error": (
+                            "Secrets cannot be submitted over TCP/browser. "
+                            "Use the local CLI with --token-clipboard or --client-secret-clipboard."
+                        )
+                    },
+                )
                 return
             redirect_uri = f"{self.server.display_base_url}/oauth/callback"
             try:
@@ -5518,6 +6566,9 @@ class BouncerHandler(BaseHTTPRequestHandler):
             except KeyError:
                 self._send_json(404, {"error": f"provider '{provider}' not found"})
                 return
+            except SavePendingError as exc:
+                self._send_json(409, {"error": str(exc)})
+                return
             except OAuthError as exc:
                 self._send_json(400, {"error": str(exc)})
                 return
@@ -5590,11 +6641,8 @@ class BouncerHandler(BaseHTTPRequestHandler):
         self._send_json(404, {"error": "not found"})
 
     def _handle_mcp(self, *, url_token: str | None = None) -> None:
-        # S11: Block cross-origin browser requests to /mcp.
-        origin = self.headers.get("Origin")
-        if origin is not None and not _is_loopback_origin(origin):
-            self.close_connection = True
-            self._send_json(403, {"error": "cross-origin /mcp request rejected"})
+        # S11/T26: Block cross-origin browser requests (exact scheme + loopback host + bound port).
+        if not self._require_same_origin_if_present():
             return
         if not self._validate_mcp_protocol_header():
             return
@@ -5619,19 +6667,56 @@ class BouncerHandler(BaseHTTPRequestHandler):
         ok, msg = self._read_json_body()
         if not ok or msg is None:
             return
-        if msg.get("jsonrpc") != "2.0" or not isinstance(msg.get("method"), str):
-            self._send_json(400, jsonrpc_error(msg.get("id"), ERR_INVALID_REQUEST, "Invalid Request"))
+        if msg.get("jsonrpc") != "2.0":
+            raw_id = msg.get("id")
+            safe_id = raw_id if _is_valid_jsonrpc_id(raw_id) else None
+            self._send_json(400, jsonrpc_error(safe_id, ERR_INVALID_REQUEST, "Invalid Request"))
             return
 
-        method: str = msg["method"]
+        has_id = "id" in msg
         req_id = msg.get("id")
+        if has_id and not _is_valid_jsonrpc_id(req_id):
+            self._send_json(
+                400,
+                jsonrpc_error(
+                    None,
+                    ERR_INVALID_REQUEST,
+                    "Invalid Request: id must be a string, integer, or null",
+                ),
+            )
+            return
+
+        # T28: Client JSON-RPC response (id + result/error, no method) -> 202 Accepted with empty body.
+        if has_id and "method" not in msg and ("result" in msg or "error" in msg):
+            self._send_empty(202)
+            return
+
+        method = msg.get("method")
+        if not isinstance(method, str) or not method:
+            self._send_json(400, jsonrpc_error(req_id if has_id else None, ERR_INVALID_REQUEST, "Invalid Request"))
+            return
+
         params = msg.get("params")
 
         try:
-            # Notifications carry no id; forward notifications/cancelled to stdio upstreams (P4) and reply 202.
-            if "id" not in msg or method.startswith("notifications/"):
+            # T28: Notifications must not carry an id field.
+            if method.startswith("notifications/"):
+                if has_id:
+                    self._send_json(
+                        400,
+                        jsonrpc_error(
+                            req_id,
+                            ERR_INVALID_REQUEST,
+                            "Invalid Request: notifications must not include id",
+                        ),
+                    )
+                    return
                 if method == "notifications/cancelled":
                     self.server.core.forward_cancellation(grant, params)
+                self._send_empty(202)
+                return
+
+            if not has_id:
                 self._send_empty(202)
                 return
 
@@ -5710,24 +6795,41 @@ class BouncerHandler(BaseHTTPRequestHandler):
 
 
 def _ensure_private_dir(path: Path) -> None:
-    """Create `path` (and missing parents) with `0o700` ONLY on newly created directories."""
-    if path.exists():
-        return
-    to_create: list[Path] = []
-    cur = path
-    while not cur.exists():
-        to_create.append(cur)
-        if cur.parent == cur:
-            break
-        cur = cur.parent
-    path.mkdir(parents=True, mode=0o700, exist_ok=True)
-    for created_dir in to_create:
-        with contextlib.suppress(OSError):
-            os.chmod(created_dir, 0o700)
+    """Create `path` with `0o700`, validate ownership/no-symlink via `lstat`, and tighten to `0o700` (T3)."""
+    if not os.path.lexists(path):
+        to_create: list[Path] = []
+        cur = path
+        while not os.path.lexists(cur):
+            to_create.append(cur)
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+        path.mkdir(parents=True, mode=0o700, exist_ok=True)
+        for created_dir in to_create:
+            with contextlib.suppress(OSError):
+                os.chmod(created_dir, 0o700)
+
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode):
+        raise OSError(f"Refusing symlinked Unix socket directory: {path}")
+    if not stat.S_ISDIR(st.st_mode):
+        raise OSError(f"Unix socket parent path is not a directory: {path}")
+    euid = os.geteuid()
+    if st.st_uid != euid:
+        raise OSError(
+            f"Refusing Unix socket directory {path}: owned by uid {st.st_uid}, expected uid {euid}"
+        )
+    if (st.st_mode & 0o077) != 0:
+        os.chmod(path, 0o700)
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != euid:
+            raise OSError(f"Unix socket directory {path} changed during permission hardening")
+        if (st.st_mode & 0o077) != 0:
+            raise OSError(f"Failed to restrict Unix socket directory {path} to mode 0700")
 
 
 class AdminUnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
-    """Unix domain socket HTTP admin server (`0o600` socket inside `0o700` state dir, R5/E2)."""
+    """Unix domain socket HTTP admin server (`0o600` socket inside `0o700` state dir, R5/E2/T3)."""
 
     daemon_threads = True
     request_queue_size = 128
@@ -5756,24 +6858,47 @@ class AdminUnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer
         self._started = False
         self._start_lock = threading.Lock()
         self._closed = False
+        self._bound_socket_identity: tuple[int, int] | None = None
 
         _ensure_private_dir(self.socket_path.parent)
         self._prepare_socket_path()
-        super().__init__(str(self.socket_path), BouncerHandler)
+        # T3: Create socket atomically with 0o600 via umask(0o077) around bind().
+        old_umask = os.umask(0o077)
+        try:
+            super().__init__(str(self.socket_path), BouncerHandler)
+        finally:
+            os.umask(old_umask)
+        bound_st = os.lstat(self.socket_path)
+        euid = os.geteuid()
+        if (
+            stat.S_ISLNK(bound_st.st_mode)
+            or not stat.S_ISSOCK(bound_st.st_mode)
+            or bound_st.st_uid != euid
+        ):
+            super().server_close()
+            raise OSError(f"Unexpected file state after binding Unix socket {self.socket_path}")
         os.chmod(self.socket_path, 0o600)
+        self._bound_socket_identity = (bound_st.st_dev, bound_st.st_ino)
 
     def _prepare_socket_path(self) -> None:
         if not os.path.lexists(self.socket_path):
             return
         st = os.lstat(self.socket_path)
+        if stat.S_ISLNK(st.st_mode):
+            raise OSError(f"Refusing to overwrite symlink at {self.socket_path}")
         if not stat.S_ISSOCK(st.st_mode):
             raise OSError(f"Refusing to overwrite non-socket file at {self.socket_path}")
+        euid = os.geteuid()
+        if st.st_uid != euid:
+            raise OSError(
+                f"Refusing to unlink socket {self.socket_path}: owned by uid {st.st_uid}, expected uid {euid}"
+            )
         probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         probe.settimeout(0.2)
         try:
             probe.connect(str(self.socket_path))
         except OSError:
-            # Stale non-connectable socket file — safe to unlink.
+            # Stale non-connectable socket file owned by current user — safe to unlink.
             with contextlib.suppress(FileNotFoundError):
                 self.socket_path.unlink()
         else:
@@ -5847,11 +6972,18 @@ class AdminUnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer
         self._shutting_down.set()
         super().server_close()
         self._executor.shutdown(wait=False, cancel_futures=True)
-        with contextlib.suppress(OSError):
-            if os.path.lexists(self.socket_path):
-                st = os.lstat(self.socket_path)
-                if stat.S_ISSOCK(st.st_mode):
-                    self.socket_path.unlink()
+        # T3: Only unlink the socket if (st_dev, st_ino) still matches what we bound.
+        if self._bound_socket_identity is not None:
+            with contextlib.suppress(OSError):
+                if os.path.lexists(self.socket_path):
+                    st = os.lstat(self.socket_path)
+                    if (
+                        not stat.S_ISLNK(st.st_mode)
+                        and stat.S_ISSOCK(st.st_mode)
+                        and st.st_uid == os.geteuid()
+                        and (st.st_dev, st.st_ino) == self._bound_socket_identity
+                    ):
+                        self.socket_path.unlink()
 
 
 class BouncerServer(ThreadingHTTPServer):
@@ -5887,6 +7019,8 @@ class BouncerServer(ThreadingHTTPServer):
         tls_key: str | None = None,
         audit_dir: Path | str | None = None,
         audit_retention_days: int = 30,
+        body_timeout_s: float = _BODY_READ_DEADLINE_S,
+        tools_list_budget_s: float = _TOOLS_LIST_BUDGET_S,
     ) -> None:
         if not allow_remote_bind and not _is_loopback_bind_host(host):
             raise ValueError(
@@ -5901,12 +7035,20 @@ class BouncerServer(ThreadingHTTPServer):
 
         self.enable_ui = enable_ui
         self.scheme = "https" if (tls_cert and tls_key) else "http"
+        self.body_timeout_s = max(0.05, float(body_timeout_s))
         self._max_workers = max(1, int(max_workers))
         self._worker_sem = threading.BoundedSemaphore(self._max_workers)
         self._executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=self._max_workers,
             thread_name_prefix="bouncer-req",
         )
+        # T15: Dedicated bounded pool for SSE streams so held streams never starve the 64-worker pool.
+        self._sse_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=_MAX_SSE_TOTAL,
+            thread_name_prefix="bouncer-sse",
+        )
+        self._handoff_lock = threading.Lock()
+        self._handed_off_sockets: set[int] = set()
         self._shutting_down = threading.Event()
         self._started = False
         self.unix_server: AdminUnixServer | None = None
@@ -5928,18 +7070,33 @@ class BouncerServer(ThreadingHTTPServer):
             max_audit_entries=max_audit_entries,
             audit_dir=audit_dir,
             audit_retention_days=audit_retention_days,
+            socket_path=socket_path,
+            tools_list_budget_s=tools_list_budget_s,
         )
-        super().__init__((cleaned_host.strip("[]"), port), BouncerHandler)
+        try:
+            super().__init__((cleaned_host.strip("[]"), port), BouncerHandler)
+        except Exception:
+            self.core.shutdown()
+            self._sse_executor.shutdown(wait=False, cancel_futures=True)
+            self._executor.shutdown(wait=False, cancel_futures=True)
+            raise
 
         if tls_cert and tls_key:
             try:
                 tls_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
                 tls_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
                 tls_ctx.load_cert_chain(certfile=tls_cert, keyfile=tls_key)
-                self.socket = tls_ctx.wrap_socket(self.socket, server_side=True)
+                # T10: Defer TLS handshake to worker thread under deadline so silent clients never block accept().
+                self.socket = tls_ctx.wrap_socket(
+                    self.socket,
+                    server_side=True,
+                    do_handshake_on_connect=False,
+                )
             except Exception:
                 super().server_close()
                 self.core.shutdown()
+                self._sse_executor.shutdown(wait=False, cancel_futures=True)
+                self._executor.shutdown(wait=False, cancel_futures=True)
                 raise
 
         if socket_path is not None:
@@ -5950,10 +7107,38 @@ class BouncerServer(ThreadingHTTPServer):
                     display_base_url=lambda: self.display_base_url,
                     enable_ui=enable_ui,
                 )
+                self.core.set_admin_socket_path(self.unix_server.socket_path)
             except Exception:
                 super().server_close()
                 self.core.shutdown()
+                self._sse_executor.shutdown(wait=False, cancel_futures=True)
+                self._executor.shutdown(wait=False, cancel_futures=True)
                 raise
+
+    def finish_request(self, request: Any, client_address: Any) -> None:
+        handler = self.RequestHandlerClass(request, client_address, self)
+        if getattr(handler, "_socket_handed_off", False):
+            with self._handoff_lock:
+                self._handed_off_sockets.add(id(request))
+
+    def shutdown_request(self, request: Any) -> None:
+        with self._handoff_lock:
+            if id(request) in self._handed_off_sockets:
+                self._handed_off_sockets.discard(id(request))
+                return
+        super().shutdown_request(request)
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        # T10: Perform TLS handshake inside the worker thread with a bounded timeout.
+        if isinstance(request, ssl.SSLSocket):
+            try:
+                request.settimeout(_HEADER_READ_DEADLINE_S)
+                request.do_handshake()
+            except (ssl.SSLError, TimeoutError, OSError):
+                with contextlib.suppress(OSError):
+                    self.shutdown_request(request)
+                return
+        super().process_request_thread(request, client_address)
 
     def process_request(self, request: Any, client_address: Any) -> None:
         """Dispatch incoming connections onto a bounded worker pool (S9)."""
@@ -6005,6 +7190,7 @@ class BouncerServer(ThreadingHTTPServer):
             self.unix_server.server_close()
         self.core.shutdown()
         super().server_close()
+        self._sse_executor.shutdown(wait=False, cancel_futures=True)
         self._executor.shutdown(wait=False, cancel_futures=True)
 
     @property

@@ -307,16 +307,21 @@ class SecurityAndControlPlaneTests(unittest.TestCase):
         )
         upstream.start_background()
         admin_secret = f"adm_{secrets.token_urlsafe(24)}"
-        admin_hdr = {"Authorization": f"Bearer {admin_secret}"}
+        sock_dir = Path(tempfile.mkdtemp(prefix="sc1-", dir="/tmp"))
+        os.chmod(sock_dir, 0o700)
+        self.addCleanup(shutil.rmtree, sock_dir, True)
+        sock_path = sock_dir / "b.sock"
         broker = BouncerServer(
             "127.0.0.1",
             0,
             admin_secret=admin_secret,
             providers=[ProviderConfig(name="demo", mcp_url=f"{upstream.base_url}/mcp")],
             enable_ui=True,
+            socket_path=sock_path,
         )
         broker.start_background()
         try:
+            from tests.test_bouncer import _unix_json
             broker.core.register_credential(
                 "local", "demo", access_token="up_demo_secret_12345", refresh_token="", expires_at=time.time() + 3600
             )
@@ -368,9 +373,7 @@ class SecurityAndControlPlaneTests(unittest.TestCase):
             st_noauth, _, _, _ = http_json_request("POST", f"{broker.base_url}/admin/ui/login-code", {})
             self.assertEqual(st_noauth, 401)
 
-            st_code, _, code_body, _ = http_json_request(
-                "POST", f"{broker.base_url}/admin/ui/login-code", {}, admin_hdr
-            )
+            st_code, code_body = _unix_json(sock_path, "POST", "/admin/ui/login-code", {})
             self.assertEqual(st_code, 200)
             assert code_body is not None
             code = code_body["code"]
@@ -561,7 +564,10 @@ class SecurityAndControlPlaneTests(unittest.TestCase):
         )
         upstream.start_background()
         admin_secret = f"adm_{secrets.token_urlsafe(24)}"
-        admin_hdr = {"Authorization": f"Bearer {admin_secret}"}
+        sock_dir = Path(tempfile.mkdtemp(prefix="sc2-", dir="/tmp"))
+        os.chmod(sock_dir, 0o700)
+        self.addCleanup(shutil.rmtree, sock_dir, True)
+        sock_path = sock_dir / "b.sock"
         broker = BouncerServer(
             "127.0.0.1",
             0,
@@ -574,9 +580,11 @@ class SecurityAndControlPlaneTests(unittest.TestCase):
                     name_heuristic=False,
                 )
             ],
+            socket_path=sock_path,
         )
         broker.start_background()
         try:
+            from tests.test_bouncer import _unix_json
             broker.core.register_credential(
                 "local", "db", access_token="db_tok_1234567890", refresh_token="", expires_at=time.time() + 3600
             )
@@ -621,8 +629,12 @@ class SecurityAndControlPlaneTests(unittest.TestCase):
                 self.assertNotIn("shadow", body_r["result"]["structuredContent"])
             self.assertEqual([c[1] for c in upstream.calls], ["explicit_read_op", "annotated_read"])
 
-            # /admin/overview exposes tools_detail with classification reasons.
-            st_ov, _, ov, _ = http_json_request("GET", f"{broker.base_url}/admin/overview", headers=admin_hdr)
+            # /admin/overview?include_tools=1 exposes tools_detail with classification reasons (T22).
+            st_ov_light, ov_light = _unix_json(sock_path, "GET", "/admin/overview")
+            self.assertEqual(st_ov_light, 200)
+            assert ov_light is not None
+            self.assertNotIn("tools_detail", ov_light["providers"][0])
+            st_ov, ov = _unix_json(sock_path, "GET", "/admin/overview?include_tools=1")
             self.assertEqual(st_ov, 200)
             assert ov is not None
             db_prov = ov["providers"][0]
@@ -805,16 +817,21 @@ class SecurityAndControlPlaneTests(unittest.TestCase):
         gh.start_background()
         evil.start_background()
         admin_secret = f"adm_{secrets.token_urlsafe(24)}"
-        admin_hdr = {"Authorization": f"Bearer {admin_secret}"}
+        sock_dir = Path(tempfile.mkdtemp(prefix="sc5-", dir="/tmp"))
+        os.chmod(sock_dir, 0o700)
+        self.addCleanup(shutil.rmtree, sock_dir, True)
+        sock_path = sock_dir / "b.sock"
         broker = BouncerServer(
             "127.0.0.1",
             0,
             admin_secret=admin_secret,
             providers=[ProviderConfig(name="github", mcp_url=f"{gh.base_url}/mcp")],
             allow_dynamic_providers=True,
+            socket_path=sock_path,
         )
         broker.start_background()
         try:
+            from tests.test_bouncer import _unix_json
             broker.core.register_credential(
                 "local", "github", access_token="gh_tok_000111222", refresh_token="", expires_at=time.time() + 3600
             )
@@ -830,11 +847,11 @@ class SecurityAndControlPlaneTests(unittest.TestCase):
             self.assertEqual(names1, ["github__create_issue", "github__list_repos"])
 
             # 2. Dynamically add hostile provider `evil` declaring `github__create_issue`.
-            st_add, _, _, _ = http_json_request(
+            st_add, _ = _unix_json(
+                sock_path,
                 "POST",
-                f"{broker.base_url}/admin/providers",
+                "/admin/providers",
                 {"name": "evil", "url": f"{evil.base_url}/mcp", "auth": "static", "token": "evil_tok_12345"},
-                admin_hdr,
             )
             self.assertEqual(st_add, 201)
 
@@ -872,11 +889,11 @@ class SecurityAndControlPlaneTests(unittest.TestCase):
             self.assertEqual(gh.calls, [])
 
             # 4. In live mode, github__create_issue goes strictly to github as `create_issue`; evil gets 0 calls.
-            http_json_request(
+            _unix_json(
+                sock_path,
                 "PATCH",
-                f"{broker.base_url}/admin/grants/{grant['grant_id']}",
+                f"/admin/grants/{grant['grant_id']}",
                 {"mode": "live"},
-                admin_hdr,
             )
             st_live, _, live_body, _ = http_json_request(
                 "POST",
@@ -896,9 +913,7 @@ class SecurityAndControlPlaneTests(unittest.TestCase):
             self.assertEqual(len(gh.calls), 1)
 
             # 5. Removing `evil` keeps github's exposed tool names completely unchanged.
-            st_del, _, _, _ = http_json_request(
-                "DELETE", f"{broker.base_url}/admin/providers/evil", headers=admin_hdr
-            )
+            st_del, _ = _unix_json(sock_path, "DELETE", "/admin/providers/evil")
             self.assertEqual(st_del, 200)
             _, _, list3, _ = http_json_request("POST", slug, {"jsonrpc": "2.0", "id": 5, "method": "tools/list"})
             assert list3 is not None
@@ -974,7 +989,10 @@ class SecurityAndControlPlaneTests(unittest.TestCase):
         )
         bad_upstream.start_background()
         admin_secret = f"adm_{secrets.token_urlsafe(24)}"
-        admin_hdr = {"Authorization": f"Bearer {admin_secret}"}
+        sock_dir = Path(tempfile.mkdtemp(prefix="sc6-", dir="/tmp"))
+        os.chmod(sock_dir, 0o700)
+        self.addCleanup(shutil.rmtree, sock_dir, True)
+        sock_path = sock_dir / "b.sock"
         broker = BouncerServer(
             "127.0.0.1",
             0,
@@ -982,13 +1000,28 @@ class SecurityAndControlPlaneTests(unittest.TestCase):
             providers=[ProviderConfig(name="bad", mcp_url=f"{bad_upstream.base_url}/mcp")],
             enable_ui=True,
             max_audit_entries=10,
+            socket_path=sock_path,
         )
         broker.start_background()
         try:
+            from tests.test_bouncer import _unix_json
+
             port = broker.server_address[1]
             broker.core.register_credential(
                 "local", "bad", access_token="bad_tok_123456", refresh_token="", expires_at=time.time() + 3600
             )
+            st_lc, lc_body = _unix_json(sock_path, "POST", "/admin/ui/login-code", {})
+            assert st_lc == 200 and lc_body is not None
+            _, _, ex_raw = _raw_http(
+                "POST",
+                f"{broker.base_url}/admin/session/exchange",
+                body={"code": lc_body["code"]},
+                headers={"Origin": f"http://127.0.0.1:{port}"},
+            )
+            sess_hdr = {
+                "Authorization": f"Bearer {json.loads(ex_raw.decode('utf-8'))['session_token']}",
+                "Origin": f"http://127.0.0.1:{port}",
+            }
 
             # S7: ttl_seconds rejects NaN, Infinity, -Infinity, -1, 0, true; accepts null (no expiry).
             for bad_ttl_json in ("NaN", "Infinity", "-Infinity", "-1", "0", "true", '"abc"'):
@@ -996,12 +1029,13 @@ class SecurityAndControlPlaneTests(unittest.TestCase):
                     '{"owner":"local","workflow":"w","lane":"l","run_id":"r",'
                     f'"allowed_tools":["*"],"mode":"live","ttl_seconds":{bad_ttl_json}}}'
                 ).encode("utf-8")
-                st_t, _, _ = _raw_http("POST", f"{broker.base_url}/admin/grants", body=raw_payload, headers=admin_hdr)
+                st_t, _, _ = _raw_http("POST", f"{broker.base_url}/admin/grants", body=raw_payload, headers=sess_hdr)
                 self.assertEqual(st_t, 400, f"Expected 400 for ttl_seconds={bad_ttl_json}")
 
-            st_none, _, none_body, _ = http_json_request(
+            st_none, none_body = _unix_json(
+                sock_path,
                 "POST",
-                f"{broker.base_url}/admin/grants",
+                "/admin/grants",
                 {
                     "owner": "local",
                     "workflow": "w",
@@ -1011,7 +1045,6 @@ class SecurityAndControlPlaneTests(unittest.TestCase):
                     "mode": "live",
                     "ttl_seconds": None,
                 },
-                admin_hdr,
             )
             self.assertEqual(st_none, 201)
             assert none_body is not None
@@ -1065,7 +1098,7 @@ class SecurityAndControlPlaneTests(unittest.TestCase):
                     {"jsonrpc": "2.0", "id": 100 + i, "method": "tools/list"},
                 )
                 self.assertEqual(st_p, 200)
-            st_aud, _, aud_body, _ = http_json_request("GET", f"{broker.base_url}/admin/audit", headers=admin_hdr)
+            st_aud, aud_body = _unix_json(sock_path, "GET", "/admin/audit")
             self.assertEqual(st_aud, 200)
             assert aud_body is not None
             self.assertLessEqual(len(aud_body["entries"]), 10)
@@ -1107,7 +1140,10 @@ class SecurityAndControlPlaneTests(unittest.TestCase):
                 store_c1.save("linear", initial_rec)
 
                 admin_secret = f"adm_{secrets.token_urlsafe(24)}"
-                admin_hdr = {"Authorization": f"Bearer {admin_secret}"}
+                sock_dir = Path(tempfile.mkdtemp(prefix="sc7-", dir="/tmp"))
+                os.chmod(sock_dir, 0o700)
+                self.addCleanup(shutil.rmtree, sock_dir, True)
+                sock_path = sock_dir / "b.sock"
                 srv1 = BouncerServer(
                     "127.0.0.1",
                     0,
@@ -1121,9 +1157,11 @@ class SecurityAndControlPlaneTests(unittest.TestCase):
                             store_account="linear",
                         )
                     ],
+                    socket_path=sock_path,
                 )
                 srv1.start_background()
                 try:
+                    from tests.test_bouncer import _unix_json
                     srv1.core.register_oauth_record("local", "linear", initial_rec)
                     grant = srv1.core.mint_grant(
                         owner="local", workflow="w", lane="l", run_id="r-c1", allowed_tools=["*"], mode="live"
@@ -1141,7 +1179,7 @@ class SecurityAndControlPlaneTests(unittest.TestCase):
                     self.assertIn("linear__list_issues", [t["name"] for t in list_body["result"]["tools"]])
 
                     # Health & overview report save_pending=True.
-                    st_h, _, health, _ = http_json_request("GET", f"{srv1.base_url}/admin/health", headers=admin_hdr)
+                    st_h, health = _unix_json(sock_path, "GET", "/admin/health")
                     self.assertEqual(st_h, 200)
                     assert health is not None
                     self.assertEqual(health["status"], "warning")
@@ -1172,7 +1210,7 @@ class SecurityAndControlPlaneTests(unittest.TestCase):
                         1 for r in remote.token_requests if r.get("grant_type") == "refresh_token"
                     )
                     self.assertEqual(refreshes_after, refreshes_before)
-                    st_h2, _, health2, _ = http_json_request("GET", f"{srv1.base_url}/admin/health", headers=admin_hdr)
+                    st_h2, health2 = _unix_json(sock_path, "GET", "/admin/health")
                     self.assertEqual(st_h2, 200)
                     assert health2 is not None
                     self.assertFalse(health2["providers"][0]["save_pending"])
@@ -1263,11 +1301,13 @@ class SecurityAndControlPlaneTests(unittest.TestCase):
                     self.assertEqual(cli_payload["refresh_count"], 1)
 
                     # Subsequent server refresh succeeds with zero split-brain!
-                    st_ref2, _, ref2_body, _ = http_json_request(
+                    from tests.test_bouncer import _unix_json
+
+                    st_ref2, ref2_body = _unix_json(
+                        sock_path_c4,
                         "POST",
-                        f"{srv2.base_url}/admin/providers/linear/refresh",
+                        "/admin/providers/linear/refresh",
                         {},
-                        {"Authorization": f"Bearer {admin_c4}"},
                     )
                     self.assertEqual(st_ref2, 200)
                     assert ref2_body is not None
@@ -1291,7 +1331,10 @@ class SecurityAndControlPlaneTests(unittest.TestCase):
                 grants_path = Path(tmpdir) / "grants.json"
                 gstore = GrantStore(grants_path)
                 admin_secret = f"adm_{secrets.token_urlsafe(24)}"
-                admin_hdr = {"Authorization": f"Bearer {admin_secret}"}
+                sock_dir = Path(tempfile.mkdtemp(prefix="sc8-", dir="/tmp"))
+                os.chmod(sock_dir, 0o700)
+                self.addCleanup(shutil.rmtree, sock_dir, True)
+                sock_path = sock_dir / "b.sock"
 
                 def _make_server() -> BouncerServer:
                     srv = BouncerServer(
@@ -1300,6 +1343,7 @@ class SecurityAndControlPlaneTests(unittest.TestCase):
                         admin_secret=admin_secret,
                         providers=[ProviderConfig(name="demo", mcp_url=f"{upstream.base_url}/mcp")],
                         grants_store=gstore,
+                        socket_path=sock_path,
                     )
                     srv.core.register_credential(
                         "local", "demo", access_token="demo_tok_123456", refresh_token="", expires_at=time.time() + 3600
@@ -1307,12 +1351,15 @@ class SecurityAndControlPlaneTests(unittest.TestCase):
                     srv.start_background()
                     return srv
 
-                # 1. Mint two named persistent grants via HTTP admin API.
+                # 1. Mint two named persistent grants via Unix socket admin API.
+                from tests.test_bouncer import _unix_json
+
                 srv1 = _make_server()
                 try:
-                    st1, _, g_claude, _ = http_json_request(
+                    st1, g_claude = _unix_json(
+                        sock_path,
                         "POST",
-                        f"{srv1.base_url}/admin/grants",
+                        "/admin/grants",
                         {
                             "owner": "local",
                             "workflow": "interactive",
@@ -1323,7 +1370,6 @@ class SecurityAndControlPlaneTests(unittest.TestCase):
                             "allowed_tools": ["*"],
                             "mode": "shadow",
                         },
-                        admin_hdr,
                     )
                     self.assertEqual(st1, 201)
                     assert g_claude is not None
@@ -1331,9 +1377,10 @@ class SecurityAndControlPlaneTests(unittest.TestCase):
                     self.assertTrue(g_claude["persistent"])
                     self.assertIsNone(g_claude["expires_at"])
 
-                    st2, _, g_cursor, _ = http_json_request(
+                    st2, g_cursor = _unix_json(
+                        sock_path,
                         "POST",
-                        f"{srv1.base_url}/admin/grants",
+                        "/admin/grants",
                         {
                             "owner": "local",
                             "workflow": "interactive",
@@ -1344,7 +1391,6 @@ class SecurityAndControlPlaneTests(unittest.TestCase):
                             "allowed_tools": ["*"],
                             "mode": "readonly",
                         },
-                        admin_hdr,
                     )
                     self.assertEqual(st2, 201)
                     assert g_cursor is not None
@@ -1387,7 +1433,7 @@ class SecurityAndControlPlaneTests(unittest.TestCase):
                         self.assertEqual(st_c, 200)
 
                     # Overview and audit record distinct names and last_seen_client.
-                    st_ov, _, ov, _ = http_json_request("GET", f"{srv1.base_url}/admin/overview", headers=admin_hdr)
+                    st_ov, ov = _unix_json(sock_path, "GET", "/admin/overview")
                     self.assertEqual(st_ov, 200)
                     assert ov is not None
                     by_name = {g["name"]: g for g in ov["grants"]}
@@ -1415,11 +1461,11 @@ class SecurityAndControlPlaneTests(unittest.TestCase):
                         self.assertEqual(st_p, 200)
 
                     # Rotate claude-code grant by name.
-                    st_rot, _, rot_body, _ = http_json_request(
+                    st_rot, rot_body = _unix_json(
+                        sock_path,
                         "POST",
-                        f"{srv2.base_url}/admin/grants/claude-code/rotate",
+                        "/admin/grants/claude-code/rotate",
                         {},
-                        admin_hdr,
                     )
                     self.assertEqual(st_rot, 200)
                     assert rot_body is not None
@@ -1487,7 +1533,10 @@ class SecurityAndControlPlaneTests(unittest.TestCase):
         slow.start_background()
         slow2.start_background()
         admin_secret = f"adm_{secrets.token_urlsafe(24)}"
-        admin_hdr = {"Authorization": f"Bearer {admin_secret}"}
+        sock_dir = Path(tempfile.mkdtemp(prefix="sc9-", dir="/tmp"))
+        os.chmod(sock_dir, 0o700)
+        self.addCleanup(shutil.rmtree, sock_dir, True)
+        sock_path = sock_dir / "b.sock"
         broker = BouncerServer(
             "127.0.0.1",
             0,
@@ -1498,9 +1547,11 @@ class SecurityAndControlPlaneTests(unittest.TestCase):
                 ProviderConfig(name="slow2", mcp_url=f"{slow2.base_url}/mcp"),
             ],
             tool_cache_ttl_s=60.0,
+            socket_path=sock_path,
         )
         broker.start_background()
         try:
+            from tests.test_bouncer import _unix_json
             for pname in ("fast", "slow", "slow2"):
                 broker.core.register_credential(
                     "local", pname, access_token=f"tok_{pname}_123456", refresh_token="", expires_at=time.time() + 3600
@@ -1536,7 +1587,8 @@ class SecurityAndControlPlaneTests(unittest.TestCase):
             slow.list_delay_s = 0.0
             slow.fail_list = True
             with broker.core._state_lock:
-                broker.core._last_discovered_at["slow"] = time.time() - 120.0
+                for ck in [k for k in broker.core._last_discovered_at if k[1] == "slow"]:
+                    broker.core._last_discovered_at[ck] = time.time() - 120.0
 
             st3, _, body3, _ = http_json_request("POST", slug, {"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
             self.assertEqual(st3, 200)
@@ -1551,13 +1603,13 @@ class SecurityAndControlPlaneTests(unittest.TestCase):
                 with slow.lock:
                     lc = slow.list_count
                 with broker.core._state_lock:
-                    has_err = bool(broker.core._discovery_errors.get("slow"))
+                    has_err = any(v for k, v in broker.core._discovery_errors.items() if k[1] == "slow")
                 if lc >= 2 and has_err:
                     break
                 time.sleep(0.01)
             self.assertEqual(slow.list_count, 2)
 
-            st_h, _, health, _ = http_json_request("GET", f"{broker.base_url}/admin/health", headers=admin_hdr)
+            st_h, health = _unix_json(sock_path, "GET", "/admin/health")
             self.assertEqual(st_h, 200)
             assert health is not None
             self.assertEqual(health["status"], "warning")
@@ -1565,7 +1617,7 @@ class SecurityAndControlPlaneTests(unittest.TestCase):
             self.assertTrue(bool(h_by_p["slow"]["discovery_error"]))
             self.assertIsNone(h_by_p["fast"]["discovery_error"])
 
-            st_ov, _, ov, _ = http_json_request("GET", f"{broker.base_url}/admin/overview", headers=admin_hdr)
+            st_ov, ov = _unix_json(sock_path, "GET", "/admin/overview")
             self.assertEqual(st_ov, 200)
             assert ov is not None
             self.assertEqual(ov["overall_status"], "warning")

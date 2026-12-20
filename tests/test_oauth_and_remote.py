@@ -10,6 +10,7 @@ import io
 import json
 import os
 import secrets
+import shutil
 import socket
 import stat
 import subprocess
@@ -554,6 +555,9 @@ class OAuthAndRemoteTests(unittest.TestCase):
 
         log_buf = io.StringIO()
         admin_secret = f"adm_{secrets.token_urlsafe(24)}"
+        sock_dir = Path(tempfile.mkdtemp(prefix="bo-", dir="/tmp"))
+        os.chmod(sock_dir, 0o700)
+        sock_path = sock_dir / "b.sock"
         broker = BouncerServer(
             "127.0.0.1",
             0,
@@ -568,6 +572,7 @@ class OAuthAndRemoteTests(unittest.TestCase):
             ],
             log_requests=True,
             log_stream=log_buf,
+            socket_path=sock_path,
         )
         broker.start_background()
         try:
@@ -720,13 +725,20 @@ class OAuthAndRemoteTests(unittest.TestCase):
             self.assertIn("needs-auth", na_text)
             self.assertIn("bouncer auth login linear", na_text)
 
-            # Revoke grant -> immediately 401.
-            http_json_request("DELETE", f"{broker.base_url}/admin/grants/{grant['grant_id']}", headers=admin_hdr)
+            # Revoke grant via Unix socket admin (TCP _admin bearer rejected 401 per F2/T24) -> immediately 401.
+            st_tcp_adm, _, _, _ = http_json_request(
+                "DELETE", f"{broker.base_url}/admin/grants/{grant['grant_id']}", headers=admin_hdr
+            )
+            self.assertEqual(st_tcp_adm, 401)
+            from tests.test_v011_and_wave3 import _unix_json
+
+            st_del_u, _ = _unix_json(sock_path, "DELETE", f"/admin/grants/{grant['grant_id']}")
+            self.assertEqual(st_del_u, 200)
             st_rev, _, _, _ = http_json_request("POST", slug_url, {"jsonrpc": "2.0", "id": 9, "method": "ping"})
             self.assertEqual(st_rev, 401)
 
             # Zero grant token / upstream secret leakage in audit log AND stderr request log.
-            _, _, audit_body, _ = http_json_request("GET", f"{broker.base_url}/admin/audit", headers=admin_hdr)
+            _, audit_body = _unix_json(sock_path, "GET", "/admin/audit")
             audit_blob = json.dumps(audit_body)
             stderr_blob = log_buf.getvalue()
             self.assertIn("[bouncer] shadow allowed tool=linear__list_issues wf=interactive lane=proxy", stderr_blob)
@@ -745,6 +757,7 @@ class OAuthAndRemoteTests(unittest.TestCase):
         finally:
             broker.shutdown()
             broker.server_close()
+            shutil.rmtree(sock_dir, ignore_errors=True)
 
     def test_06_multi_provider_collision_prefixing(self) -> None:
         second = _MockRemoteOAuthMcpServer(provider_label="jira", use_sse=False)
@@ -814,8 +827,8 @@ class OAuthAndRemoteTests(unittest.TestCase):
             self.assertIn("linear__get_issue", lin_names)
             self.assertNotIn("jira__list_issues", lin_names)
             self.assertNotIn("jira__get_board", lin_names)
-            self.assertIn(("jira", "list_issues"), broker.core._tool_cache)
-            self.assertIn("jira__list_issues", broker.core._tool_cache_by_exposed)
+            self.assertTrue(any(k[1:] == ("jira", "list_issues") for k in broker.core._tool_cache))
+            self.assertTrue(any(k[1] == "jira__list_issues" for k in broker.core._tool_cache_by_exposed))
         finally:
             broker.shutdown()
             broker.server_close()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
 from pathlib import Path
 import re
 import secrets
@@ -17,9 +18,10 @@ from urllib.parse import urlsplit
 
 from bouncer.cli import build_parser
 from bouncer.mock_upstream import PROVIDERS, MockUpstreamServer
-from bouncer.oauth import OAuthTokenRecord
+from bouncer.oauth import InMemoryTokenStore, OAuthTokenRecord
 from bouncer.protocol import ERR_TOOL_DENIED, http_json_request
 from bouncer.server import BouncerServer, ProviderConfig
+from tests.test_bouncer import _unix_json
 
 
 def _raw_http_request(
@@ -59,6 +61,10 @@ def _raw_http_request(
 class BrokerUiAndModesTestCase(unittest.TestCase):
     def setUp(self) -> None:
         self.owner = "alex-example"
+        self.sock_dir = Path(tempfile.mkdtemp(prefix="bu-", dir="/tmp"))
+        os.chmod(self.sock_dir, 0o700)
+        self.sock_path = self.sock_dir / "b.sock"
+        self.store = InMemoryTokenStore()
         self.upstream = MockUpstreamServer("127.0.0.1", 0, access_ttl_seconds=3600)
         self.upstream.start_background()
 
@@ -66,9 +72,10 @@ class BrokerUiAndModesTestCase(unittest.TestCase):
             ProviderConfig(
                 name=p,
                 mcp_url=f"{self.upstream.base_url}/mcp/{p}",
-                token_url=f"{self.upstream.base_url}/oauth/token",
                 reauth_url=f"https://broker.example.invalid/reauth/{p}",
                 expiring_soon_seconds=1800,
+                token_store=self.store,
+                store_account=p,
             )
             for p in PROVIDERS
         ]
@@ -79,25 +86,32 @@ class BrokerUiAndModesTestCase(unittest.TestCase):
             admin_secret=self.admin_secret,
             providers=self.providers,
             enable_ui=True,
+            token_store=self.store,
+            socket_path=self.sock_path,
         )
         self.broker.start_background()
         self.admin_hdr = {"Authorization": f"Bearer {self.admin_secret}"}
 
         for p in PROVIDERS:
             creds = self.upstream.state.get_initial_credentials(p)
-            self.broker.core.register_credential(
-                self.owner,
-                p,
+            rec = OAuthTokenRecord(
+                mcp_url=f"{self.upstream.base_url}/mcp/{p}",
                 access_token=creds["access_token"],
                 refresh_token=creds["refresh_token"],
                 expires_at=creds["expires_at"],
+                token_endpoint=f"{self.upstream.base_url}/oauth/token",
+                client_id="bouncer-test",
+                token_endpoint_auth_method="none",
             )
+            self.store.save(p, rec)
+            self.broker.core.register_oauth_record(self.owner, p, rec)
 
     def tearDown(self) -> None:
         self.broker.shutdown()
         self.broker.server_close()
         self.upstream.shutdown()
         self.upstream.server_close()
+        shutil.rmtree(self.sock_dir, ignore_errors=True)
 
     def _mint_grant(
         self,
@@ -123,12 +137,7 @@ class BrokerUiAndModesTestCase(unittest.TestCase):
         }
         if allowed_providers is not None:
             payload["allowed_providers"] = allowed_providers
-        st, _, body, _ = http_json_request(
-            "POST",
-            f"{self.broker.base_url}/admin/grants",
-            payload,
-            self.admin_hdr,
-        )
+        st, body = _unix_json(self.sock_path, "POST", "/admin/grants", payload)
         self.assertEqual(st, 201)
         assert body is not None
         return body
@@ -152,22 +161,18 @@ class BrokerUiAndModesTestCase(unittest.TestCase):
         *,
         headers: dict[str, str] | None = None,
     ) -> tuple[int, dict | None]:
-        hdrs = dict(self.admin_hdr) if headers is None else headers
+        if headers is None:
+            return _unix_json(self.sock_path, "PATCH", f"/admin/grants/{grant_id}", payload)
         st, _, body, _ = http_json_request(
             "PATCH",
             f"{self.broker.base_url}/admin/grants/{grant_id}",
             payload,
-            hdrs,
+            headers,
         )
         return st, body
 
     def _ui_session_token(self) -> str:
-        st_code, _, code_body, _ = http_json_request(
-            "POST",
-            f"{self.broker.base_url}/admin/ui/login-code",
-            {},
-            self.admin_hdr,
-        )
+        st_code, code_body = _unix_json(self.sock_path, "POST", "/admin/ui/login-code", {})
         self.assertEqual(st_code, 200)
         assert code_body is not None
         code = code_body["code"]
@@ -239,11 +244,7 @@ class BrokerUiAndModesTestCase(unittest.TestCase):
 
         self.assertEqual([c["tool"] for c in self.upstream.state.get_executed_calls()], ["slack_read_channel"])
 
-        st_a, _, audit_body, _ = http_json_request(
-            "GET",
-            f"{self.broker.base_url}/admin/audit?run_id=run-ro&decision=denied",
-            headers=self.admin_hdr,
-        )
+        st_a, audit_body = _unix_json(self.sock_path, "GET", "/admin/audit?run_id=run-ro&decision=denied")
         self.assertEqual(st_a, 200)
         assert audit_body is not None
         self.assertEqual(len(audit_body["entries"]), 3)
@@ -396,7 +397,7 @@ class BrokerUiAndModesTestCase(unittest.TestCase):
             self.assertNotIn(sec, html_text)
 
         # GET /admin/grants returns required fields with masked token only.
-        st_g, _, grants_body, _ = http_json_request("GET", f"{self.broker.base_url}/admin/grants", headers=self.admin_hdr)
+        st_g, grants_body = _unix_json(self.sock_path, "GET", "/admin/grants")
         self.assertEqual(st_g, 200)
         assert grants_body is not None
         g0 = grants_body["grants"][0]
@@ -417,7 +418,7 @@ class BrokerUiAndModesTestCase(unittest.TestCase):
         self.assertNotIn(grant["token"], json.dumps(grants_body))
 
         # GET /admin/overview returns providers + tool counts + grants + summary + newest-first audit.
-        st_ov, _, ov, _ = http_json_request("GET", f"{self.broker.base_url}/admin/overview", headers=self.admin_hdr)
+        st_ov, ov = _unix_json(self.sock_path, "GET", "/admin/overview")
         self.assertEqual(st_ov, 200)
         assert ov is not None
         by_provider = {p["provider"]: p for p in ov["providers"]}
@@ -445,13 +446,13 @@ class BrokerUiAndModesTestCase(unittest.TestCase):
         self.broker.core.register_oauth_record(
             self.owner,
             "drive",
-            OAuthTokenRecord(mcp_url=self.providers[0].mcp_url, access_token=static_secret),
+            OAuthTokenRecord(mcp_url=self.providers[2].mcp_url, access_token=static_secret),
         )
         self.broker.core.register_oauth_record(
             self.owner,
             "datadog",
             OAuthTokenRecord(
-                mcp_url=self.providers[1].mcp_url,
+                mcp_url=self.providers[3].mcp_url,
                 access_token=oauth_secret,
                 refresh_token="rt_secret_abcdef123456",
                 token_endpoint="https://auth.example.invalid/token",
@@ -459,7 +460,7 @@ class BrokerUiAndModesTestCase(unittest.TestCase):
                 scope="read write",
             ),
         )
-        st_ov2, _, ov2, _ = http_json_request("GET", f"{self.broker.base_url}/admin/overview", headers=self.admin_hdr)
+        st_ov2, ov2 = _unix_json(self.sock_path, "GET", "/admin/overview")
         self.assertEqual(st_ov2, 200)
         assert ov2 is not None
         by_p2 = {p["provider"]: p for p in ov2["providers"]}
@@ -485,11 +486,12 @@ class BrokerUiAndModesTestCase(unittest.TestCase):
         gid = grant["grant_id"]
         port = self.broker.server_address[1]
 
-        # Cross-origin PATCH with valid admin token rejected with 403 and mode unchanged.
+        # Cross-origin PATCH with valid UI session token rejected with 403 and mode unchanged.
+        sess_hdr = {"Authorization": f"Bearer {self._ui_session_token()}"}
         st_evil, _ = self._patch_grant(
             gid,
             {"mode": "live"},
-            headers={**self.admin_hdr, "Origin": "https://evil.example"},
+            headers={**sess_hdr, "Origin": "https://evil.example"},
         )
         self.assertEqual(st_evil, 403)
         st_evil_noauth, _ = self._patch_grant(
@@ -503,18 +505,18 @@ class BrokerUiAndModesTestCase(unittest.TestCase):
         st_wrong_port, _ = self._patch_grant(
             gid,
             {"mode": "live"},
-            headers={**self.admin_hdr, "Origin": f"http://127.0.0.1:{port + 1}"},
+            headers={**sess_hdr, "Origin": f"http://127.0.0.1:{port + 1}"},
         )
         self.assertEqual(st_wrong_port, 403)
         st_null, _ = self._patch_grant(
             gid,
             {"mode": "live"},
-            headers={**self.admin_hdr, "Origin": "null"},
+            headers={**sess_hdr, "Origin": "null"},
         )
         self.assertEqual(st_null, 403)
 
         # Confirm grant mode stayed shadow.
-        _, _, g_body, _ = http_json_request("GET", f"{self.broker.base_url}/admin/grants", headers=self.admin_hdr)
+        _, g_body = _unix_json(self.sock_path, "GET", "/admin/grants")
         assert g_body is not None
         self.assertEqual(g_body["grants"][0]["mode"], "shadow")
 
@@ -523,13 +525,13 @@ class BrokerUiAndModesTestCase(unittest.TestCase):
             "POST",
             f"{self.broker.base_url}/admin/grants",
             {"owner": self.owner, "workflow": "w", "lane": "l", "run_id": "r", "allowed_tools": ["*"]},
-            {**self.admin_hdr, "Origin": "https://evil.example"},
+            {**sess_hdr, "Origin": "https://evil.example"},
         )
         self.assertEqual(st_post, 403)
         st_del, _, _, _ = http_json_request(
             "DELETE",
             f"{self.broker.base_url}/admin/grants/{gid}",
-            headers={**self.admin_hdr, "Origin": "https://evil.example"},
+            headers={**sess_hdr, "Origin": "https://evil.example"},
         )
         self.assertEqual(st_del, 403)
 
@@ -543,7 +545,7 @@ class BrokerUiAndModesTestCase(unittest.TestCase):
         st_rebind_adm, _, _ = _raw_http_request(
             "GET",
             f"{self.broker.base_url}/admin/overview",
-            headers={**self.admin_hdr, "Host": f"evil.example:{port}"},
+            headers={**sess_hdr, "Host": f"evil.example:{port}"},
         )
         self.assertEqual(st_rebind_adm, 403)
 
@@ -551,7 +553,7 @@ class BrokerUiAndModesTestCase(unittest.TestCase):
         st_ok1, body1 = self._patch_grant(
             gid,
             {"mode": "readonly"},
-            headers={**self.admin_hdr, "Origin": f"http://127.0.0.1:{port}"},
+            headers={**sess_hdr, "Origin": f"http://127.0.0.1:{port}"},
         )
         self.assertEqual(st_ok1, 200)
         assert body1 is not None
@@ -560,7 +562,7 @@ class BrokerUiAndModesTestCase(unittest.TestCase):
         st_ok2, body2 = self._patch_grant(
             gid,
             {"mode": "live"},
-            headers={**self.admin_hdr, "Origin": f"http://localhost:{port}"},
+            headers={**sess_hdr, "Origin": f"http://localhost:{port}"},
         )
         self.assertEqual(st_ok2, 200)
         assert body2 is not None
@@ -629,7 +631,7 @@ class BrokerUiAndModesTestCase(unittest.TestCase):
 
     def test_06_manual_provider_refresh_and_auto_refresh_metadata(self) -> None:
         # 1. Overview and health expose has_refresh_token, can_refresh, last_refreshed_at; UI exposes Refresh now & Auto-refresh.
-        st_ov, _, ov, _ = http_json_request("GET", f"{self.broker.base_url}/admin/overview", headers=self.admin_hdr)
+        st_ov, ov = _unix_json(self.sock_path, "GET", "/admin/overview")
         self.assertEqual(st_ov, 200)
         assert ov is not None
         by_provider = {p["provider"]: p for p in ov["providers"]}
@@ -638,7 +640,7 @@ class BrokerUiAndModesTestCase(unittest.TestCase):
         self.assertIsNone(by_provider["slack"]["last_refreshed_at"])
         self.assertEqual(by_provider["slack"]["refresh_count"], 0)
 
-        st_hl, _, hl, _ = http_json_request("GET", f"{self.broker.base_url}/admin/health", headers=self.admin_hdr)
+        st_hl, hl = _unix_json(self.sock_path, "GET", "/admin/health")
         self.assertEqual(st_hl, 200)
         assert hl is not None
         hl_by_provider = {p["provider"]: p for p in hl["providers"]}
@@ -646,7 +648,7 @@ class BrokerUiAndModesTestCase(unittest.TestCase):
         self.assertTrue(hl_by_provider["slack"]["can_refresh"])
         self.assertIsNone(hl_by_provider["slack"]["last_refreshed_at"])
 
-        self._ui_session_token()
+        sess_hdr = {"Authorization": f"Bearer {self._ui_session_token()}"}
         st_ui, _, raw_html = _raw_http_request("GET", f"{self.broker.base_url}/")
         self.assertEqual(st_ui, 200)
         html_text = raw_html.decode("utf-8")
@@ -664,29 +666,29 @@ class BrokerUiAndModesTestCase(unittest.TestCase):
             "POST",
             f"{self.broker.base_url}/admin/providers/slack/refresh",
             {"owner": self.owner},
-            {**self.admin_hdr, "Origin": "https://evil.example"},
+            {**sess_hdr, "Origin": "https://evil.example"},
         )
         self.assertEqual(st_evil, 403)
         self.assertEqual(self.broker.core._credentials[(self.owner, "slack")].access_token, old_access)
         self.assertEqual(self.broker.core._credentials[(self.owner, "slack")].refresh_count, 0)
 
         # 3. Unknown provider returns 404.
-        st_404, _, body_404, _ = http_json_request(
+        st_404, body_404 = _unix_json(
+            self.sock_path,
             "POST",
-            f"{self.broker.base_url}/admin/providers/nonexistent/refresh",
+            "/admin/providers/nonexistent/refresh",
             {"owner": self.owner},
-            self.admin_hdr,
         )
         self.assertEqual(st_404, 404)
         assert body_404 is not None
         self.assertIn("error", body_404)
 
         # 4. Valid manual refresh (with explicit owner) rotates token, updates counters/expiry, and records audit.
-        st_ref, _, ref_body, _ = http_json_request(
+        st_ref, ref_body = _unix_json(
+            self.sock_path,
             "POST",
-            f"{self.broker.base_url}/admin/providers/slack/refresh",
+            "/admin/providers/slack/refresh",
             {"owner": self.owner},
-            self.admin_hdr,
         )
         self.assertEqual(st_ref, 200)
         assert ref_body is not None
@@ -704,10 +706,11 @@ class BrokerUiAndModesTestCase(unittest.TestCase):
         self.assertNotEqual(new_access, old_access)
 
         # Empty-body POST (Content-Length: 0) also succeeds and resolves owner automatically.
+        port = self.broker.server_address[1]
         st_empty, _, raw_empty = _raw_http_request(
             "POST",
             f"{self.broker.base_url}/admin/providers/slack/refresh",
-            headers={**self.admin_hdr, "Content-Length": "0"},
+            headers={**sess_hdr, "Origin": f"http://127.0.0.1:{port}", "Content-Length": "0"},
         )
         self.assertEqual(st_empty, 200)
         empty_body = json.loads(raw_empty.decode("utf-8"))
@@ -715,11 +718,7 @@ class BrokerUiAndModesTestCase(unittest.TestCase):
         self.assertEqual(empty_body["refresh_count"], 2)
 
         # Confirm zero token leakage in refresh responses and audit log.
-        st_aud, _, aud_body, _ = http_json_request(
-            "GET",
-            f"{self.broker.base_url}/admin/audit",
-            headers=self.admin_hdr,
-        )
+        st_aud, aud_body = _unix_json(self.sock_path, "GET", "/admin/audit")
         self.assertEqual(st_aud, 200)
         assert aud_body is not None
         refresh_entries = [e for e in aud_body["entries"] if e["method"] == "admin/refresh"]
@@ -736,9 +735,9 @@ class BrokerUiAndModesTestCase(unittest.TestCase):
         self.broker.core.register_oauth_record(
             self.owner,
             "drive",
-            OAuthTokenRecord(mcp_url=self.providers[1].mcp_url, access_token=static_secret),
+            OAuthTokenRecord(mcp_url=self.providers[2].mcp_url, access_token=static_secret),
         )
-        st_ov_pre, _, ov_pre, _ = http_json_request("GET", f"{self.broker.base_url}/admin/overview", headers=self.admin_hdr)
+        st_ov_pre, ov_pre = _unix_json(self.sock_path, "GET", "/admin/overview")
         self.assertEqual(st_ov_pre, 200)
         assert ov_pre is not None
         drive_pre = {p["provider"]: p for p in ov_pre["providers"]}["drive"]
@@ -746,11 +745,11 @@ class BrokerUiAndModesTestCase(unittest.TestCase):
         self.assertFalse(drive_pre["can_refresh"])
         self.assertEqual(drive_pre["status"], "static")
 
-        st_static, _, body_static, _ = http_json_request(
+        st_static, body_static = _unix_json(
+            self.sock_path,
             "POST",
-            f"{self.broker.base_url}/admin/providers/drive/refresh",
+            "/admin/providers/drive/refresh",
             {"owner": self.owner},
-            self.admin_hdr,
         )
         self.assertEqual(st_static, 401)
         assert body_static is not None
@@ -763,7 +762,7 @@ class BrokerUiAndModesTestCase(unittest.TestCase):
         self.assertFalse(drive_cred.revoked)
         self.assertEqual(drive_cred.access_token, static_secret)
 
-        st_ov_post, _, ov_post, _ = http_json_request("GET", f"{self.broker.base_url}/admin/overview", headers=self.admin_hdr)
+        st_ov_post, ov_post = _unix_json(self.sock_path, "GET", "/admin/overview")
         self.assertEqual(st_ov_post, 200)
         assert ov_post is not None
         drive_post = {p["provider"]: p for p in ov_post["providers"]}["drive"]
@@ -797,14 +796,17 @@ class BrokerUiAndModesTestCase(unittest.TestCase):
             self.assertIn(expected_ctype, hdrs_fav.get("content-type", ""))
             self.assertGreater(len(raw_fav), 50)
 
-        # + Add Provider button & native <dialog> modal with all 3 modes
+        # + Add Provider button & native <dialog> modal with clipboard CLI flows (no password inputs, T1/F1)
         self.assertIn('id="add-provider-btn"', html_text)
         self.assertIn("+ Add Provider", html_text)
         self.assertIn('<dialog id="add-provider-dialog"', html_text)
         self.assertIn("OAuth (Auto / DCR)", html_text)
-        self.assertIn("OAuth (App Credentials)", html_text)
-        self.assertIn("Static Token / API Key", html_text)
+        self.assertIn("OAuth (Public Client ID)", html_text)
+        self.assertIn("API Key / Static Token (CLI)", html_text)
+        self.assertIn("OAuth App Secret (CLI)", html_text)
         self.assertIn("Save &amp; Connect with OAuth", html_text)
+        self.assertIn("--from-clipboard --clear-clipboard", html_text)
+        self.assertNotIn('type="password"', html_text)
         self.assertIn('action="/admin/providers"', html_text)
 
         # Dynamic provider API endpoints & server-bound OAuth flash banner wiring (S11)
@@ -815,10 +817,9 @@ class BrokerUiAndModesTestCase(unittest.TestCase):
         self.assertIn("/admin/oauth-flash/", html_text)
         self.assertIn("window.history.replaceState", html_text)
         self.assertIn("Confirm remove provider", html_text)
-        self.assertIn("clearProviderSecretInputs", html_text)
 
         # Default broker overview exposes allow_dynamic_providers=True and config_path=None
-        st_ov, _, ov, _ = http_json_request("GET", f"{self.broker.base_url}/admin/overview", headers=self.admin_hdr)
+        st_ov, ov = _unix_json(self.sock_path, "GET", "/admin/overview")
         self.assertEqual(st_ov, 200)
         assert ov is not None
         self.assertIn("allow_dynamic_providers", ov)
@@ -827,7 +828,11 @@ class BrokerUiAndModesTestCase(unittest.TestCase):
         self.assertIsNone(ov["config_path"])
 
         # Configured broker exposes exact config_path and allow_dynamic_providers=False
-        with tempfile.TemporaryDirectory() as tmpdir:
+        locked_dir = Path(tempfile.mkdtemp(prefix="bl-", dir="/tmp"))
+        os.chmod(locked_dir, 0o700)
+        locked_sock = locked_dir / "b.sock"
+        try:
+          with tempfile.TemporaryDirectory() as tmpdir:
             cfg_path = Path(tmpdir) / "bouncer.toml"
             locked = BouncerServer(
                 "127.0.0.1",
@@ -837,14 +842,11 @@ class BrokerUiAndModesTestCase(unittest.TestCase):
                 enable_ui=True,
                 config_path=cfg_path,
                 allow_dynamic_providers=False,
+                socket_path=locked_sock,
             )
             locked.start_background()
             try:
-                st_lov, _, lov, _ = http_json_request(
-                    "GET",
-                    f"{locked.base_url}/admin/overview",
-                    headers=self.admin_hdr,
-                )
+                st_lov, lov = _unix_json(locked_sock, "GET", "/admin/overview")
                 self.assertEqual(st_lov, 200)
                 assert lov is not None
                 self.assertFalse(lov["allow_dynamic_providers"])
@@ -852,15 +854,17 @@ class BrokerUiAndModesTestCase(unittest.TestCase):
             finally:
                 locked.shutdown()
                 locked.server_close()
+        finally:
+            shutil.rmtree(locked_dir, ignore_errors=True)
 
     def test_08_per_grant_allowed_providers_isolation_and_no_cache_clobber(self) -> None:
         # Spy on upstream provider calls so we can prove disallowed providers are never touched.
         upstream_calls: list[tuple[str, str]] = []
         orig_call = self.broker.core._call_upstream_mcp
 
-        def _spy_call(owner: str, provider: str, payload: dict) -> dict:
+        def _spy_call(owner: str, provider: str, payload: dict, *args: object, **kwargs: object) -> dict:
             upstream_calls.append((provider, str(payload.get("method", ""))))
-            return orig_call(owner, provider, payload)
+            return orig_call(owner, provider, payload, *args, **kwargs)  # type: ignore[arg-type]
 
         self.broker.core._call_upstream_mcp = _spy_call  # type: ignore[method-assign]
         try:
@@ -877,9 +881,7 @@ class BrokerUiAndModesTestCase(unittest.TestCase):
             self.assertEqual(slack_grant["allowed_providers"], ["slack"])
 
             # /admin/grants and /admin/overview expose allowed_providers.
-            st_g, _, grants_body, _ = http_json_request(
-                "GET", f"{self.broker.base_url}/admin/grants", headers=self.admin_hdr
-            )
+            st_g, grants_body = _unix_json(self.sock_path, "GET", "/admin/grants")
             self.assertEqual(st_g, 200)
             assert grants_body is not None
             self.assertEqual(grants_body["grants"][0]["allowed_providers"], ["slack"])
@@ -942,9 +944,7 @@ class BrokerUiAndModesTestCase(unittest.TestCase):
             self.assertEqual({p for p, _ in upstream_calls}, {"drive"})
 
             # Both slack AND drive remain cached in _tool_cache and visible in /admin/overview!
-            st_ov, _, ov, _ = http_json_request(
-                "GET", f"{self.broker.base_url}/admin/overview", headers=self.admin_hdr
-            )
+            st_ov, ov = _unix_json(self.sock_path, "GET", "/admin/overview")
             self.assertEqual(st_ov, 200)
             assert ov is not None
             by_p = {p["provider"]: p for p in ov["providers"]}
@@ -965,10 +965,10 @@ class BrokerUiAndModesTestCase(unittest.TestCase):
             self.assertIn("provider 'drive' not allowed by grant", deny2["result"]["content"][0]["text"])
             self.assertEqual(upstream_calls, [])
 
-            st_a, _, audit_body, _ = http_json_request(
+            st_a, audit_body = _unix_json(
+                self.sock_path,
                 "GET",
-                f"{self.broker.base_url}/admin/audit?run_id=run-slack-only&decision=denied",
-                headers=self.admin_hdr,
+                "/admin/audit?run_id=run-slack-only&decision=denied",
             )
             self.assertEqual(st_a, 200)
             assert audit_body is not None
@@ -1060,9 +1060,7 @@ class BrokerUiAndModesTestCase(unittest.TestCase):
         self.assertEqual(len(list_all_ro["result"]["tools"]), 5)
 
         # Audit log recorded the live grant updates.
-        _, _, aud, _ = http_json_request(
-            "GET", f"{self.broker.base_url}/admin/audit?run_id=run-patch-prov", headers=self.admin_hdr
-        )
+        _, aud = _unix_json(self.sock_path, "GET", "/admin/audit?run_id=run-patch-prov")
         assert aud is not None
         update_entries = [e for e in aud["entries"] if e["method"] == "admin/grant_update"]
         self.assertEqual(len(update_entries), 3)
@@ -1078,16 +1076,17 @@ class BrokerUiAndModesTestCase(unittest.TestCase):
             st_bad, _ = self._patch_grant(gid, bad_payload)
             self.assertEqual(st_bad, 400, f"Expected 400 for PATCH {bad_payload!r}")
 
-        _, _, g_after, _ = http_json_request("GET", f"{self.broker.base_url}/admin/grants", headers=self.admin_hdr)
+        _, g_after = _unix_json(self.sock_path, "GET", "/admin/grants")
         assert g_after is not None
         matched = [g for g in g_after["grants"] if g["grant_id"] == gid][0]
         self.assertEqual(matched["mode"], "readonly")
         self.assertEqual(matched["allowed_providers"], ["*"])
 
         for bad_post in ([], ["nonexistent"], "slack"):
-            st_post_bad, _, _, _ = http_json_request(
+            st_post_bad, _ = _unix_json(
+                self.sock_path,
                 "POST",
-                f"{self.broker.base_url}/admin/grants",
+                "/admin/grants",
                 {
                     "owner": self.owner,
                     "workflow": "w",
@@ -1096,7 +1095,6 @@ class BrokerUiAndModesTestCase(unittest.TestCase):
                     "allowed_tools": ["*"],
                     "allowed_providers": bad_post,
                 },
-                self.admin_hdr,
             )
             self.assertEqual(st_post_bad, 400, f"Expected 400 for POST allowed_providers={bad_post!r}")
 

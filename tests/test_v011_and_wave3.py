@@ -202,20 +202,27 @@ class V011SecurityAndArchitectureTests(unittest.TestCase):
             no_ui.server_close()
 
         # 2. With enable_ui=True, test full E1/R1 contract.
+        sock_dir = Path(tempfile.mkdtemp(prefix="v1-", dir="/tmp"))
+        os.chmod(sock_dir, 0o700)
+        self.addCleanup(shutil.rmtree, sock_dir, True)
+        sock_path = sock_dir / "b.sock"
         broker = BouncerServer(
             "127.0.0.1",
             0,
             admin_secret=admin_secret,
             providers=[ProviderConfig(name="demo", mcp_url=f"{upstream.base_url}/mcp")],
             enable_ui=True,
+            socket_path=sock_path,
         )
         broker.start_background()
         try:
             port = broker.server_address[1]
             same_origin = f"http://127.0.0.1:{port}"
-            st_c, _, c_body, _ = http_json_request(
+            st_tcp_lc, _, _, _ = http_json_request(
                 "POST", f"{broker.base_url}/admin/ui/login-code", {}, admin_hdr
             )
+            self.assertEqual(st_tcp_lc, 401)
+            st_c, c_body = _unix_json(sock_path, "POST", "/admin/ui/login-code", {})
             self.assertEqual(st_c, 200)
             assert c_body is not None
             code = c_body["code"]
@@ -302,7 +309,10 @@ class V011SecurityAndArchitectureTests(unittest.TestCase):
             stale_rt = rec0.refresh_token
 
             admin_secret = f"adm_{secrets.token_urlsafe(24)}"
-            admin_hdr = {"Authorization": f"Bearer {admin_secret}"}
+            sock_dir = Path(tempfile.mkdtemp(prefix="v2-", dir="/tmp"))
+            os.chmod(sock_dir, 0o700)
+            self.addCleanup(shutil.rmtree, sock_dir, True)
+            sock_path = sock_dir / "b.sock"
             srv = BouncerServer(
                 "127.0.0.1",
                 0,
@@ -316,6 +326,7 @@ class V011SecurityAndArchitectureTests(unittest.TestCase):
                         store_account="linear",
                     )
                 ],
+                socket_path=sock_path,
             )
             srv.start_background()
             try:
@@ -323,9 +334,7 @@ class V011SecurityAndArchitectureTests(unittest.TestCase):
                 store.fail_saves = True
 
                 # Refresh #1 while store.save fails -> rotates to tok1, keeps save_pending=True.
-                st1, _, b1, _ = http_json_request(
-                    "POST", f"{srv.base_url}/admin/providers/linear/refresh", {}, admin_hdr
-                )
+                st1, b1 = _unix_json(sock_path, "POST", "/admin/providers/linear/refresh", {})
                 self.assertEqual(st1, 200)
                 assert b1 is not None
                 self.assertTrue(b1["save_pending"])
@@ -338,9 +347,7 @@ class V011SecurityAndArchitectureTests(unittest.TestCase):
 
                 # Refresh #2 while store.save STILL fails:
                 # MUST NOT adopt stale rec0 from store; MUST use in-memory rt1 and rotate cleanly to rt2!
-                st2, _, b2, _ = http_json_request(
-                    "POST", f"{srv.base_url}/admin/providers/linear/refresh", {}, admin_hdr
-                )
+                st2, b2 = _unix_json(sock_path, "POST", "/admin/providers/linear/refresh", {})
                 self.assertEqual(st2, 200)
                 assert b2 is not None
                 self.assertTrue(b2["save_pending"])
@@ -453,14 +460,20 @@ class V011SecurityAndArchitectureTests(unittest.TestCase):
                 reloaded_after = {r.grant_id: r for r in gstore.load_all()}
                 self.assertTrue(reloaded_after["gr_valid_1"].revoked)
 
-                # Restore active gr_valid_1 and test rotate not clobbered by update_last_seen.
+                # T5: stale upsert(revoked=False) must NEVER clear revoked=True!
+                gstore.upsert(rec_rev)
+                self.assertTrue({r.grant_id: r for r in gstore.load_all()}["gr_valid_1"].revoked)
+
+                # Test rotate not clobbered by update_last_seen using a fresh active grant.
                 rotated_hash = hashlib.sha256(b"cap_rotated_new_token").hexdigest()
-                rec_rot = PersistentGrantRecord.from_dict({**rec_rev.to_dict(), "token_hash": rotated_hash})
+                rec_rot = PersistentGrantRecord.from_dict(
+                    {**rec_rev.to_dict(), "grant_id": "gr_rot_1", "token_hash": rotated_hash, "revoked": False}
+                )
                 gstore.upsert(rec_rot)
-                self.assertTrue(gstore.update_last_seen("gr_valid_1", time.time(), "Client\x07/2.0"))
+                self.assertTrue(gstore.update_last_seen("gr_rot_1", time.time(), "Client\x07/2.0"))
                 reloaded_rot = {r.grant_id: r for r in gstore.load_all()}
-                self.assertEqual(reloaded_rot["gr_valid_1"].token_hash, rotated_hash)
-                self.assertEqual(reloaded_rot["gr_valid_1"].last_seen_client, "Client/2.0")
+                self.assertEqual(reloaded_rot["gr_rot_1"].token_hash, rotated_hash)
+                self.assertEqual(reloaded_rot["gr_rot_1"].last_seen_client, "Client/2.0")
 
                 # Re-seed with valid_tok + empty_prov_tok for live server checks.
                 gstore.save_all([rec_rev, [r for r in loaded if r.grant_id == "gr_empty_prov"][0]])
@@ -480,7 +493,10 @@ class V011SecurityAndArchitectureTests(unittest.TestCase):
                 )
 
                 admin_secret = f"adm_{secrets.token_urlsafe(24)}"
-                admin_hdr = {"Authorization": f"Bearer {admin_secret}"}
+                sock_dir = Path(tempfile.mkdtemp(prefix="v3-", dir="/tmp"))
+                os.chmod(sock_dir, 0o700)
+                self.addCleanup(shutil.rmtree, sock_dir, True)
+                sock_path = sock_dir / "b.sock"
                 broker = BouncerServer(
                     "127.0.0.1",
                     0,
@@ -488,6 +504,7 @@ class V011SecurityAndArchitectureTests(unittest.TestCase):
                     providers=[ProviderConfig(name="demo", mcp_url=f"{upstream.base_url}/mcp")],
                     grants_store=gstore,
                     config_path=cfg_path,
+                    socket_path=sock_path,
                 )
                 broker.start_background()
                 try:
@@ -544,9 +561,7 @@ class V011SecurityAndArchitectureTests(unittest.TestCase):
                         mode="shadow",
                         ttl_seconds=600.0,
                     )
-                    st_del, _, del_body, _ = http_json_request(
-                        "DELETE", f"{broker.base_url}/admin/grants/agent-dup", headers=admin_hdr
-                    )
+                    st_del, del_body = _unix_json(sock_path, "DELETE", "/admin/grants/agent-dup")
                     self.assertEqual(st_del, 200)
                     assert del_body is not None
                     self.assertTrue(del_body["revoked"])
@@ -567,9 +582,7 @@ class V011SecurityAndArchitectureTests(unittest.TestCase):
                     )
                     with broker.core._state_lock:
                         broker.core._grants_by_id[g_amb2["grant_id"]].name = "ambig"
-                    st_amb, _, amb_body, _ = http_json_request(
-                        "DELETE", f"{broker.base_url}/admin/grants/ambig", headers=admin_hdr
-                    )
+                    st_amb, amb_body = _unix_json(sock_path, "DELETE", "/admin/grants/ambig")
                     self.assertEqual(st_amb, 400)
                     assert amb_body is not None
                     self.assertIn("ambiguous", amb_body["error"].lower())
@@ -603,7 +616,7 @@ class V011SecurityAndArchitectureTests(unittest.TestCase):
                         ),
                         cfg_path,
                     )
-                    st_rel, _, _, _ = http_json_request("POST", f"{broker.base_url}/admin/reload", {}, admin_hdr)
+                    st_rel, _ = _unix_json(sock_path, "POST", "/admin/reload", {})
                     self.assertEqual(st_rel, 200)
 
                     # Now mystery_op passes through to upstream immediately without shadowing!
@@ -961,10 +974,11 @@ class V011SecurityAndArchitectureTests(unittest.TestCase):
                     # 4. R10: Failing provider after TTL enters failure backoff & adds zero delay to subsequent tools/list!
                     upstream.fail_list = True
                     with broker.core._state_lock:
-                        broker.core._last_discovered_at["demo"] = time.time() - 120.0
-                        broker.core._discovery_backoff_until.pop("demo", None)
+                        demo_ok = broker.core._provider_owner_key_locked("local", "demo")
+                        broker.core._last_discovered_at[(demo_ok, "demo")] = time.time() - 120.0
+                        broker.core._discovery_backoff_until.pop((demo_ok, "demo"), None)
                     # Force one failing discovery so backoff engages.
-                    broker.core._discover_single_provider("local", "demo", force=True)
+                    broker.core._discover_single_provider("local", demo_ok, "demo", force=True)
                     count_after_fail = upstream.list_count
                     upstream.list_delay_s = 3.0  # would stall if called!
                     t0 = time.perf_counter()
@@ -1085,9 +1099,10 @@ class V011SecurityAndArchitectureTests(unittest.TestCase):
             f"short={short_sec} hdr=Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig",
         }
         redacted = redact_secrets(payload, {short_sec, long_sec})
-        # Dict key preserved; values scrubbed!
-        self.assertIn(long_sec, redacted)
-        val = redacted[long_sec]
+        # T18: Dict keys AND values are both scrubbed!
+        self.assertNotIn(long_sec, redacted)
+        self.assertIn("[REDACTED]", redacted)
+        val = redacted["[REDACTED]"]
         self.assertNotIn(long_sec, val)
         self.assertNotIn(quote(long_sec, safe=""), val)
         self.assertNotIn(base64.b64encode(long_sec.encode()).decode(), val)
@@ -1619,13 +1634,17 @@ class Section5MissingCoverageTests(unittest.TestCase):
         )
         upstream.start_background()
         admin_secret = f"adm_{secrets.token_urlsafe(24)}"
-        admin_hdr = {"Authorization": f"Bearer {admin_secret}"}
+        sock_dir = Path(tempfile.mkdtemp(prefix="v4-", dir="/tmp"))
+        os.chmod(sock_dir, 0o700)
+        self.addCleanup(shutil.rmtree, sock_dir, True)
+        sock_path = sock_dir / "b.sock"
         broker = BouncerServer(
             "127.0.0.1",
             0,
             admin_secret=admin_secret,
             providers=[ProviderConfig(name="xss", mcp_url=f"{upstream.base_url}/mcp")],
             enable_ui=True,
+            socket_path=sock_path,
         )
         broker.start_background()
         try:
@@ -1646,7 +1665,7 @@ class Section5MissingCoverageTests(unittest.TestCase):
             self.assertNotIn(xss_str, html_doc)
 
             # Overview returns JSON safely (never HTML-interpolated).
-            st_ov, _, ov, _ = http_json_request("GET", f"{broker.base_url}/admin/overview", headers=admin_hdr)
+            st_ov, ov = _unix_json(sock_path, "GET", "/admin/overview")
             self.assertEqual(st_ov, 200)
             assert ov is not None
         finally:
@@ -1698,7 +1717,10 @@ class Wave3FeatureTests(unittest.TestCase):
         linear_up.start_background()
         slack_up.start_background()
         admin_secret = f"adm_{secrets.token_urlsafe(24)}"
-        admin_hdr = {"Authorization": f"Bearer {admin_secret}"}
+        sock_dir = Path(tempfile.mkdtemp(prefix="w1-", dir="/tmp"))
+        os.chmod(sock_dir, 0o700)
+        self.addCleanup(shutil.rmtree, sock_dir, True)
+        sock_path = sock_dir / "b.sock"
         broker = BouncerServer(
             "127.0.0.1",
             0,
@@ -1707,6 +1729,7 @@ class Wave3FeatureTests(unittest.TestCase):
                 ProviderConfig(name="linear", mcp_url=f"{linear_up.base_url}/mcp"),
                 ProviderConfig(name="slack", mcp_url=f"{slack_up.base_url}/mcp"),
             ],
+            socket_path=sock_path,
         )
         broker.start_background()
         try:
@@ -1717,9 +1740,10 @@ class Wave3FeatureTests(unittest.TestCase):
 
             # A4: Mixed policy_rules in ONE grant (first-match-wins):
             # linear__delete_*=deny, linear__*=live, slack__*=readonly!
-            st_g, _, g_mixed, _ = http_json_request(
+            st_g, g_mixed = _unix_json(
+                sock_path,
                 "POST",
-                f"{broker.base_url}/admin/grants",
+                "/admin/grants",
                 {
                     "owner": "local",
                     "workflow": "w3",
@@ -1733,7 +1757,6 @@ class Wave3FeatureTests(unittest.TestCase):
                         {"match": "slack__*", "mode": "readonly"},
                     ],
                 },
-                admin_hdr,
             )
             self.assertEqual(st_g, 201)
             assert g_mixed is not None
@@ -1875,10 +1898,10 @@ class Wave3FeatureTests(unittest.TestCase):
                     # A5/O3: Disk AuditStore persistence + grant/provider/tool filters!
                     jsonl_files = list(audit_dir.glob("*.jsonl"))
                     self.assertTrue(jsonl_files, "Expected daily JSONL audit file on disk")
-                    st_af, _, af_body, _ = http_json_request(
+                    st_af, af_body = _unix_json(
+                        sock_path,
                         "GET",
-                        f"{broker.base_url}/admin/audit?grant=ops-bot&provider=alpha&tool=alpha__get_a",
-                        headers=admin_hdr,
+                        "/admin/audit?grant=ops-bot&provider=alpha&tool=alpha__get_a",
                     )
                     self.assertEqual(st_af, 200)
                     assert af_body is not None
@@ -1906,15 +1929,24 @@ class Wave3FeatureTests(unittest.TestCase):
                     self.assertEqual(rc_au, 0, err_au)
                     self.assertIn("alpha__get_a", out_au)
 
-                    # O2: Unauthenticated GET /health returns version + providers + audit stats, ZERO secrets!
+                    # O2/T25: Unauthenticated GET /health returns minimal summary (no provider names, audit_dir, or raw errors).
                     st_h, _, h_body, _ = http_json_request("GET", f"{broker.base_url}/health")
                     self.assertEqual(st_h, 200)
                     assert h_body is not None
+                    self.assertTrue(h_body["ok"])
                     self.assertEqual(h_body["version"], BOUNCER_VERSION)
-                    self.assertEqual(h_body["providers"][0]["provider"], "alpha")
-                    self.assertIn("audit", h_body)
+                    self.assertEqual(h_body["providers"], 1)
+                    self.assertTrue(h_body["audit_ok"])
+                    self.assertNotIn("audit_dir", json.dumps(h_body))
+                    self.assertNotIn("last_write_error", json.dumps(h_body))
+                    self.assertNotIn("alpha", json.dumps(h_body))
                     self.assertNotIn("tok_alpha_w3_1234", json.dumps(h_body))
                     self.assertNotIn(admin_secret, json.dumps(h_body))
+                    # Detailed provider health is available over Unix socket /admin/health.
+                    st_ah, ah_body = _unix_json(sock_path, "GET", "/admin/health")
+                    self.assertEqual(st_ah, 200)
+                    assert ah_body is not None
+                    self.assertEqual(ah_body["providers"][0]["provider"], "alpha")
 
                     # P1 + O3: Open SSE stream on GET /mcp/<token>, then POST /admin/reload adding `beta`,
                     # and verify SSE client receives `notifications/tools/list_changed` AND `alpha` cred survives!
@@ -1939,7 +1971,7 @@ class Wave3FeatureTests(unittest.TestCase):
                             ),
                             cfg_path,
                         )
-                        st_rel, _, rel_body, _ = http_json_request("POST", f"{broker.base_url}/admin/reload", {}, admin_hdr)
+                        st_rel, rel_body = _unix_json(sock_path, "POST", "/admin/reload", {})
                         self.assertEqual(st_rel, 200)
                         assert rel_body is not None
                         self.assertIn("beta", rel_body["added"])
@@ -2000,10 +2032,15 @@ for raw in sys.stdin:
             )
 
             admin_secret = f"adm_{secrets.token_urlsafe(24)}"
+            sock_dir = Path(tempfile.mkdtemp(prefix="w3-", dir="/tmp"))
+            os.chmod(sock_dir, 0o700)
+            self.addCleanup(shutil.rmtree, sock_dir, True)
+            sock_path = sock_dir / "b.sock"
             broker = BouncerServer(
                 "127.0.0.1",
                 0,
                 admin_secret=admin_secret,
+                socket_path=sock_path,
                 providers=[
                     ProviderConfig(
                         name="localfs",
@@ -2036,7 +2073,9 @@ for raw in sys.stdin:
                 )
                 self.assertEqual(st_r, 200)
                 assert r_body is not None
-                self.assertIn("called:echo_env:custom=wave3-ok", r_body["result"]["content"][0]["text"])
+                # T18: stdio env values are registered as secrets and scrubbed from responses!
+                self.assertIn("called:echo_env:custom=[REDACTED]", r_body["result"]["content"][0]["text"])
+                self.assertNotIn("wave3-ok", r_body["result"]["content"][0]["text"])
 
                 # Write tool is intercepted in shadow mode (never touches stdio child)!
                 st_w, _, w_body, _ = http_json_request(
@@ -2046,13 +2085,18 @@ for raw in sys.stdin:
                 assert w_body is not None
                 self.assertIn("[SHADOW MODE]", w_body["result"]["content"][0]["text"])
 
-                # /health shows stdio transport & healthy running state.
+                # T25: /health returns minimal summary; /admin/health over Unix socket shows stdio transport & healthy state.
                 st_h, _, h_body, _ = http_json_request("GET", f"{broker.base_url}/health")
                 self.assertEqual(st_h, 200)
                 assert h_body is not None
-                self.assertEqual(h_body["providers"][0]["transport"], "stdio")
-                self.assertEqual(h_body["providers"][0]["status"], "healthy")
-                self.assertTrue(h_body["providers"][0]["running"])
+                self.assertTrue(h_body["ok"])
+                self.assertEqual(h_body["providers"], 1)
+                st_ah, ah_body = _unix_json(sock_path, "GET", "/admin/health")
+                self.assertEqual(st_ah, 200)
+                assert ah_body is not None
+                self.assertEqual(ah_body["providers"][0]["transport"], "stdio")
+                self.assertEqual(ah_body["providers"][0]["status"], "healthy")
+                self.assertTrue(ah_body["providers"][0]["stdio"]["running"])
             finally:
                 broker.shutdown()
                 broker.server_close()
@@ -2089,22 +2133,26 @@ for raw in sys.stdin:
                 access_token="at_revoke_me_123456",
                 refresh_token="rt_revoke_me_654321",
                 token_endpoint=f"{rev_base}/token",
+                revocation_endpoint=f"{rev_base}/revoke",
                 client_id="cid-c14",
                 token_endpoint_auth_method="none",
             )
             store.save("linear", rec)
             admin_secret = f"adm_{secrets.token_urlsafe(24)}"
-            admin_hdr = {"Authorization": f"Bearer {admin_secret}"}
+            sock_dir = Path(tempfile.mkdtemp(prefix="w4-", dir="/tmp"))
+            os.chmod(sock_dir, 0o700)
+            self.addCleanup(shutil.rmtree, sock_dir, True)
+            sock_path = sock_dir / "b.sock"
             broker = BouncerServer(
                 "127.0.0.1",
                 0,
                 admin_secret=admin_secret,
                 token_store=store,
+                socket_path=sock_path,
                 providers=[
                     ProviderConfig(
                         name="linear",
                         mcp_url=f"{rev_base}/mcp",
-                        revocation_endpoint=f"{rev_base}/revoke",
                         token_store=store,
                         store_account="linear",
                     )
@@ -2113,11 +2161,11 @@ for raw in sys.stdin:
             broker.start_background()
             try:
                 broker.core.register_oauth_record("local", "linear", rec)
-                st_lo, _, lo_body, _ = http_json_request(
+                st_lo, lo_body = _unix_json(
+                    sock_path,
                     "POST",
-                    f"{broker.base_url}/admin/providers/linear/credentials",
+                    "/admin/providers/linear/credentials",
                     {"logout": True},
-                    admin_hdr,
                 )
                 self.assertEqual(st_lo, 200)
                 assert lo_body is not None
@@ -2170,7 +2218,10 @@ for raw in sys.stdin:
                 self.skipTest(f"openssl self-signed cert generation unavailable: {proc.stderr}")
 
             admin_secret = f"adm_{secrets.token_urlsafe(24)}"
-            admin_hdr = {"Authorization": f"Bearer {admin_secret}"}
+            sock_dir = Path(tempfile.mkdtemp(prefix="w5-", dir="/tmp"))
+            os.chmod(sock_dir, 0o700)
+            self.addCleanup(shutil.rmtree, sock_dir, True)
+            sock_path = sock_dir / "b.sock"
             broker = BouncerServer(
                 "127.0.0.1",
                 0,
@@ -2179,6 +2230,7 @@ for raw in sys.stdin:
                 enable_ui=True,
                 tls_cert=str(cert_path),
                 tls_key=str(key_path),
+                socket_path=sock_path,
             )
             broker.start_background()
             try:
@@ -2203,9 +2255,31 @@ for raw in sys.stdin:
                 self.assertEqual(st_p, 200)
                 self.assertIn("result", json.loads(raw_p.decode("utf-8")))
 
-                # HTTPS GET /admin/overview with Bearer admin secret
+                # HTTPS GET /admin/overview rejects TCP _admin bearer (401), accepts UI session over HTTPS (200).
+                st_ov_tcp, _, _ = _raw_http(
+                    "GET",
+                    f"{broker.base_url}/admin/overview",
+                    headers={"Authorization": f"Bearer {admin_secret}"},
+                    ssl_context=client_ctx,
+                )
+                self.assertEqual(st_ov_tcp, 401)
+                st_lc, lc_body = _unix_json(sock_path, "POST", "/admin/ui/login-code", {})
+                self.assertEqual(st_lc, 200)
+                assert lc_body is not None
+                st_ex, _, raw_ex = _raw_http(
+                    "POST",
+                    f"{broker.base_url}/admin/session/exchange",
+                    body={"code": lc_body["code"]},
+                    headers={"Origin": broker.base_url},
+                    ssl_context=client_ctx,
+                )
+                self.assertEqual(st_ex, 200)
+                sess_tok = json.loads(raw_ex.decode("utf-8"))["session_token"]
                 st_ov, _, raw_ov = _raw_http(
-                    "GET", f"{broker.base_url}/admin/overview", headers=admin_hdr, ssl_context=client_ctx
+                    "GET",
+                    f"{broker.base_url}/admin/overview",
+                    headers={"Authorization": f"Bearer {sess_tok}"},
+                    ssl_context=client_ctx,
                 )
                 self.assertEqual(st_ov, 200)
                 self.assertIn("providers", json.loads(raw_ov.decode("utf-8")))

@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 import concurrent.futures
+import http.client
 import json
+import os
 import secrets
+import shutil
+import socket
+import tempfile
 import time
 import unittest
+from pathlib import Path
 
 from bouncer.mock_upstream import PROVIDERS, MockUpstreamServer
+from bouncer.oauth import InMemoryTokenStore, OAuthTokenRecord
 from bouncer.protocol import (
     ERR_NEEDS_AUTH,
     ERR_TOOL_DENIED,
@@ -18,9 +25,49 @@ from bouncer.protocol import (
 from bouncer.server import BouncerServer, ProviderConfig
 
 
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, socket_path: Path, timeout: float = 10.0) -> None:
+        super().__init__("localhost", timeout=timeout)
+        self._socket_path = str(socket_path)
+
+    def connect(self) -> None:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(self._socket_path)
+        self.sock = sock
+
+
+def _unix_json(
+    socket_path: Path,
+    method: str,
+    path: str,
+    body: dict | None = None,
+    timeout: float = 10.0,
+) -> tuple[int, dict | None]:
+    conn = _UnixHTTPConnection(socket_path, timeout=timeout)
+    headers = {"Accept": "application/json"}
+    raw_body: bytes | None = None
+    if body is not None:
+        raw_body = json.dumps(body, separators=(",", ":")).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+        headers["Content-Length"] = str(len(raw_body))
+    try:
+        conn.request(method, path, body=raw_body, headers=headers)
+        resp = conn.getresponse()
+        raw = resp.read()
+        data = json.loads(raw.decode("utf-8")) if raw else None
+        return resp.status, data if isinstance(data, dict) else None
+    finally:
+        conn.close()
+
+
 class BrokerTestCase(unittest.TestCase):
     def setUp(self) -> None:
         self.owner = "alex-example"
+        self.sock_dir = Path(tempfile.mkdtemp(prefix="bb-", dir="/tmp"))
+        os.chmod(self.sock_dir, 0o700)
+        self.sock_path = self.sock_dir / "b.sock"
+        self.store = InMemoryTokenStore()
         self.upstream = MockUpstreamServer(
             "127.0.0.1",
             0,
@@ -33,9 +80,10 @@ class BrokerTestCase(unittest.TestCase):
             ProviderConfig(
                 name=p,
                 mcp_url=f"{self.upstream.base_url}/mcp/{p}",
-                token_url=f"{self.upstream.base_url}/oauth/token",
                 reauth_url=f"https://broker.example.invalid/reauth/{p}",
                 expiring_soon_seconds=1800,
+                token_store=self.store,
+                store_account=p,
             )
             for p in PROVIDERS
         ]
@@ -45,25 +93,32 @@ class BrokerTestCase(unittest.TestCase):
             0,
             admin_secret=self.admin_secret,
             providers=self.providers,
+            token_store=self.store,
+            socket_path=self.sock_path,
         )
         self.broker.start_background()
         self.admin_hdr = {"Authorization": f"Bearer {self.admin_secret}"}
 
         for p in PROVIDERS:
             creds = self.upstream.state.get_initial_credentials(p)
-            self.broker.core.register_credential(
-                self.owner,
-                p,
+            rec = OAuthTokenRecord(
+                mcp_url=f"{self.upstream.base_url}/mcp/{p}",
                 access_token=creds["access_token"],
                 refresh_token=creds["refresh_token"],
                 expires_at=creds["expires_at"],
+                token_endpoint=f"{self.upstream.base_url}/oauth/token",
+                client_id="bouncer-test",
+                token_endpoint_auth_method="none",
             )
+            self.store.save(p, rec)
+            self.broker.core.register_oauth_record(self.owner, p, rec)
 
     def tearDown(self) -> None:
         self.broker.shutdown()
         self.broker.server_close()
         self.upstream.shutdown()
         self.upstream.server_close()
+        shutil.rmtree(self.sock_dir, ignore_errors=True)
 
     def _mint_grant(
         self,
@@ -82,9 +137,10 @@ class BrokerTestCase(unittest.TestCase):
                 "slack__slack_read_channel",
                 "slack__slack_add_reaction",
             ]
-        status, _, body, _ = http_json_request(
+        status, body = _unix_json(
+            self.sock_path,
             "POST",
-            f"{self.broker.base_url}/admin/grants",
+            "/admin/grants",
             {
                 "owner": self.owner,
                 "workflow": workflow,
@@ -94,7 +150,6 @@ class BrokerTestCase(unittest.TestCase):
                 "mode": mode,
                 "ttl_seconds": ttl_seconds,
             },
-            self.admin_hdr,
         )
         self.assertEqual(status, 201)
         assert body is not None
@@ -113,8 +168,8 @@ class BrokerTestCase(unittest.TestCase):
         return status, body
 
     def _get_audit(self, query: str = "") -> list[dict]:
-        url = f"{self.broker.base_url}/admin/audit" + (f"?{query}" if query else "")
-        status, _, body, _ = http_json_request("GET", url, headers=self.admin_hdr)
+        path = "/admin/audit" + (f"?{query}" if query else "")
+        status, body = _unix_json(self.sock_path, "GET", path)
         self.assertEqual(status, 200)
         assert body is not None
         return body["entries"]
@@ -133,13 +188,19 @@ class BrokerTestCase(unittest.TestCase):
         status, body = self._mcp("cap_invalid_token_xyz", "tools/list")
         self.assertEqual(status, 401)
 
-        # Admin endpoint rejects missing/wrong secret.
+        # Admin endpoint rejects missing/wrong/TCP _admin secret (F2/T24).
         status, _, _, _ = http_json_request("GET", f"{self.broker.base_url}/admin/health")
         self.assertEqual(status, 401)
         status, _, _, _ = http_json_request(
             "GET",
             f"{self.broker.base_url}/admin/health",
             headers={"Authorization": "Bearer wrong_admin_secret"},
+        )
+        self.assertEqual(status, 401)
+        status, _, _, _ = http_json_request(
+            "GET",
+            f"{self.broker.base_url}/admin/health",
+            headers=self.admin_hdr,
         )
         self.assertEqual(status, 401)
 
@@ -158,10 +219,10 @@ class BrokerTestCase(unittest.TestCase):
         grant = self._mint_grant(run_id="run-rev", ttl_seconds=300)
         st_ok, _ = self._mcp(grant["token"], "ping")
         self.assertEqual(st_ok, 200)
-        del_status, _, del_body, _ = http_json_request(
+        del_status, del_body = _unix_json(
+            self.sock_path,
             "DELETE",
-            f"{self.broker.base_url}/admin/grants/{grant['grant_id']}",
-            headers=self.admin_hdr,
+            f"/admin/grants/{grant['grant_id']}",
         )
         self.assertEqual(del_status, 200)
         assert del_body is not None
@@ -172,9 +233,7 @@ class BrokerTestCase(unittest.TestCase):
         self.assertIn("revoked", rev_body["error"]["message"])
 
         # GET /admin/grants never exposes raw capability tokens.
-        list_st, _, list_body, _ = http_json_request(
-            "GET", f"{self.broker.base_url}/admin/grants", headers=self.admin_hdr
-        )
+        list_st, list_body = _unix_json(self.sock_path, "GET", "/admin/grants")
         self.assertEqual(list_st, 200)
         self.assertNotIn(grant["token"], json.dumps(list_body))
         self.assertNotIn(short["token"], json.dumps(list_body))
@@ -435,9 +494,7 @@ class BrokerTestCase(unittest.TestCase):
         self.assertIn("docs", ok_body["result"]["structuredContent"])
 
         # /admin/health reports pagerduty as revoked (needs_auth) and datadog as expiring_soon.
-        h_st, _, health, _ = http_json_request(
-            "GET", f"{self.broker.base_url}/admin/health?owner={self.owner}", headers=self.admin_hdr
-        )
+        h_st, health = _unix_json(self.sock_path, "GET", f"/admin/health?owner={self.owner}")
         self.assertEqual(h_st, 200)
         assert health is not None
         self.assertEqual(health["status"], "needs_auth")
@@ -483,8 +540,8 @@ class BrokerTestCase(unittest.TestCase):
         self.assertTrue(err_body["result"]["isError"])
         self.assertIn("[REDACTED]", json.dumps(err_body))
 
-        _, _, health_body, _ = http_json_request("GET", f"{self.broker.base_url}/admin/health", headers=self.admin_hdr)
-        _, _, audit_body, _ = http_json_request("GET", f"{self.broker.base_url}/admin/audit", headers=self.admin_hdr)
+        _, health_body = _unix_json(self.sock_path, "GET", "/admin/health")
+        _, audit_body = _unix_json(self.sock_path, "GET", "/admin/audit")
 
         all_sensitive = self.upstream.state.get_all_secrets() | {self.admin_secret, grant["token"]}
         for label, blob in (

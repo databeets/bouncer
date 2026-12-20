@@ -28,6 +28,13 @@ from .protocol import DEFAULT_PROTOCOL_VERSION
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 _MAX_RESPONSE_BYTES = MAX_RESPONSE_BYTES
 
+SUPPORTED_UPSTREAM_PROTOCOL_VERSIONS: tuple[str, ...] = (
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+)
+_SUPPORTED_UPSTREAM_PROTOCOL_SET: frozenset[str] = frozenset(SUPPORTED_UPSTREAM_PROTOCOL_VERSIONS)
+
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _BLOCKED_METADATA_HOSTS = frozenset({
     "metadata.google.internal",
@@ -144,6 +151,11 @@ _HEURISTIC_WRITE_VERBS = frozenset({
     "sign",
     "encrypt",
     "decrypt",
+    "disable",
+    "deactivate",
+    "suspend",
+    "pause",
+    "unpublish",
 })
 
 
@@ -760,7 +772,21 @@ def _connect_pinned_socket(
     pinned_map: dict[str, tuple[str, ...]] | None = getattr(_PINNED_TLS, "pinned_ips", None)
     host_key = (host or "").lower().rstrip(".")
     targets = pinned_map.get(host_key) if pinned_map else None
-    connect_hosts: tuple[str, ...] = targets if targets else (host,)
+    if targets:
+        connect_hosts: tuple[str, ...] = targets
+    else:
+        is_loopback = host_key in _LOOPBACK_HOSTS
+        if not is_loopback and host_key:
+            try:
+                is_loopback = _normalize_ip(host_key).is_loopback
+            except ValueError:
+                is_loopback = False
+        if not is_loopback:
+            raise UpstreamTransportError(
+                None,
+                "Missing validated target IP for connection",
+            )
+        connect_hosts = (host,)
 
     last_exc: OSError | None = None
     for target in connect_hosts:
@@ -851,7 +877,7 @@ class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
 class _UpstreamSession:
     session_id: str | None = None
     initialized: bool = False
-    protocol_version: str = DEFAULT_PROTOCOL_VERSION
+    protocol_version: str = SUPPORTED_UPSTREAM_PROTOCOL_VERSIONS[0]
     generation: int = 0
     lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -865,7 +891,7 @@ class UpstreamMcpClient:
         timeout_s: float = 15.0,
         ssl_context: ssl.SSLContext | None = None,
         client_name: str = "databeets-bouncer",
-        client_version: str = "0.1.0",
+        client_version: str = "0.1.2",
         validate_connect_host_fn: Callable[[str], Any] | None = None,
         validate_connect_host: Callable[[str], Any] | None = None,
         max_response_bytes: int = MAX_RESPONSE_BYTES,
@@ -1012,51 +1038,83 @@ class UpstreamMcpClient:
     ) -> tuple[str, str | None, str, int]:
         """Run `initialize` + `notifications/initialized` while holding `sess.lock`."""
         active_token = token
-        init_payload = {
-            "jsonrpc": "2.0",
-            "id": "bouncer-init",
-            "method": "initialize",
-            "params": {
-                "protocolVersion": DEFAULT_PROTOCOL_VERSION,
-                "capabilities": {},
-                "clientInfo": {"name": self._client_name, "version": self._client_version},
-            },
-        }
-        for attempt in range(2):
-            status, resp_headers, raw = self._post_raw(
-                mcp_url,
-                init_payload,
-                token=active_token,
-                session_id=None,
-                protocol_version=DEFAULT_PROTOCOL_VERSION,
-                auth_header=auth_header,
-                auth_scheme=auth_scheme,
-                extra_headers=extra_headers,
-            )
-            if status == 401:
-                if attempt == 0:
-                    active_token = refresh_callback(active_token)
-                    continue
-                raise UpstreamUnauthorizedError(
-                    f"Upstream '{provider}' rejected refreshed token during initialize."
+        refreshed_once = False
+        negotiated_proto: str | None = None
+        last_idx = len(SUPPORTED_UPSTREAM_PROTOCOL_VERSIONS) - 1
+
+        for idx, offered_version in enumerate(SUPPORTED_UPSTREAM_PROTOCOL_VERSIONS):
+            init_payload = {
+                "jsonrpc": "2.0",
+                "id": "bouncer-init",
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": offered_version,
+                    "capabilities": {},
+                    "clientInfo": {"name": self._client_name, "version": self._client_version},
+                },
+            }
+            while True:
+                status, resp_headers, raw = self._post_raw(
+                    mcp_url,
+                    init_payload,
+                    token=active_token,
+                    session_id=None,
+                    protocol_version=offered_version,
+                    auth_header=auth_header,
+                    auth_scheme=auth_scheme,
+                    extra_headers=extra_headers,
                 )
+                if status == 401:
+                    if not refreshed_once:
+                        refreshed_once = True
+                        active_token = refresh_callback(active_token)
+                        continue
+                    raise UpstreamUnauthorizedError(
+                        f"Upstream '{provider}' rejected refreshed token during initialize."
+                    )
+                break
+
             if not 200 <= status < 300:
+                if status in (400, 406, 422) and idx < last_idx:
+                    continue
                 raise UpstreamTransportError(
                     status,
                     f"Upstream '{provider}' initialize returned HTTP {status}.",
                 )
+
             body = parse_mcp_response(
                 resp_headers.get("content-type", ""),
                 raw,
                 request_id="bouncer-init",
             )
+            if isinstance(body, dict) and isinstance(body.get("error"), dict):
+                if idx < last_idx:
+                    continue
+                err_msg = str(body["error"].get("message") or body["error"])
+                raise UpstreamTransportError(
+                    status,
+                    f"Upstream '{provider}' initialize failed: {err_msg}",
+                )
+
+            if isinstance(body, dict) and isinstance(body.get("result"), dict):
+                result_obj = body["result"]
+                if "protocolVersion" in result_obj:
+                    proto = result_obj.get("protocolVersion")
+                    if not isinstance(proto, str) or proto.strip() not in _SUPPORTED_UPSTREAM_PROTOCOL_SET:
+                        raise UpstreamTransportError(
+                            status,
+                            f"Upstream '{provider}' returned unsupported protocolVersion: {proto!r}",
+                        )
+                    negotiated_proto = proto.strip()
+                else:
+                    negotiated_proto = offered_version
+            else:
+                negotiated_proto = offered_version
+
             new_sid = resp_headers.get("mcp-session-id")
             if new_sid:
                 sess.session_id = new_sid.strip() or None
-            if isinstance(body, dict) and isinstance(body.get("result"), dict):
-                proto = body["result"].get("protocolVersion")
-                if isinstance(proto, str) and proto:
-                    sess.protocol_version = proto
+            sess.protocol_version = negotiated_proto
             break
 
         # Best-effort MCP `notifications/initialized` (expects 202/204/200).
@@ -1292,6 +1350,7 @@ class UpstreamMcpClient:
 
 __all__ = [
     "MAX_RESPONSE_BYTES",
+    "SUPPORTED_UPSTREAM_PROTOCOL_VERSIONS",
     "UpstreamMcpClient",
     "UpstreamTransportError",
     "UpstreamUnauthorizedError",

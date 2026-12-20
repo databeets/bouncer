@@ -8,18 +8,20 @@ private `0o600` file token store (`~/.config/databeets/bouncer-tokens.json`).
 from __future__ import annotations
 
 import contextlib
+import errno
 import ipaddress
 import json
-import math
 import os
 import re
 import socket
+import stat
+import sys
 import tempfile
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 DEFAULT_CONFIG_PATH = Path.home() / ".config" / "databeets" / "bouncer.toml"
 
@@ -54,13 +56,40 @@ _FORBIDDEN_SECRET_KEYS = frozenset(
         "client_secret",
         "api_key",
         "apikey",
+        "x_api_key",
         "secret",
         "password",
+        "pass",
+        "pat",
         "authorization",
         "bearer",
+        "bearer_token",
         "private_key",
     }
 )
+_STDIO_SECRET_ENV_RE = re.compile(r"^[A-Z][A-Z0-9_]*_(TOKEN|KEY)$")
+_KEYCHAIN_ACCOUNT_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+_SECRET_ENV_SUBSTRINGS = ("token", "key", "secret", "password", "passwd")
+_SECRET_ENV_WORD_TOKENS = frozenset({"pat", "pass", "pwd", "bearer", "authorization"})
+_SECRET_QUERY_WORD_TOKENS = frozenset(
+    {
+        "key",
+        "apikey",
+        "token",
+        "secret",
+        "password",
+        "pass",
+        "pwd",
+        "pat",
+        "auth",
+        "authorization",
+        "bearer",
+        "credential",
+        "sig",
+        "signature",
+    }
+)
+_DEPRECATED_SERVER_KEYS = ("ttl", "allow", "allow_providers")
 VALID_PROVIDER_AUTH_MODES = ("oauth", "static")
 VALID_PROVIDER_TRANSPORTS = ("http", "stdio")
 VALID_SERVER_MODES = ("readonly", "shadow", "live")
@@ -106,8 +135,15 @@ def default_socket_path() -> Path:
     return default_state_dir() / "bouncer.sock"
 
 
-def default_refresh_lock_path() -> Path:
-    """Resolve the default cross-process OAuth refresh lock file path."""
+def default_refresh_lock_path(base_dir: Path | str | None = None) -> Path:
+    """Resolve the cross-process OAuth refresh lock file path.
+
+    When `base_dir` is given (e.g. a scratch directory from `--token-file` or
+    `--config`), places `bouncer-refresh.lock` inside `base_dir` instead of the
+    global state directory (T31).
+    """
+    if base_dir is not None and str(base_dir).strip():
+        return Path(base_dir).expanduser() / "bouncer-refresh.lock"
     return default_state_dir() / "bouncer-refresh.lock"
 
 
@@ -163,6 +199,90 @@ def validate_auth_scheme(scheme: str) -> str:
     if _AUTH_SCHEME_RE.fullmatch(cleaned) is None:
         raise ValueError(f"Invalid auth_scheme {scheme!r}: must be empty or an HTTP token.")
     return cleaned
+
+
+def validate_keychain_service(service: str) -> str:
+    """Validate a Keychain service name: 1..128 printable ASCII chars, no control chars (T29)."""
+    if not isinstance(service, str):
+        raise ValueError("keychain_service must be a string.")
+    if not (1 <= len(service) <= 128):
+        raise ValueError(
+            f"Invalid keychain_service length ({len(service)}): must be between 1 and 128 characters."
+        )
+    if not service.strip():
+        raise ValueError("Invalid keychain_service: must not be blank.")
+    if any(ord(ch) < 32 or ord(ch) > 126 for ch in service):
+        raise ValueError(
+            "Invalid keychain_service: must contain only printable ASCII characters without control characters."
+        )
+    return service
+
+
+def validate_stdio_secret_env_name(name: str, *, label: str = "secret_env key") -> str:
+    """Validate an env var name for injected stdio secrets (`^[A-Z][A-Z0-9_]*_(TOKEN|KEY)$`, T1)."""
+    if not isinstance(name, str):
+        raise ValueError(f"{label} must be a string.")
+    cleaned = name.strip()
+    if not cleaned or _STDIO_SECRET_ENV_RE.fullmatch(cleaned) is None:
+        raise ValueError(
+            f"Invalid stdio {label} {name!r}: must match ^[A-Z][A-Z0-9_]*_(TOKEN|KEY)$ "
+            "(blocks dangerous env vars such as PATH, NODE_OPTIONS, DYLD_INSERT_LIBRARIES)."
+        )
+    return cleaned
+
+
+def _is_secret_env_key(key: str) -> bool:
+    """Return True if an env var name looks like a secret (token, key, secret, password, pat)."""
+    norm = _normalize_secret_key(key)
+    if not norm:
+        return False
+    if norm in _FORBIDDEN_SECRET_KEYS:
+        return True
+    if any(sub in norm for sub in _SECRET_ENV_SUBSTRINGS):
+        return True
+    tokens = set(norm.split("_"))
+    return bool(tokens & _SECRET_ENV_WORD_TOKENS)
+
+
+def _is_secret_query_param(key: str) -> bool:
+    """Return True if a URL query parameter name looks like a credential/secret."""
+    norm = _normalize_secret_key(key)
+    if not norm:
+        return False
+    if norm in _FORBIDDEN_SECRET_KEYS:
+        return True
+    tokens = set(norm.split("_"))
+    return bool(tokens & _SECRET_QUERY_WORD_TOKENS)
+
+
+def safe_url_for_display(url: str) -> str:
+    """Return ONLY `scheme://host[:port]/path` with zero query, fragment, or userinfo (T18)."""
+    if not isinstance(url, str):
+        return ""
+    raw = url.strip()
+    if not raw:
+        return ""
+    try:
+        parts = urlsplit(raw)
+        port = parts.port
+    except ValueError:
+        # Best-effort strip of query, fragment, and userinfo if URL is malformed.
+        stripped = raw.split("#", 1)[0].split("?", 1)[0]
+        if "://" in stripped:
+            scheme_part, rest = stripped.split("://", 1)
+            authority, sep, path_part = rest.partition("/")
+            if "@" in authority:
+                authority = authority.rsplit("@", 1)[1]
+            return f"{scheme_part.lower()}://{authority}{sep}{path_part}"
+        return ""
+
+    scheme = parts.scheme.lower()
+    hostname = (parts.hostname or "").lower()
+    if not scheme or not hostname:
+        return ""
+    netloc = _format_netloc(scheme, hostname, port)
+    path = parts.path or ""
+    return urlunsplit((scheme, netloc, path, "", ""))
 
 
 def _format_netloc(scheme: str, hostname: str, port: int | None) -> str:
@@ -241,6 +361,7 @@ def _parse_and_validate_url(
     allow_loopback: bool = True,
     normalize_path: bool,
     url_label: str,
+    reject_secret_query: bool = False,
 ) -> tuple[str, str, int | None, bool, ipaddress.IPv4Address | ipaddress.IPv6Address | None, str]:
     if not isinstance(url, str):
         raise ValueError(f"{url_label} must be a string.")
@@ -303,6 +424,14 @@ def _parse_and_validate_url(
             url_label=url_label,
         )
 
+    if reject_secret_query and parts.query:
+        for qkey, _qval in parse_qsl(parts.query, keep_blank_values=True):
+            if _is_secret_query_param(qkey):
+                raise ValueError(
+                    f"{url_label} must not embed credentials in query parameter {qkey!r}; "
+                    "store credentials in macOS Keychain or the 0600 token file store."
+                )
+
     netloc = _format_netloc(scheme, hostname, port)
     if normalize_path:
         path = parts.path or "/"
@@ -320,7 +449,8 @@ def validate_mcp_url(url: str, *, allow_private_https: bool = True) -> str:
     - Allows `https://` for public hosts and (by default, per D7) private LAN hosts.
     - Allows `http://` ONLY for loopback (`127.0.0.1`, `localhost`, `::1`).
     - Rejects non-http(s) schemes, empty host, userinfo (`user:pass@host`),
-      control characters, and link-local / cloud metadata / unspecified / multicast IPs.
+      credential-like query parameters (T18), control characters, and link-local /
+      cloud metadata / unspecified / multicast IPs.
     """
     _, _, _, _, _, normalized = _parse_and_validate_url(
         url,
@@ -328,6 +458,7 @@ def validate_mcp_url(url: str, *, allow_private_https: bool = True) -> str:
         allow_loopback=True,
         normalize_path=True,
         url_label="MCP URL",
+        reject_secret_query=True,
     )
     return normalized
 
@@ -416,9 +547,6 @@ class ServerConfig:
     port: int = 8090
     owner: str = "local"
     mode: str = "shadow"
-    ttl: float = 3600.0
-    allow: list[str] = field(default_factory=lambda: ["*"])
-    allow_providers: list[str] = field(default_factory=lambda: ["*"])
     allow_dynamic_providers: bool = True
     tls_cert: str | None = None
     tls_key: str | None = None
@@ -437,31 +565,6 @@ class ServerConfig:
         self.owner = self.owner.strip()
         if self.mode not in VALID_SERVER_MODES:
             raise ValueError(f"server.mode must be one of {VALID_SERVER_MODES}.")
-        if isinstance(self.ttl, bool) or not isinstance(self.ttl, (int, float)) or not math.isfinite(self.ttl) or self.ttl <= 0:
-            raise ValueError("server.ttl must be a positive finite number.")
-        self.ttl = float(self.ttl)
-        if not isinstance(self.allow, list) or not all(isinstance(p, str) and p.strip() for p in self.allow):
-            raise ValueError("server.allow must be a list of non-empty strings.")
-        self.allow = [p.strip() for p in self.allow] or ["*"]
-        if (
-            not isinstance(self.allow_providers, list)
-            or not self.allow_providers
-            or not all(isinstance(p, str) and p.strip() for p in self.allow_providers)
-        ):
-            raise ValueError("server.allow_providers must be a non-empty list of non-empty strings.")
-        cleaned_providers: list[str] = []
-        seen_providers: set[str] = set()
-        has_star = False
-        for p in self.allow_providers:
-            val = p.strip()
-            if val == "*":
-                has_star = True
-            else:
-                val = validate_provider_name(val)
-                if val not in seen_providers:
-                    seen_providers.add(val)
-                    cleaned_providers.append(val)
-        self.allow_providers = ["*"] if has_star else cleaned_providers
         if not isinstance(self.allow_dynamic_providers, bool):
             raise ValueError("server.allow_dynamic_providers must be a boolean.")
         for attr in ("tls_cert", "tls_key", "socket_path", "audit_dir"):
@@ -500,6 +603,7 @@ class ProviderEntry:
     command: str | None = None
     args: list[str] = field(default_factory=list)
     env: dict[str, str] = field(default_factory=dict)
+    secret_env: dict[str, str] = field(default_factory=dict)
     cwd: str | None = None
 
     def __post_init__(self) -> None:
@@ -531,7 +635,34 @@ class ProviderEntry:
             isinstance(k, str) and k.strip() and isinstance(v, str) for k, v in self.env.items()
         ):
             raise ValueError("provider.env must be a table of string keys to string values.")
-        self.env = {k.strip(): v for k, v in self.env.items()}
+        cleaned_env: dict[str, str] = {}
+        for raw_k, raw_v in self.env.items():
+            k = raw_k.strip()
+            if _is_secret_env_key(k):
+                raise ValueError(
+                    f"Secret-like env key {k!r} is forbidden in [providers.{self.name}.env]; "
+                    "use secret_env mapping to a Keychain/token-store account instead."
+                )
+            cleaned_env[k] = raw_v
+        self.env = cleaned_env
+        if not isinstance(self.secret_env, dict) or not all(
+            isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip()
+            for k, v in self.secret_env.items()
+        ):
+            raise ValueError(
+                "provider.secret_env must be a table of non-empty env var names to Keychain account names."
+            )
+        cleaned_secret_env: dict[str, str] = {}
+        for raw_k, raw_acct in self.secret_env.items():
+            env_name = validate_stdio_secret_env_name(raw_k, label="secret_env key")
+            acct_name = raw_acct.strip()
+            if _KEYCHAIN_ACCOUNT_RE.fullmatch(acct_name) is None:
+                raise ValueError(
+                    f"Invalid secret_env account name {raw_acct!r} for {env_name!r}: "
+                    "must be 1..128 chars matching [A-Za-z0-9._:-]+."
+                )
+            cleaned_secret_env[env_name] = acct_name
+        self.secret_env = cleaned_secret_env
         if self.cwd is not None:
             if not isinstance(self.cwd, str):
                 raise ValueError("provider.cwd must be a string.")
@@ -542,6 +673,8 @@ class ProviderEntry:
         self.scope = self.scope.strip() if isinstance(self.scope, str) and self.scope.strip() else None
         self.resource = self.resource.strip() if isinstance(self.resource, str) and self.resource.strip() else None
         self.auth_header = validate_auth_header(self.auth_header)
+        if self.transport == "stdio" and self.auth_header != "Authorization":
+            validate_stdio_secret_env_name(self.auth_header, label="auth_header")
         self.auth_scheme = validate_auth_scheme(self.auth_scheme)
         if not isinstance(self.read_tools, list) or not all(
             isinstance(p, str) and p.strip() for p in self.read_tools
@@ -575,6 +708,10 @@ def _normalize_config_key(key: Any) -> str:
 
 def _check_no_secret_keys_recursive(obj: Any, section: str = "root") -> None:
     if isinstance(obj, dict):
+        # [providers.<name>.secret_env] maps env var names (*_TOKEN / *_KEY) to Keychain
+        # account names (not plaintext secrets) and is validated strictly by ProviderEntry.
+        if section.startswith("providers.") and section.endswith(".secret_env"):
+            return
         for key, value in obj.items():
             child_section = str(key) if section == "root" else f"{section}.{key}"
             # Direct table keys under [providers] are provider names, validated by
@@ -597,15 +734,122 @@ def _check_no_secret_keys(mapping: dict[str, Any], section: str) -> None:
     _check_no_secret_keys_recursive(mapping, section)
 
 
+def _log_security_refusal(message: str) -> None:
+    print(f"bouncer: security refusal: {message}", file=sys.stderr)
+
+
+def _open_verified_secure_file(
+    path: Path | str,
+    *,
+    allow_missing: bool = False,
+) -> tuple[int, os.stat_result] | None:
+    """Verify parent dir & open file with O_NOFOLLOW + fstat ownership/mode checks (T4)."""
+    cfg_path = Path(path).expanduser()
+    parent = cfg_path.parent
+    euid = os.geteuid() if hasattr(os, "geteuid") else None
+
+    try:
+        pstat = os.lstat(parent)
+    except FileNotFoundError:
+        if allow_missing:
+            return None
+        msg = f"refusing {cfg_path}: parent directory {parent} does not exist."
+        _log_security_refusal(msg)
+        raise ValueError(msg) from None
+    except OSError as exc:
+        msg = f"refusing {cfg_path}: cannot stat parent directory {parent} ({exc.strerror or type(exc).__name__})."
+        _log_security_refusal(msg)
+        raise ValueError(msg) from None
+
+    if stat.S_ISLNK(pstat.st_mode):
+        msg = f"refusing {cfg_path}: parent directory {parent} must not be a symlink."
+        _log_security_refusal(msg)
+        raise ValueError(msg)
+    if not stat.S_ISDIR(pstat.st_mode):
+        msg = f"refusing {cfg_path}: parent path {parent} is not a directory."
+        _log_security_refusal(msg)
+        raise ValueError(msg)
+    if euid is not None and pstat.st_uid != euid:
+        msg = (
+            f"refusing {cfg_path}: parent directory {parent} must be owned by current user "
+            f"(uid {euid}, got {pstat.st_uid})."
+        )
+        _log_security_refusal(msg)
+        raise ValueError(msg)
+    pmode = stat.S_IMODE(pstat.st_mode)
+    if (pmode & 0o022) != 0:
+        msg = (
+            f"refusing {cfg_path}: parent directory {parent} mode {oct(pmode)} is "
+            "group- or world-writable (must not have 0o022 bits set)."
+        )
+        _log_security_refusal(msg)
+        raise ValueError(msg)
+
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(cfg_path, open_flags)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT and allow_missing:
+            return None
+        if exc.errno in (errno.ELOOP, getattr(errno, "EMLINK", -1)):
+            msg = f"refusing {cfg_path}: config file must not be a symlink."
+            _log_security_refusal(msg)
+            raise ValueError(msg) from None
+        msg = f"refusing {cfg_path}: cannot securely open file ({exc.strerror or type(exc).__name__})."
+        _log_security_refusal(msg)
+        raise ValueError(msg) from None
+
+    try:
+        fstat = os.fstat(fd)
+        if not stat.S_ISREG(fstat.st_mode):
+            msg = f"refusing {cfg_path}: must be a regular file."
+            _log_security_refusal(msg)
+            raise ValueError(msg)
+        if euid is not None and fstat.st_uid != euid:
+            msg = (
+                f"refusing {cfg_path}: file must be owned by current user "
+                f"(uid {euid}, got {fstat.st_uid})."
+            )
+            _log_security_refusal(msg)
+            raise ValueError(msg)
+        fmode = stat.S_IMODE(fstat.st_mode)
+        if (fmode & 0o022) != 0:
+            msg = (
+                f"refusing {cfg_path}: file mode {oct(fmode)} is group- or world-writable "
+                "(must not have 0o022 bits set)."
+            )
+            _log_security_refusal(msg)
+            raise ValueError(msg)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        raise
+
+    return fd, fstat
+
+
+def verify_secure_file(path: Path | str, *, allow_missing: bool = False) -> os.stat_result | None:
+    """Verify parent directory and file ownership, non-symlink status, and mode (T4)."""
+    opened = _open_verified_secure_file(path, allow_missing=allow_missing)
+    if opened is None:
+        return None
+    fd, fstat = opened
+    with contextlib.suppress(OSError):
+        os.close(fd)
+    return fstat
+
+
 def load_config(path: Path | None) -> BouncerConfig:
-    """Load `bouncer.toml` using stdlib `tomllib`. Returns defaults if missing."""
+    """Load `bouncer.toml` securely using stdlib `tomllib`. Returns defaults if missing."""
     if path is None:
         return BouncerConfig()
     cfg_path = Path(path).expanduser()
-    if not cfg_path.exists():
+    opened = _open_verified_secure_file(cfg_path, allow_missing=True)
+    if opened is None:
         return BouncerConfig()
-
-    raw_text = cfg_path.read_text(encoding="utf-8")
+    fd, _ = opened
+    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        raw_text = fh.read()
     if not raw_text.strip():
         return BouncerConfig()
 
@@ -623,15 +867,18 @@ def load_config(path: Path | None) -> BouncerConfig:
     if not isinstance(server_raw, dict):
         raise ValueError("[server] section in bouncer.toml must be a table.")
 
-    raw_allow_providers = server_raw.get("allow_providers", ["*"])
+    for deprecated_key in _DEPRECATED_SERVER_KEYS:
+        if deprecated_key in server_raw:
+            print(
+                f"bouncer: warning: [server].{deprecated_key} in {cfg_path} is deprecated and ignored.",
+                file=sys.stderr,
+            )
+
     server_cfg = ServerConfig(
         host=server_raw.get("host", "127.0.0.1"),
         port=server_raw.get("port", 8090),
         owner=server_raw.get("owner", "local"),
         mode=server_raw.get("mode", "shadow"),
-        ttl=server_raw.get("ttl", 3600.0),
-        allow=list(server_raw.get("allow", ["*"])) if isinstance(server_raw.get("allow"), list) else server_raw.get("allow", ["*"]),
-        allow_providers=list(raw_allow_providers) if isinstance(raw_allow_providers, list) else raw_allow_providers,
         allow_dynamic_providers=server_raw.get("allow_dynamic_providers", True),
         tls_cert=server_raw.get("tls_cert"),
         tls_key=server_raw.get("tls_key"),
@@ -667,6 +914,7 @@ def load_config(path: Path | None) -> BouncerConfig:
         raw_write_tools = entry_data.get("write_tools", [])
         raw_args = entry_data.get("args", [])
         raw_env = entry_data.get("env", {})
+        raw_secret_env = entry_data.get("secret_env", {})
         entry = ProviderEntry(
             name=name,
             url=raw_url,
@@ -686,6 +934,7 @@ def load_config(path: Path | None) -> BouncerConfig:
             command=entry_data.get("command"),
             args=list(raw_args) if isinstance(raw_args, list) else raw_args,
             env=dict(raw_env) if isinstance(raw_env, dict) else raw_env,
+            secret_env=dict(raw_secret_env) if isinstance(raw_secret_env, dict) else raw_secret_env,
             cwd=entry_data.get("cwd"),
         )
         providers[name] = entry
@@ -719,11 +968,7 @@ def _render_toml(config: BouncerConfig) -> str:
         f"port = {srv.port}",
         f"owner = {_toml_str(srv.owner)}",
         f"mode = {_toml_str(srv.mode)}",
-        f"ttl = {_toml_number(srv.ttl)}",
-        f"allow = [{', '.join(_toml_str(p) for p in srv.allow)}]",
     ]
-    if srv.allow_providers != ["*"]:
-        lines.append(f"allow_providers = [{', '.join(_toml_str(p) for p in srv.allow_providers)}]")
     lines.append(f"allow_dynamic_providers = {_toml_bool(srv.allow_dynamic_providers)}")
     if srv.tls_cert is not None:
         lines.append(f"tls_cert = {_toml_str(srv.tls_cert)}")
@@ -758,6 +1003,7 @@ def _render_toml(config: BouncerConfig) -> str:
             command=raw_entry.command,
             args=list(raw_entry.args),
             env=dict(raw_entry.env),
+            secret_env=dict(raw_entry.secret_env),
             cwd=raw_entry.cwd,
         )
         lines.append("")
@@ -777,6 +1023,11 @@ def _render_toml(config: BouncerConfig) -> str:
                 f"{_toml_str(k)} = {_toml_str(entry.env[k])}" for k in sorted(entry.env)
             )
             lines.append(f"env = {{ {env_pairs} }}")
+        if entry.secret_env:
+            sec_env_pairs = ", ".join(
+                f"{_toml_str(k)} = {_toml_str(entry.secret_env[k])}" for k in sorted(entry.secret_env)
+            )
+            lines.append(f"secret_env = {{ {sec_env_pairs} }}")
         lines.append(f"auth = {_toml_str(entry.auth)}")
         if entry.client_id is not None:
             lines.append(f"client_id = {_toml_str(entry.client_id)}")
@@ -807,7 +1058,19 @@ def _render_toml(config: BouncerConfig) -> str:
 def save_config(config: BouncerConfig, path: Path) -> None:
     """Atomically write non-secret `BouncerConfig` as clean deterministic TOML."""
     cfg_path = Path(path).expanduser()
-    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    parent = cfg_path.parent
+    if not parent.exists():
+        to_create: list[Path] = []
+        cur = parent
+        while not cur.exists():
+            to_create.append(cur)
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+        parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        for created_dir in to_create:
+            with contextlib.suppress(OSError):
+                os.chmod(created_dir, 0o700)
     rendered = _render_toml(config)
     # Sanity-verify rendered TOML parses cleanly before touching disk.
     tomllib.loads(rendered)
@@ -823,9 +1086,11 @@ def save_config(config: BouncerConfig, path: Path) -> None:
             delete=False,
         ) as tmp:
             tmp_path = Path(tmp.name)
+            os.chmod(tmp_path, 0o600)
             tmp.write(rendered)
             tmp.flush()
             os.fsync(tmp.fileno())
+        os.chmod(tmp_path, 0o600)
         os.replace(tmp_path, cfg_path)
         tmp_path = None
     finally:
@@ -852,10 +1117,14 @@ __all__ = [
     "load_config",
     "resolve_and_validate_host",
     "resolve_config_path",
+    "safe_url_for_display",
     "save_config",
     "validate_auth_header",
     "validate_auth_scheme",
     "validate_discovered_url",
+    "validate_keychain_service",
     "validate_mcp_url",
     "validate_provider_name",
+    "validate_stdio_secret_env_name",
+    "verify_secure_file",
 ]

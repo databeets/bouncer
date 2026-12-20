@@ -12,7 +12,20 @@ from __future__ import annotations
 import base64
 import html
 import json
+import re
 import struct
+
+_UNSAFE_DISPLAY_RE = re.compile(
+    r"[\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]+"
+)
+
+
+def _sanitize_display_text(value: str, max_len: int = 200) -> str:
+    """Strip ASCII/C1 controls, BiDi controls, and zero-width chars and cap length."""
+    cleaned = _UNSAFE_DISPLAY_RE.sub("", value)
+    if len(cleaned) > max_len:
+        return cleaned[: max_len - 1] + "…"
+    return cleaned
 
 FAVICON_SVG = (
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
@@ -725,14 +738,14 @@ def render_login_required_html(
 ) -> str:
     """Render the static, zero-secret sign-in gate page for invalid /login links."""
     nonce_escaped = html.escape(csp_nonce, quote=True)
-    host_label_html = html.escape(display_host_port, quote=True)
+    host_label_html = html.escape(_sanitize_display_text(display_host_port, 120), quote=True)
     heading_text = "Sign-in link invalid or expired" if error_message else "Sign in to bouncer"
     heading_html = html.escape(heading_text, quote=True)
     badge_cls = "bad" if error_message else "info"
     badge_label = "Link expired" if error_message else "Session required"
     error_block = ""
     if error_message:
-        err_html = html.escape(error_message, quote=True)
+        err_html = html.escape(_sanitize_display_text(error_message, 320), quote=True)
         error_block = (
             '      <div class="login-alert" role="alert">\n'
             f"        {err_html}\n"
@@ -1406,6 +1419,76 @@ __AUTH_GATE_CSS__
       border-color: var(--live-border);
     }
 
+    .badge.live-elevated {
+      color: var(--bad);
+      background: var(--bad-bg);
+      border-color: var(--bad);
+      box-shadow: inset 0 0 0 1px var(--bad-border);
+    }
+
+    .live-confirm-bar {
+      margin-block-start: 0.48rem;
+      padding: 0.5rem 0.68rem;
+      border-radius: 0.48rem;
+      border: 1px solid var(--bad);
+      background: var(--bad-bg);
+      color: var(--text);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.45rem 0.7rem;
+      font-size: 0.78rem;
+    }
+
+    .live-confirm-text {
+      color: var(--bad);
+      font-weight: 700;
+    }
+
+    .live-confirm-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.38rem;
+    }
+
+    button.confirm-live-btn {
+      background: var(--bad);
+      color: #ffffff;
+      border-color: var(--bad);
+    }
+
+    button.confirm-live-btn:hover:not(:disabled) {
+      filter: brightness(1.08);
+      background: var(--bad);
+    }
+
+    .grant-warnings {
+      margin-block-start: 0.48rem;
+      padding: 0.44rem 0.62rem;
+      border-radius: 0.45rem;
+      border: 1px solid var(--warn-border);
+      background: var(--warn-bg);
+      color: var(--warn);
+      font-size: 0.74rem;
+      line-height: 1.4;
+      overflow-wrap: anywhere;
+    }
+
+    .grant-warnings-title {
+      font-weight: 700;
+      margin-block-end: 0.18rem;
+    }
+
+    .grant-warnings-list {
+      margin: 0;
+      padding-inline-start: 1.05rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.14rem;
+    }
+
     /* Compact Grant row layout */
     .grant-card {
       padding: 0.72rem 0.9rem;
@@ -1901,7 +1984,7 @@ __AUTH_GATE_CSS__
     /* Native Modal Dialog */
     dialog:modal {
       overscroll-behavior: contain;
-      inline-size: min(540px, calc(100vw - 2rem));
+      inline-size: min(620px, calc(100vw - 2rem));
       max-block-size: calc(100dvh - 2rem);
       padding: 0;
       border: 1px solid var(--border);
@@ -1955,7 +2038,6 @@ __AUTH_GATE_CSS__
 
     .field input[type="text"],
     .field input[type="url"],
-    .field input[type="password"],
     .field textarea {
       font: inherit;
       font-size: max(0.92rem, 1em);
@@ -1975,7 +2057,6 @@ __AUTH_GATE_CSS__
 
     .field input[type="text"].mono,
     .field input[type="url"].mono,
-    .field input[type="password"].mono,
     .field textarea.mono {
       font-family: var(--mono);
       font-size: 0.82rem;
@@ -1988,27 +2069,90 @@ __AUTH_GATE_CSS__
       border-color: var(--bad);
     }
 
-    .password-row {
+    .duplicate-warning {
+      margin-block-start: 0.25rem;
+      padding: 0.42rem 0.6rem;
+      border-radius: 0.42rem;
+      border: 1px solid var(--warn-border);
+      background: var(--warn-bg);
+      color: var(--warn);
+      font-size: 0.77rem;
+      font-weight: 600;
+      overflow-wrap: anywhere;
+    }
+
+    .duplicate-warning.blocking {
+      border-color: var(--bad-border);
+      background: var(--bad-bg);
+      color: var(--bad);
+    }
+
+    .cli-builder {
+      margin-block-start: 0.25rem;
+      padding: 0.72rem 0.82rem;
+      border-radius: 0.55rem;
+      border: 1px solid var(--info-border);
+      background: var(--info-bg);
       display: flex;
+      flex-direction: column;
+      gap: 0.55rem;
+    }
+
+    .cli-hint {
+      margin: 0;
+      font-size: 0.79rem;
+      color: var(--text);
+      line-height: 1.42;
+    }
+
+    .cli-snippet {
+      display: flex;
+      flex-direction: column;
+      gap: 0.25rem;
+    }
+
+    .cli-snippet-label {
+      font-size: 0.72rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+      color: var(--text-muted);
+    }
+
+    .cli-snippet-box {
+      display: flex;
+      flex-wrap: wrap;
       align-items: stretch;
-      gap: 0.4rem;
+      gap: 0.42rem;
+      padding: 0.45rem 0.55rem;
+      border-radius: 0.45rem;
+      border: 1px solid var(--border);
+      background: var(--surface);
     }
 
-    .password-row input {
-      flex: 1 1 auto;
+    .cli-cmd-code {
+      flex: 1 1 260px;
       min-inline-size: 0;
+      font-family: var(--mono);
+      font-size: 0.78rem;
+      line-height: 1.45;
+      color: var(--text);
+      overflow-wrap: anywhere;
+      word-break: break-word;
+      user-select: all;
+      align-self: center;
     }
 
-    .password-row button {
+    .cli-snippet-box button {
       flex-shrink: 0;
-      min-block-size: 38px;
-      padding-inline: 0.7rem;
-      font-size: 0.78rem;
+      min-block-size: 30px;
+      padding: 0.26rem 0.62rem;
+      font-size: 0.76rem;
     }
 
     .mode-tabs {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
       gap: 0.35rem;
     }
 
@@ -2174,7 +2318,7 @@ __AUTH_GATE_CSS__
     }
 
     @media (forced-colors: active) {
-      .login-card, .login-alert, .cmd-row, .badge, .meta-chip, .rule-pill, .config-badge, .banner, .stat-card, .card, .provider-notice, .tool-detail-row, .allowlist-editor, .segmented button[aria-pressed="true"], .filter-pills button[aria-pressed="true"], .provider-pills button[aria-pressed="true"], .mode-tab input:checked + span, button.btn-danger-ghost[data-armed="true"], button.warn-action[data-armed="true"] {
+      .login-card, .login-alert, .cmd-row, .badge, .meta-chip, .rule-pill, .config-badge, .banner, .stat-card, .card, .provider-notice, .tool-detail-row, .allowlist-editor, .cli-builder, .cli-snippet-box, .duplicate-warning, .live-confirm-bar, .grant-warnings, .segmented button[aria-pressed="true"], .filter-pills button[aria-pressed="true"], .provider-pills button[aria-pressed="true"], .mode-tab input:checked + span, button.btn-danger-ghost[data-armed="true"], button.warn-action[data-armed="true"] {
         border: 1px solid CanvasText;
       }
       .segmented button[aria-pressed="true"], .filter-pills button[aria-pressed="true"], .provider-pills button[aria-pressed="true"], .mode-tab input:checked + span {
@@ -2239,6 +2383,7 @@ __AUTH_GATE_CSS__
         <button id="btn-refresh" type="button">Refresh</button>
         <button id="btn-new-grant" type="button" class="primary">+ New Grant</button>
         <button id="btn-logout" type="button">Sign out</button>
+        <button id="btn-logout-all" type="button">Sign out everywhere</button>
       </div>
     </header>
 
@@ -2307,6 +2452,7 @@ __AUTH_GATE_CSS__
             <span id="config-path-badge" class="config-badge" hidden></span>
           </div>
           <div class="section-head-actions">
+            <button id="btn-reload-config" type="button" class="btn-sm">Reload config</button>
             <button id="add-provider-btn" type="button" class="primary">+ Add Provider</button>
           </div>
         </div>
@@ -2384,7 +2530,7 @@ __AUTH_GATE_CSS__
     </main>
 
     <footer>
-      <span>Loopback-only control plane &middot; Zero external dependencies</span>
+      <span><span id="gateway-version">bouncer v0.1.2</span> &middot; Loopback-only control plane &middot; Zero external dependencies</span>
       <span>Tokens are masked and never returned by list/overview endpoints</span>
     </footer>
   </div>
@@ -2400,7 +2546,7 @@ __AUTH_GATE_CSS__
 
         <div class="field">
           <label for="grant-name">Grant Name (optional)</label>
-          <input id="grant-name" name="name" type="text" class="mono" placeholder="opencode, claude-code" pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,63}" autofocus aria-describedby="grant-name-hint" autocorrect="off" autocapitalize="none" spellcheck="false" autocomplete="off">
+          <input id="grant-name" name="name" type="text" class="mono" placeholder="opencode, claude-code" pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,63}" autofocus aria-describedby="grant-name-hint" autocorrect="off" autocapitalize="none" spellcheck="false" autocomplete="off">
           <span id="grant-name-hint" class="hint">Optional stable name (e.g. <code>opencode</code>, <code>claude-code</code>). Typing a name defaults to persistent with no expiry.</span>
         </div>
 
@@ -2498,59 +2644,58 @@ __AUTH_GATE_CSS__
         <h1 id="add-provider-title">Add MCP Provider</h1>
         <button id="btn-provider-dialog-close" type="button" aria-label="Close dialog">&times;</button>
       </div>
-      <form id="add-provider-form" method="post" action="/admin/providers" aria-labelledby="add-provider-title">
+      <form id="add-provider-form" method="post" action="/admin/providers" autocomplete="off" aria-labelledby="add-provider-title">
         <div id="provider-form-error" class="form-error" role="alert" hidden></div>
 
         <fieldset class="mode-set">
-          <legend>Authentication mode</legend>
+          <legend>Provider type</legend>
           <div class="mode-tabs">
             <label class="mode-tab">
               <input type="radio" name="provider_mode" value="oauth_auto" class="visually-hidden" checked>
               <span>OAuth (Auto / DCR)</span>
             </label>
             <label class="mode-tab">
-              <input type="radio" name="provider_mode" value="oauth_app" class="visually-hidden">
-              <span>OAuth (App Credentials)</span>
+              <input type="radio" name="provider_mode" value="oauth_public" class="visually-hidden">
+              <span>OAuth (Public Client ID)</span>
             </label>
             <label class="mode-tab">
-              <input type="radio" name="provider_mode" value="static" class="visually-hidden">
-              <span>Static Token / API Key</span>
+              <input type="radio" name="provider_mode" value="static_cli" class="visually-hidden">
+              <span>API Key / Static Token (CLI)</span>
+            </label>
+            <label class="mode-tab">
+              <input type="radio" name="provider_mode" value="oauth_secret_cli" class="visually-hidden">
+              <span>OAuth App Secret (CLI)</span>
+            </label>
+            <label class="mode-tab">
+              <input type="radio" name="provider_mode" value="stdio_cli" class="visually-hidden">
+              <span>Local Stdio MCP (CLI)</span>
             </label>
           </div>
         </fieldset>
 
         <div class="field">
           <label for="provider-name">Provider Name <span aria-hidden="true">*</span></label>
-          <input id="provider-name" name="name" type="text" class="mono" required maxlength="64" pattern="[a-z0-9]+(-[a-z0-9]+)*" placeholder="linear" autofocus aria-describedby="provider-name-hint" autocorrect="off" autocapitalize="none" spellcheck="false" autocomplete="off">
+          <input id="provider-name" name="name" type="text" class="mono" required maxlength="64" pattern="[a-z0-9]+(-[a-z0-9]+)*" placeholder="linear" autofocus aria-describedby="provider-name-hint provider-duplicate-warning" autocorrect="off" autocapitalize="none" spellcheck="false" autocomplete="off">
           <span id="provider-name-hint" class="hint">Lowercase letters, digits, and single hyphens only — no underscores (<code>^[a-z0-9]+(-[a-z0-9]+)*$</code>).</span>
+          <div id="provider-duplicate-warning" class="duplicate-warning" role="alert" hidden></div>
         </div>
 
-        <div class="field">
-          <label for="provider-url">MCP Server URL <span aria-hidden="true">*</span></label>
+        <div id="provider-url-field" class="field">
+          <label for="provider-url">HTTPS MCP URL <span aria-hidden="true">*</span></label>
           <input id="provider-url" name="url" type="url" class="mono" required placeholder="https://mcp.linear.app/mcp" aria-describedby="provider-url-hint" autocorrect="off" autocapitalize="none" spellcheck="false" autocomplete="off">
           <span id="provider-url-hint" class="hint">Use <code>https://</code> for remote servers (or <code>http://127.0.0.1:...</code> for local).</span>
         </div>
 
-        <div id="provider-oauth-app-fields" class="mode-section" hidden>
-          <div class="field">
-            <label for="provider-client-id">Client ID <span aria-hidden="true">*</span></label>
-            <input id="provider-client-id" name="client_id" type="text" class="mono" autocorrect="off" autocapitalize="none" spellcheck="false" autocomplete="off">
-          </div>
-          <div class="field">
-            <label for="provider-client-secret">Client Secret</label>
-            <div class="password-row">
-              <input id="provider-client-secret" name="client_secret" type="password" class="mono" aria-describedby="provider-client-secret-hint" autocomplete="new-password">
-              <button id="btn-toggle-client-secret" type="button" aria-pressed="false" aria-label="Show client secret">Show</button>
-            </div>
-            <span id="provider-client-secret-hint" class="hint">Write-only &mdash; cleared immediately on submit/close and never written to <code>bouncer.toml</code>.</span>
-          </div>
+        <div id="provider-client-id-field" class="field" hidden>
+          <label for="provider-client-id">Client ID <span aria-hidden="true">*</span></label>
+          <input id="provider-client-id" name="client_id" type="text" class="mono" placeholder="oauth-client-id" autocorrect="off" autocapitalize="none" spellcheck="false" autocomplete="off">
         </div>
 
         <div id="provider-oauth-common-fields" class="mode-section">
           <div class="field">
-            <label for="provider-scope">Scope (optional)</label>
+            <label for="provider-scope">Scopes (optional)</label>
             <input id="provider-scope" name="scope" type="text" class="mono" placeholder="read write" aria-describedby="provider-scope-hint" autocorrect="off" autocapitalize="none" spellcheck="false" autocomplete="off">
-            <span id="provider-scope-hint" class="hint">Leave blank to use server-advertised default scopes.</span>
+            <span id="provider-scope-hint" class="hint">Leave blank to use server-advertised default scopes. Zero secrets are entered in the browser.</span>
           </div>
           <label class="checkbox-row">
             <input id="provider-save-only" name="save_only" type="checkbox">
@@ -2558,24 +2703,57 @@ __AUTH_GATE_CSS__
           </label>
         </div>
 
-        <div id="provider-static-fields" class="mode-section" hidden>
-          <div class="field">
-            <label for="provider-token">Token / API Key <span aria-hidden="true">*</span></label>
-            <div class="password-row">
-              <input id="provider-token" name="token" type="password" class="mono" aria-describedby="provider-token-hint" autocomplete="new-password">
-              <button id="btn-toggle-provider-token" type="button" aria-pressed="false" aria-label="Show token">Show</button>
+        <div id="provider-static-cli-section" class="mode-section" hidden>
+          <div class="cli-builder">
+            <p class="cli-hint">Copy your API key / PAT to your clipboard first, then run in Terminal (secrets never touch the browser or shell history):</p>
+            <div class="cli-snippet">
+              <span class="cli-snippet-label">Add new provider</span>
+              <div class="cli-snippet-box">
+                <code id="cli-cmd-static-add" class="cli-cmd-code"></code>
+                <button id="btn-copy-static-add" type="button" class="primary">Copy command</button>
+              </div>
             </div>
-            <span id="provider-token-hint" class="hint">Write-only &mdash; saved to credential store and cleared immediately on submit/close.</span>
+            <div class="cli-snippet">
+              <span class="cli-snippet-label">Update existing provider token</span>
+              <div class="cli-snippet-box">
+                <code id="cli-cmd-static-update" class="cli-cmd-code"></code>
+                <button id="btn-copy-static-update" type="button">Copy command</button>
+              </div>
+            </div>
           </div>
-          <div class="field-row">
-            <div class="field">
-              <label for="provider-auth-header">Auth Header</label>
-              <input id="provider-auth-header" name="auth_header" type="text" class="mono" value="Authorization" autocorrect="off" autocapitalize="none" spellcheck="false" autocomplete="off">
+        </div>
+
+        <div id="provider-oauth-secret-cli-section" class="mode-section" hidden>
+          <div class="cli-builder">
+            <p class="cli-hint">Copy your OAuth client secret to your clipboard first, then run in Terminal:</p>
+            <div class="cli-snippet">
+              <span class="cli-snippet-label">Add provider with OAuth secret</span>
+              <div class="cli-snippet-box">
+                <code id="cli-cmd-oauth-secret" class="cli-cmd-code"></code>
+                <button id="btn-copy-oauth-secret" type="button" class="primary">Copy command</button>
+              </div>
             </div>
-            <div class="field">
-              <label for="provider-auth-scheme">Auth Scheme</label>
-              <input id="provider-auth-scheme" name="auth_scheme" type="text" class="mono" value="Bearer" aria-describedby="provider-auth-scheme-hint" autocorrect="off" autocapitalize="none" spellcheck="false" autocomplete="off">
-              <span id="provider-auth-scheme-hint" class="hint">Leave blank for raw headers like <code>X-API-Key</code>.</span>
+          </div>
+        </div>
+
+        <div id="provider-stdio-cli-section" class="mode-section" hidden>
+          <div class="field">
+            <label for="provider-stdio-command">Command <span aria-hidden="true">*</span></label>
+            <input id="provider-stdio-command" name="stdio_command" type="text" class="mono" placeholder="npx" autocorrect="off" autocapitalize="none" spellcheck="false" autocomplete="off">
+          </div>
+          <div class="field">
+            <label for="provider-stdio-args">Args (optional)</label>
+            <input id="provider-stdio-args" name="stdio_args" type="text" class="mono" placeholder="-y @modelcontextprotocol/server-everything" aria-describedby="provider-stdio-args-hint" autocorrect="off" autocapitalize="none" spellcheck="false" autocomplete="off">
+            <span id="provider-stdio-args-hint" class="hint">Space-separated arguments (quotes supported). Each value is shell-quoted below.</span>
+          </div>
+          <div class="cli-builder">
+            <p class="cli-hint">Local stdio providers are never started from the browser. Run this command in Terminal over the local Unix socket:</p>
+            <div class="cli-snippet">
+              <span class="cli-snippet-label">Add local stdio provider</span>
+              <div class="cli-snippet-box">
+                <code id="cli-cmd-stdio" class="cli-cmd-code"></code>
+                <button id="btn-copy-stdio" type="button" class="primary">Copy command</button>
+              </div>
             </div>
           </div>
         </div>
@@ -2599,6 +2777,9 @@ __AUTH_GATE_CSS__
       const GRANT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
       const PROVIDER_NAME_RE = /^[a-z0-9]+(-[a-z0-9]+)*$/;
       const VALID_POLICY_RULE_MODES = new Set(["readonly", "shadow", "live", "deny"]);
+      const UNSAFE_TEXT_RE = /[\u0000-\u001F\u007F-\u009F\u061C\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]+/g;
+      const UNSAFE_MULTILINE_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u061C\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]+/g;
+      const LIVE_CONFIRM_TTL_MS = 6000;
 
       const state = {
         sessionToken: null,
@@ -2616,6 +2797,14 @@ __AUTH_GATE_CSS__
         auditFetchTimer: null,
         auditFetchSeq: 0,
         lastOverview: null,
+        lastProvidersJson: null,
+        lastGrantsJson: null,
+        lastAuditJson: null,
+        lastGrantDatalistJson: null,
+        lastProviderDatalistJson: null,
+        dirtyProviders: false,
+        dirtyGrants: false,
+        dirtyAudit: false,
         serverOffsetMs: 0,
         allowDynamicProviders: true,
         configPath: null,
@@ -2623,10 +2812,14 @@ __AUTH_GATE_CSS__
         expandedAuditKeys: new Set(),
         expandedToolProviders: new Set(),
         expandedScopeProviders: new Set(),
+        providerToolsCache: new Map(),
+        providerToolsReqSeq: 0,
         armedRevokeId: null,
         armedRevokeTimer: null,
         armedRotateId: null,
         armedRotateTimer: null,
+        armedLiveId: null,
+        armedLiveTimer: null,
         armedRemoveProvider: null,
         armedRemoveTimer: null,
         pendingGrantIds: new Set(),
@@ -2645,6 +2838,104 @@ __AUTH_GATE_CSS__
       };
 
       const $ = (id) => document.getElementById(id);
+
+      function cleanText(value, maxLen) {
+        const limit = (typeof maxLen === "number" && maxLen > 0) ? maxLen : 160;
+        if (value === null || value === undefined) return "";
+        const stripped = String(value).replace(UNSAFE_TEXT_RE, "");
+        if (stripped.length > limit) {
+          return stripped.slice(0, Math.max(1, limit - 1)) + "…";
+        }
+        return stripped;
+      }
+
+      function cleanMultilineText(value, maxLen) {
+        const limit = (typeof maxLen === "number" && maxLen > 0) ? maxLen : 4096;
+        if (value === null || value === undefined) return "";
+        const stripped = String(value).replace(UNSAFE_MULTILINE_RE, "");
+        if (stripped.length > limit) {
+          return stripped.slice(0, Math.max(1, limit - 1)) + "…";
+        }
+        return stripped;
+      }
+
+      function shellQuote(value) {
+        const cleaned = cleanText(value, 512);
+        if (!cleaned) return "''";
+        return "'" + cleaned.replace(/'/g, "'\\''") + "'";
+      }
+
+      function splitCliArgs(raw) {
+        const s = cleanText(raw, 512);
+        const tokens = [];
+        let cur = "";
+        let inToken = false;
+        let quote = null;
+        for (let i = 0; i < s.length; i += 1) {
+          const ch = s[i];
+          if (quote) {
+            if (ch === quote) {
+              quote = null;
+            } else if (quote === '"' && ch === "\\" && i + 1 < s.length) {
+              i += 1;
+              cur += s[i];
+            } else {
+              cur += ch;
+            }
+            inToken = true;
+          } else if (ch === "'" || ch === '"') {
+            quote = ch;
+            inToken = true;
+          } else if (ch === "\\" && i + 1 < s.length) {
+            i += 1;
+            cur += s[i];
+            inToken = true;
+          } else if (/\s/.test(ch)) {
+            if (inToken) {
+              tokens.push(cur);
+              cur = "";
+              inToken = false;
+            }
+          } else {
+            cur += ch;
+            inToken = true;
+          }
+        }
+        if (inToken) tokens.push(cur);
+        return tokens;
+      }
+
+      async function copyTextToClipboard(text) {
+        try {
+          if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+            await navigator.clipboard.writeText(String(text));
+            return true;
+          }
+        } catch (_err) {}
+        return false;
+      }
+
+      function sectionHasFocusOrSelection(container) {
+        if (!container) return false;
+        const active = document.activeElement;
+        if (active && active !== document.body && active !== document.documentElement && container.contains(active)) {
+          const tag = active.tagName ? active.tagName.toLowerCase() : "";
+          if (tag === "input" || tag === "textarea" || tag === "select" || tag === "button" || tag === "summary" || active.isContentEditable) {
+            return true;
+          }
+        }
+        try {
+          const sel = window.getSelection ? window.getSelection() : null;
+          if (sel && !sel.isCollapsed && sel.toString().length > 0) {
+            if (typeof sel.containsNode === "function" && sel.containsNode(container, true)) {
+              return true;
+            }
+            if (sel.anchorNode && container.contains(sel.anchorNode)) return true;
+            if (sel.focusNode && container.contains(sel.focusNode)) return true;
+          }
+        } catch (_err) {}
+        return false;
+      }
 
       function el(tag, attrs, ...children) {
         const node = document.createElement(tag);
@@ -2680,9 +2971,10 @@ __AUTH_GATE_CSS__
       function announce(msg) {
         const node = $("live-announcer");
         if (!node) return;
+        const safeMsg = cleanText(msg, 320);
         node.textContent = "";
         window.setTimeout(() => {
-          node.textContent = msg;
+          node.textContent = safeMsg;
         }, 25);
       }
 
@@ -2728,8 +3020,9 @@ __AUTH_GATE_CSS__
 
       function showMintedUrl(label, fullUrl, actionVerb) {
         clearMintedBanner();
+        const safeLabel = cleanText(label, 80);
         const verb = actionVerb || "created";
-        $("minted-title").textContent = "Grant " + label + " " + verb + " — copy this URL now (shown once)";
+        $("minted-title").textContent = "Grant " + safeLabel + " " + verb + " — copy this URL now (shown once)";
         $("minted-url-input").value = fullUrl;
         $("btn-copy-minted").textContent = "Copy URL";
         state.mintedExpiresAtMs = Date.now() + MINTED_URL_TTL_SECONDS * 1000;
@@ -2744,7 +3037,7 @@ __AUTH_GATE_CSS__
           const cd = $("minted-countdown");
           if (cd) cd.textContent = "Auto-clears in " + remSec + "s";
         }, 1000);
-        announce("Grant " + label + " " + verb + ". URL will auto-clear in 60 seconds.");
+        announce("Grant " + safeLabel + " " + verb + ". URL will auto-clear in 60 seconds.");
       }
 
       function tokenStoreLabel(backend) {
@@ -2766,6 +3059,20 @@ __AUTH_GATE_CSS__
           window.clearTimeout(state.auditFetchTimer);
           state.auditFetchTimer = null;
         }
+        if (state.armedLiveTimer) {
+          window.clearTimeout(state.armedLiveTimer);
+          state.armedLiveTimer = null;
+        }
+        state.armedLiveId = null;
+        state.lastProvidersJson = null;
+        state.lastGrantsJson = null;
+        state.lastAuditJson = null;
+        state.lastGrantDatalistJson = null;
+        state.lastProviderDatalistJson = null;
+        state.dirtyProviders = false;
+        state.dirtyGrants = false;
+        state.dirtyAudit = false;
+        state.providerToolsCache.clear();
         const newGrantDlg = $("new-grant-dialog");
         if (newGrantDlg && newGrantDlg.open) newGrantDlg.close();
         const addProvDlg = $("add-provider-dialog");
@@ -2777,15 +3084,18 @@ __AUTH_GATE_CSS__
 
         const badge = $("auth-gate-badge");
         badge.className = "badge " + (cfg.badgeCls || (cfg.errorMessage ? "bad" : "info"));
-        badge.textContent = cfg.badgeLabel || (cfg.errorMessage ? "Session required" : "Session required");
+        badge.textContent = cleanText(cfg.badgeLabel || "Session required", 60);
 
-        $("auth-gate-heading").textContent = cfg.heading || "Sign in to bouncer";
-        $("auth-gate-copy").textContent = cfg.copy
-          || "This admin dashboard uses an in-tab Bearer session token. Run this command in your terminal to open an authenticated session:";
+        $("auth-gate-heading").textContent = cleanText(cfg.heading || "Sign in to bouncer", 100);
+        $("auth-gate-copy").textContent = cleanText(
+          cfg.copy
+            || "This admin dashboard uses an in-tab Bearer session token. Run this command in your terminal to open an authenticated session:",
+          240
+        );
 
         const errEl = $("auth-gate-error");
         if (cfg.errorMessage) {
-          errEl.textContent = cfg.errorMessage;
+          errEl.textContent = cleanText(cfg.errorMessage, 320);
           errEl.hidden = false;
         } else {
           errEl.textContent = "";
@@ -2834,7 +3144,9 @@ __AUTH_GATE_CSS__
         }
         if (resp.status === 401) {
           if (data && data.needs_auth === true) {
-            const upErr = new Error((data && data.error) ? String(data.error) : "Upstream provider requires re-authentication.");
+            const upErr = new Error(
+              cleanText((data && data.error) ? data.error : "Upstream provider requires re-authentication.", 280)
+            );
             upErr.status = 401;
             upErr.needsAuth = true;
             throw upErr;
@@ -2846,7 +3158,8 @@ __AUTH_GATE_CSS__
           throw err401;
         }
         if (!resp.ok) {
-          const msg = (data && data.error) ? String(data.error) : ("HTTP " + resp.status);
+          const rawMsg = (data && data.error) ? cleanText(data.error, 320) : ("HTTP " + resp.status);
+          const msg = resp.status === 409 ? ("Conflict (409): " + rawMsg) : rawMsg;
           const err = new Error(msg);
           err.status = resp.status;
           throw err;
@@ -3037,9 +3350,9 @@ __AUTH_GATE_CSS__
         clearProviderFeedback(key);
         const timer = window.setTimeout(() => {
           state.providerFeedback.delete(key);
-          if (state.lastOverview) renderProviders(state.lastOverview.providers);
+          if (state.lastOverview) renderProviders(state.lastOverview.providers, true);
         }, ttlMs);
-        state.providerFeedback.set(key, { kind, message, timer });
+        state.providerFeedback.set(key, { kind, message: cleanText(message, 280), timer });
       }
 
       async function refreshProviderToken(p) {
@@ -3047,7 +3360,7 @@ __AUTH_GATE_CSS__
         if (state.pendingRefreshProviders.has(key)) return;
         state.pendingRefreshProviders.add(key);
         clearProviderFeedback(key);
-        if (state.lastOverview) renderProviders(state.lastOverview.providers);
+        if (state.lastOverview) renderProviders(state.lastOverview.providers, true);
         try {
           const payload = p.owner ? { owner: p.owner } : {};
           const res = await apiFetch(
@@ -3058,25 +3371,25 @@ __AUTH_GATE_CSS__
             }
           );
           const expText = formatDuration(res ? res.expires_in_seconds : null);
-          const msg = "Refreshed " + p.provider + " token — expires in " + expText;
+          const msg = "Refreshed " + cleanText(p.provider, 80) + " token — expires in " + expText;
           setProviderFeedback(key, "ok", msg, 8000);
           announce(msg);
         } catch (err) {
           if (!err || !err.sessionExpired) {
-            const msg = "Refresh failed: " + err.message;
+            const msg = "Refresh failed: " + cleanText(err.message, 240);
             setProviderFeedback(key, "error", msg, 12000);
-            announce("Failed to refresh " + p.provider + " token: " + err.message);
+            announce("Failed to refresh " + cleanText(p.provider, 80) + " token: " + cleanText(err.message, 160));
           }
         } finally {
           state.pendingRefreshProviders.delete(key);
           if (state.signedIn && !state.sessionExpired) await refreshNow(true);
-          if (state.lastOverview) renderProviders(state.lastOverview.providers);
+          if (state.lastOverview) renderProviders(state.lastOverview.providers, true);
         }
       }
 
       function formatConfigPath(rawPath) {
         if (!rawPath || typeof rawPath !== "string") return "";
-        return rawPath.replace(/^\/(?:Users|home)\/[^/]+\//, "~/");
+        return cleanText(rawPath.replace(/^\/(?:Users|home)\/[^/]+\//, "~/"), 200);
       }
 
       function syncProviderHeaderMeta(data) {
@@ -3088,6 +3401,10 @@ __AUTH_GATE_CSS__
         if (data && typeof data.token_store_backend === "string" && data.token_store_backend.trim()) {
           state.tokenStoreBackend = data.token_store_backend.trim();
         }
+        const verEl = $("gateway-version");
+        if (verEl && data && typeof data.version === "string" && data.version.trim()) {
+          verEl.textContent = "bouncer v" + cleanText(data.version.trim(), 32);
+        }
 
         const addBtn = $("add-provider-btn");
         if (addBtn) addBtn.hidden = !allowDyn;
@@ -3095,19 +3412,15 @@ __AUTH_GATE_CSS__
         const cfgBadge = $("config-path-badge");
         if (cfgBadge) {
           if (state.configPath) {
+            const safeCfg = cleanText(state.configPath, 240);
             cfgBadge.textContent = formatConfigPath(state.configPath);
-            cfgBadge.title = "Config file: " + state.configPath;
+            cfgBadge.title = "Config file: " + safeCfg;
             cfgBadge.hidden = false;
           } else {
             cfgBadge.textContent = "";
             cfgBadge.removeAttribute("title");
             cfgBadge.hidden = true;
           }
-        }
-
-        const tokenHint = $("provider-token-hint");
-        if (tokenHint) {
-          tokenHint.textContent = "Write-only — saved to " + tokenStoreLabel() + " and cleared immediately on submit/close.";
         }
       }
 
@@ -3116,7 +3429,7 @@ __AUTH_GATE_CSS__
         if (state.pendingOAuthProviders.has(key) || state.pendingRemoveProviders.has(p.provider)) return;
         state.pendingOAuthProviders.add(key);
         clearProviderFeedback(key);
-        if (state.lastOverview) renderProviders(state.lastOverview.providers);
+        if (state.lastOverview) renderProviders(state.lastOverview.providers, true);
         try {
           const payload = p.owner ? { owner: p.owner } : {};
           const res = await apiFetch(
@@ -3129,16 +3442,16 @@ __AUTH_GATE_CSS__
           if (!res || typeof res.authorize_url !== "string" || !res.authorize_url) {
             throw new Error("Server did not return an OAuth authorize_url.");
           }
-          announce("Redirecting to OAuth login for " + p.provider + "…");
+          announce("Redirecting to OAuth login for " + cleanText(p.provider, 80) + "…");
           window.location.assign(res.authorize_url);
         } catch (err) {
           state.pendingOAuthProviders.delete(key);
           if (!err || !err.sessionExpired) {
-            const msg = "OAuth start failed: " + err.message;
+            const msg = "OAuth start failed: " + cleanText(err.message, 240);
             setProviderFeedback(key, "error", msg, 12000);
-            announce("Failed to start OAuth for " + p.provider + ": " + err.message);
+            announce("Failed to start OAuth for " + cleanText(p.provider, 80) + ": " + cleanText(err.message, 160));
           }
-          if (state.lastOverview) renderProviders(state.lastOverview.providers);
+          if (state.lastOverview) renderProviders(state.lastOverview.providers, true);
         }
       }
 
@@ -3150,10 +3463,10 @@ __AUTH_GATE_CSS__
           if (state.armedRemoveTimer) window.clearTimeout(state.armedRemoveTimer);
           state.armedRemoveTimer = window.setTimeout(() => {
             state.armedRemoveProvider = null;
-            if (state.lastOverview) renderProviders(state.lastOverview.providers);
+            if (state.lastOverview) renderProviders(state.lastOverview.providers, true);
           }, 4000);
-          if (state.lastOverview) renderProviders(state.lastOverview.providers);
-          announce("Press Confirm remove again to remove provider " + pname + ".");
+          if (state.lastOverview) renderProviders(state.lastOverview.providers, true);
+          announce("Press Confirm remove again to remove provider " + cleanText(pname, 80) + ".");
           return;
         }
         if (state.armedRemoveTimer) {
@@ -3163,29 +3476,269 @@ __AUTH_GATE_CSS__
         state.armedRemoveProvider = null;
         state.pendingRemoveProviders.add(pname);
         clearProviderFeedback(providerRefreshKey(p));
-        if (state.lastOverview) renderProviders(state.lastOverview.providers);
+        if (state.lastOverview) renderProviders(state.lastOverview.providers, true);
         try {
           await apiFetch("/admin/providers/" + encodeURIComponent(pname), {
             method: "DELETE",
           });
-          announce("Provider " + pname + " removed.");
+          state.providerToolsCache.delete(providerRefreshKey(p));
+          announce("Provider " + cleanText(pname, 80) + " removed.");
           await refreshNow(true);
         } catch (err) {
           if (!err || !err.sessionExpired) {
-            const msg = "Remove failed: " + err.message;
+            const msg = "Remove failed: " + cleanText(err.message, 240);
             setProviderFeedback(providerRefreshKey(p), "error", msg, 12000);
-            announce("Failed to remove provider " + pname + ": " + err.message);
+            announce("Failed to remove provider " + cleanText(pname, 80) + ": " + cleanText(err.message, 160));
           }
         } finally {
           state.pendingRemoveProviders.delete(pname);
-          if (state.lastOverview) renderProviders(state.lastOverview.providers);
+          if (state.lastOverview) renderProviders(state.lastOverview.providers, true);
         }
       }
 
-      function renderProviders(providers) {
+      function providerToolCounts(p) {
+        const t = p && p.tools && typeof p.tools === "object" ? p.tools : {};
+        const total = typeof p.tool_count === "number"
+          ? p.tool_count
+          : (typeof t.total === "number" ? t.total : 0);
+        const readOnly = typeof p.read_count === "number"
+          ? p.read_count
+          : (typeof t.read_only === "number" ? t.read_only : 0);
+        const write = typeof p.write_count === "number"
+          ? p.write_count
+          : (typeof t.write === "number" ? t.write : 0);
+        return { total, read_only: readOnly, write };
+      }
+
+      function providerToolsSignature(p) {
+        const counts = providerToolCounts(p);
+        return [
+          counts.total,
+          p.status || "",
+          p.discovery_error || "",
+          p.last_refreshed_at || "",
+        ].join("|");
+      }
+
+      function findToolsDrawerBody(key) {
+        const nodes = document.querySelectorAll("[data-tools-key]");
+        for (const node of nodes) {
+          if (node.dataset.toolsKey === key) return node;
+        }
+        return null;
+      }
+
+      function buildToolsDrawerContent(p, sig) {
+        const key = providerRefreshKey(p);
+        const cached = state.providerToolsCache.get(key);
+        const frag = document.createDocumentFragment();
+        if (!cached || cached.signature !== sig) {
+          frag.appendChild(el("div", { className: "count-note", text: "Loading tools…" }));
+          return frag;
+        }
+        if (cached.loading) {
+          frag.appendChild(el("div", { className: "count-note", text: "Loading tools…" }));
+          return frag;
+        }
+        if (cached.error) {
+          frag.appendChild(
+            el("div", { className: "provider-notice error", role: "alert" },
+              el("span", { text: "Failed to load tools: " + cleanText(cached.error, 200) + " " }),
+              el("button", {
+                type: "button",
+                className: "btn-xs",
+                text: "Retry",
+                onclick: () => loadProviderTools(p, sig, true),
+              })
+            )
+          );
+          return frag;
+        }
+        const toolsList = Array.isArray(cached.tools) ? cached.tools : [];
+        if (cached.discoveryError) {
+          frag.appendChild(
+            el("div", {
+              className: "provider-notice warn",
+              role: "alert",
+              text: "Discovery note: " + cleanText(cached.discoveryError, 240),
+            })
+          );
+        }
+        if (toolsList.length === 0) {
+          frag.appendChild(el("div", { className: "count-note", text: "No cached tools available." }));
+          return frag;
+        }
+        const toolRows = toolsList.map((td) => {
+          const isRead = Boolean(td && td.is_read_only);
+          const clsReason = cleanText((td && (td.reason || td.classification_reason)) || "default:fail_closed", 160);
+          const toolName = cleanText(td && td.name ? td.name : "", 160);
+          return el("li", { className: "tool-detail-row" },
+            el("div", { className: "tool-detail-main" },
+              el("span", {
+                className: "badge " + (isRead ? "ok" : "live"),
+                text: isRead ? "read" : "write",
+              }),
+              el("code", { className: "tool-detail-name", text: toolName })
+            ),
+            el("span", { className: "tool-detail-reason", text: clsReason })
+          );
+        });
+        frag.appendChild(el("ul", { className: "tools-detail-list", role: "list" }, ...toolRows));
+        return frag;
+      }
+
+      function paintToolsDrawerBody(p, sig) {
+        const key = providerRefreshKey(p);
+        const bodyEl = findToolsDrawerBody(key);
+        if (!bodyEl) return;
+        const prevList = bodyEl.querySelector(".tools-detail-list");
+        const prevScroll = prevList ? prevList.scrollTop : 0;
+        bodyEl.replaceChildren(buildToolsDrawerContent(p, sig));
+        if (prevScroll > 0) {
+          const nextList = bodyEl.querySelector(".tools-detail-list");
+          if (nextList) nextList.scrollTop = prevScroll;
+        }
+      }
+
+      async function loadProviderTools(p, sig, forceFetch) {
+        const key = providerRefreshKey(p);
+        const existing = state.providerToolsCache.get(key);
+        if (!forceFetch && existing && existing.signature === sig && (existing.loading || Array.isArray(existing.tools))) {
+          paintToolsDrawerBody(p, sig);
+          return;
+        }
+        const reqId = ++state.providerToolsReqSeq;
+        state.providerToolsCache.set(key, {
+          signature: sig,
+          tools: null,
+          toolCount: 0,
+          discoveryError: null,
+          loading: true,
+          error: null,
+          reqId,
+        });
+        paintToolsDrawerBody(p, sig);
+        try {
+          const ownerQs = (typeof p.owner === "string" && p.owner.trim())
+            ? ("?owner=" + encodeURIComponent(p.owner.trim()))
+            : "";
+          const res = await apiFetch(
+            "/admin/providers/" + encodeURIComponent(p.provider) + "/tools" + ownerQs
+          );
+          const cur = state.providerToolsCache.get(key);
+          if (!cur || cur.reqId !== reqId) return;
+          const tools = (res && Array.isArray(res.tools)) ? res.tools : [];
+          state.providerToolsCache.set(key, {
+            signature: sig,
+            tools,
+            toolCount: (res && typeof res.tool_count === "number") ? res.tool_count : tools.length,
+            discoveryError: (res && res.discovery_error) ? String(res.discovery_error) : null,
+            loading: false,
+            error: null,
+            reqId,
+          });
+          paintToolsDrawerBody(p, sig);
+        } catch (err) {
+          const cur = state.providerToolsCache.get(key);
+          if (!cur || cur.reqId !== reqId) return;
+          if (err && err.sessionExpired) return;
+          state.providerToolsCache.set(key, {
+            signature: sig,
+            tools: null,
+            toolCount: 0,
+            discoveryError: null,
+            loading: false,
+            error: cleanText(err && err.message ? err.message : "Request failed", 200),
+            reqId,
+          });
+          paintToolsDrawerBody(p, sig);
+        }
+      }
+
+      function providersSnapshotJson(list) {
+        return JSON.stringify({
+          allowDyn: state.allowDynamicProviders,
+          armedRemove: state.armedRemoveProvider,
+          pendingRefresh: Array.from(state.pendingRefreshProviders).sort(),
+          pendingOAuth: Array.from(state.pendingOAuthProviders).sort(),
+          pendingRemove: Array.from(state.pendingRemoveProviders).sort(),
+          feedback: Array.from(state.providerFeedback.entries())
+            .sort((a, b) => a[0].localeCompare(b[0]))
+            .map(([k, v]) => [k, v.kind, v.message]),
+          providers: list.map((p) => {
+            const counts = providerToolCounts(p);
+            return {
+              provider: p.provider || "",
+              owner: p.owner || "",
+              transport: p.transport || "http",
+              mcp_url: p.mcp_url || "",
+              command: p.command || "",
+              auth_mode: p.auth_mode || "",
+              configured_auth: p.configured_auth || "",
+              status: p.status || "",
+              needs_auth: Boolean(p.needs_auth),
+              expires_at: p.expires_at === undefined ? null : p.expires_at,
+              scope: p.scope || "",
+              refresh_count: p.refresh_count || 0,
+              has_refresh_token: Boolean(p.has_refresh_token),
+              can_refresh: Boolean(p.can_refresh),
+              last_refreshed_at: p.last_refreshed_at || null,
+              reason: p.reason || "",
+              save_pending: Boolean(p.save_pending),
+              save_error: p.save_error || null,
+              discovery_error: p.discovery_error || null,
+              tool_count: counts.total,
+              read_count: counts.read_only,
+              write_count: counts.write,
+            };
+          }),
+        });
+      }
+
+      function updateProviderCountdownsInPlace(list) {
+        const nodes = document.querySelectorAll("[data-provider-expiry-key]");
+        if (nodes.length === 0) return;
+        const byKey = new Map();
+        for (const p of list) {
+          byKey.set(providerRefreshKey(p), p);
+        }
+        for (const node of nodes) {
+          const p = byKey.get(node.dataset.providerExpiryKey);
+          if (!p) continue;
+          const rem = remainingSeconds(p.expires_at, p.expires_in_seconds);
+          const next = rem === null ? "" : (rem > 0 ? (formatDuration(rem) + " left") : "Expired");
+          if (next && node.textContent !== next && !sectionHasFocusOrSelection(node)) {
+            node.textContent = next;
+          }
+        }
+      }
+
+      function renderProviders(providers, forceRender) {
         const container = $("providers-container");
         const list = Array.isArray(providers) ? providers : [];
         $("providers-count").textContent = list.length + (list.length === 1 ? " provider" : " providers");
+
+        const snapshot = providersSnapshotJson(list);
+        if (!forceRender && snapshot === state.lastProvidersJson) {
+          updateProviderCountdownsInPlace(list);
+          return;
+        }
+        if (!forceRender && sectionHasFocusOrSelection(container)) {
+          state.dirtyProviders = true;
+          return;
+        }
+
+        // Preserve scrollTop of any currently open tools drawers before rebuilding
+        const savedToolScrolls = new Map();
+        for (const bodyNode of container.querySelectorAll("[data-tools-key]")) {
+          const listEl = bodyNode.querySelector(".tools-detail-list");
+          if (listEl && listEl.scrollTop > 0) {
+            savedToolScrolls.set(bodyNode.dataset.toolsKey, listEl.scrollTop);
+          }
+        }
+
+        state.lastProvidersJson = snapshot;
+        state.dirtyProviders = false;
 
         if (list.length === 0) {
           const emptyMsg = state.allowDynamicProviders
@@ -3201,18 +3754,21 @@ __AUTH_GATE_CSS__
           ownerCountsByProvider.set(pname, (ownerCountsByProvider.get(pname) || 0) + 1);
         }
 
+        const staleOpenDraws = [];
         const frag = document.createDocumentFragment();
         for (const p of list) {
           const info = providerBadgeInfo(p);
           const arInfo = autoRefreshBadgeInfo(p);
           const key = providerRefreshKey(p);
+          const safeProvName = cleanText(p.provider || "", 80);
+          const safeOwner = cleanText(p.owner || "", 80);
           const isRefreshing = state.pendingRefreshProviders.has(key);
           const isOAuthBusy = state.pendingOAuthProviders.has(key);
           const isRemoving = state.pendingRemoveProviders.has(p.provider);
           const isCardBusy = isRefreshing || isOAuthBusy || isRemoving;
           const isRemoveArmed = state.armedRemoveProvider === p.provider;
           const feedback = state.providerFeedback.get(key);
-          const tools = p.tools || { total: 0, read_only: 0, write: 0 };
+          const tools = providerToolCounts(p);
           const toolsChipText = tools.total > 0
             ? (tools.total + " tools · " + tools.read_only + "R / " + tools.write + "W")
             : "Pending discovery";
@@ -3226,13 +3782,13 @@ __AUTH_GATE_CSS__
           }
 
           const multiOwner = (ownerCountsByProvider.get(String(p.provider || "")) || 0) > 1;
-          const showOwner = Boolean(p.owner && (multiOwner || p.owner !== "local"));
-          const headingText = showOwner ? (p.provider + " (" + p.owner + ")") : p.provider;
+          const showOwner = Boolean(safeOwner && (multiOwner || safeOwner !== "local"));
+          const headingText = showOwner ? (safeProvName + " (" + safeOwner + ")") : safeProvName;
 
           const isStdio = p.transport === "stdio";
           const endpointText = isStdio
-            ? ("stdio: " + (p.command || "subprocess"))
-            : (p.mcp_url || "—");
+            ? ("stdio: " + cleanText(p.command || "subprocess", 160))
+            : cleanText(p.mcp_url || "—", 240);
 
           const arTitle = (typeof p.last_refreshed_at === "number" && Number.isFinite(p.last_refreshed_at))
             ? ("Last refreshed at " + formatClock(p.last_refreshed_at))
@@ -3243,7 +3799,7 @@ __AUTH_GATE_CSS__
             el("span", { className: "provider-dot", dataset: { kind: info.cls }, "aria-hidden": "true" }),
             el("h3", {
               className: "provider-name",
-              title: p.owner ? ("Owner: " + p.owner) : null,
+              title: safeOwner ? ("Owner: " + safeOwner) : null,
               text: headingText,
             }),
           ];
@@ -3270,7 +3826,13 @@ __AUTH_GATE_CSS__
             );
           }
           if (expiryChipText) {
-            midChildren.push(el("span", { className: "meta-chip", text: expiryChipText }));
+            midChildren.push(
+              el("span", {
+                className: "meta-chip",
+                dataset: { providerExpiryKey: key },
+                text: expiryChipText,
+              })
+            );
           }
           midChildren.push(
             el("span", { className: "badge " + arInfo.cls, title: arTitle },
@@ -3288,7 +3850,7 @@ __AUTH_GATE_CSS__
                 type: "button",
                 className: "btn-xs",
                 disabled: isCardBusy || !p.can_refresh,
-                "aria-label": "Refresh " + p.provider + " token now",
+                "aria-label": "Refresh " + safeProvName + " token now",
                 text: isRefreshing ? "Refreshing…" : "Refresh",
                 onclick: () => refreshProviderToken(p),
               })
@@ -3298,6 +3860,13 @@ __AUTH_GATE_CSS__
           const isOAuthProvider = !isStdio && (
             p.auth_mode === "oauth" || (p.auth_mode === "missing" && p.configured_auth === "oauth")
           );
+          const isStaticTokenProvider = !isStdio && !isOAuthProvider && (
+            p.auth_mode === "static"
+            || p.configured_auth === "static"
+            || p.configured_auth === "token"
+            || p.status === "static"
+          );
+
           if (isOAuthProvider) {
             const needsConnect = Boolean(p.needs_auth || p.status === "missing" || p.status === "revoked");
             actionButtons.push(
@@ -3305,9 +3874,34 @@ __AUTH_GATE_CSS__
                 type: "button",
                 className: needsConnect ? "btn-xs primary" : "btn-xs",
                 disabled: isCardBusy,
-                "aria-label": (needsConnect ? "Connect " : "Reconnect ") + p.provider + " via OAuth",
+                "aria-label": (needsConnect ? "Connect " : "Reconnect ") + safeProvName + " via OAuth",
                 text: isOAuthBusy ? "Connecting…" : (needsConnect ? "Connect" : "Reconnect"),
                 onclick: () => startProviderOAuth(p),
+              })
+            );
+          }
+
+          if (isStaticTokenProvider) {
+            const setCmd = "bouncer auth set " + shellQuote(p.provider || "") + " --from-clipboard --clear-clipboard";
+            const needsTok = Boolean(p.needs_auth || p.status === "missing" || p.status === "revoked" || p.status === "expired");
+            actionButtons.push(
+              el("button", {
+                type: "button",
+                className: needsTok ? "btn-xs primary" : "btn-xs",
+                title: setCmd,
+                "aria-label": "Copy CLI command to set token for " + safeProvName,
+                text: "Copy CLI command",
+                onclick: async () => {
+                  const ok = await copyTextToClipboard(setCmd);
+                  if (ok) {
+                    setProviderFeedback(key, "ok", "Copied: " + setCmd, 6000);
+                    announce("Copied CLI command to set token for " + safeProvName + ".");
+                  } else {
+                    setProviderFeedback(key, "info", "Run in Terminal: " + setCmd, 10000);
+                    announce("Run in Terminal: " + setCmd);
+                  }
+                  if (state.lastOverview) renderProviders(state.lastOverview.providers, true);
+                },
               })
             );
           }
@@ -3320,8 +3914,8 @@ __AUTH_GATE_CSS__
                 disabled: isCardBusy,
                 dataset: { armed: isRemoveArmed ? "true" : "false" },
                 "aria-label": isRemoveArmed
-                  ? ("Confirm remove provider " + p.provider)
-                  : ("Remove provider " + p.provider),
+                  ? ("Confirm remove provider " + safeProvName)
+                  : ("Remove provider " + safeProvName),
                 text: isRemoving ? "Removing…" : (isRemoveArmed ? "Confirm?" : "Remove"),
                 onclick: () => removeProvider(p),
               })
@@ -3334,11 +3928,11 @@ __AUTH_GATE_CSS__
             actionButtons.length > 0 ? el("div", { className: "provider-actions" }, ...actionButtons) : null
           );
 
-          // Secondary strip: collapsible scopes + tools drawer + warnings (only when present)
+          // Secondary strip: collapsible scopes + lazy tools drawer + warnings (only when present)
           const secondaryChildren = [];
           const drawersChildren = [];
 
-          const rawScope = p.scope ? String(p.scope).trim() : "";
+          const rawScope = p.scope ? cleanText(p.scope, 1024).trim() : "";
           const scopeTokens = rawScope ? rawScope.split(/[\s,]+/).filter(Boolean) : [];
           if (scopeTokens.length > 0) {
             if (scopeTokens.length <= 2 && rawScope.length <= 36) {
@@ -3352,7 +3946,7 @@ __AUTH_GATE_CSS__
               const scopeDet = el("details", { className: "scopes-details" },
                 el("summary", { text: "Scopes (" + scopeTokens.length + ")" }),
                 el("ul", { className: "scopes-list", role: "list" },
-                  ...scopeTokens.map((sc) => el("li", { className: "tag", text: sc }))
+                  ...scopeTokens.map((sc) => el("li", { className: "tag", text: cleanText(sc, 120) }))
                 )
               );
               if (state.expandedScopeProviders.has(key)) {
@@ -3366,34 +3960,34 @@ __AUTH_GATE_CSS__
             }
           }
 
-          const toolsDetail = Array.isArray(p.tools_detail) ? p.tools_detail : [];
-          if (toolsDetail.length > 0) {
-            const toolRows = toolsDetail.map((td) => {
-              const isRead = Boolean(td && td.is_read_only);
-              const clsReason = (td && (td.reason || td.classification_reason)) || "default:fail_closed";
-              const toolName = td && td.name ? String(td.name) : "";
-              return el("li", { className: "tool-detail-row" },
-                el("div", { className: "tool-detail-main" },
-                  el("span", {
-                    className: "badge " + (isRead ? "ok" : "live"),
-                    text: isRead ? "read" : "write",
-                  }),
-                  el("code", { className: "tool-detail-name", text: toolName })
-                ),
-                el("span", { className: "tool-detail-reason", text: String(clsReason) })
-              );
-            });
-            const toolsSummary = "Tools (" + toolsDetail.length + " · " + tools.read_only + "R / " + tools.write + "W)";
+          if (tools.total > 0) {
+            const sig = providerToolsSignature(p);
+            const isOpen = state.expandedToolProviders.has(key);
+            const drawerBody = el("div", { dataset: { toolsKey: key } });
+            if (isOpen) {
+              drawerBody.appendChild(buildToolsDrawerContent(p, sig));
+              const cached = state.providerToolsCache.get(key);
+              if (!cached || cached.signature !== sig) {
+                staleOpenDraws.push({ p, sig });
+              }
+            } else {
+              drawerBody.appendChild(el("div", { className: "count-note", text: "Open to load cached tools." }));
+            }
+            const toolsSummary = "Tools (" + tools.total + " · " + tools.read_only + "R / " + tools.write + "W)";
             const toolDet = el("details", { className: "tools-details" },
               el("summary", { text: toolsSummary }),
-              el("ul", { className: "tools-detail-list", role: "list" }, ...toolRows)
+              drawerBody
             );
-            if (state.expandedToolProviders.has(key)) {
+            if (isOpen) {
               toolDet.open = true;
             }
             toolDet.addEventListener("toggle", () => {
-              if (toolDet.open) state.expandedToolProviders.add(key);
-              else state.expandedToolProviders.delete(key);
+              if (toolDet.open) {
+                state.expandedToolProviders.add(key);
+                loadProviderTools(p, sig, false);
+              } else {
+                state.expandedToolProviders.delete(key);
+              }
             });
             drawersChildren.push(toolDet);
           }
@@ -3403,7 +3997,7 @@ __AUTH_GATE_CSS__
           }
 
           if (p.save_pending) {
-            const saveDetail = p.save_error ? (": " + String(p.save_error)) : "";
+            const saveDetail = p.save_error ? (": " + cleanText(p.save_error, 240)) : "";
             secondaryChildren.push(
               el("div", {
                 className: "provider-notice warn",
@@ -3413,11 +4007,19 @@ __AUTH_GATE_CSS__
             );
           }
           if (p.discovery_error) {
+            let discPrefix;
+            if (tools.total > 0) {
+              discPrefix = "Tool discovery degraded (serving cached tools): ";
+            } else if (p.needs_auth || p.status === "missing" || p.status === "revoked") {
+              discPrefix = "Tool discovery unavailable (needs sign-in): ";
+            } else {
+              discPrefix = "Tool discovery unavailable (no cached tools): ";
+            }
             secondaryChildren.push(
               el("div", {
                 className: "provider-notice warn",
                 role: "alert",
-                text: "Tool discovery degraded (serving cached tools): " + String(p.discovery_error),
+                text: discPrefix + cleanText(p.discovery_error, 280),
               })
             );
           }
@@ -3426,7 +4028,7 @@ __AUTH_GATE_CSS__
               el("div", {
                 className: "provider-notice " + feedback.kind,
                 role: feedback.kind === "error" ? "alert" : "status",
-                text: feedback.message,
+                text: cleanText(feedback.message, 280),
               })
             );
           }
@@ -3434,7 +4036,7 @@ __AUTH_GATE_CSS__
             secondaryChildren.push(
               el("div", {
                 className: "provider-notice" + (p.status === "error" || p.status === "revoked" ? " error" : ""),
-                text: String(p.reason),
+                text: cleanText(p.reason, 280),
               })
             );
           }
@@ -3447,6 +4049,17 @@ __AUTH_GATE_CSS__
           frag.appendChild(el("article", { className: "card provider-row" }, ...cardChildren));
         }
         container.replaceChildren(frag);
+
+        // Restore scroll positions of open tools drawers
+        for (const [key, scrollTop] of savedToolScrolls.entries()) {
+          const bodyNode = findToolsDrawerBody(key);
+          const listEl = bodyNode ? bodyNode.querySelector(".tools-detail-list") : null;
+          if (listEl) listEl.scrollTop = scrollTop;
+        }
+        // Trigger lazy fetch for any open drawers whose cached signature is stale/missing
+        for (const item of staleOpenDraws) {
+          loadProviderTools(item.p, item.sig, false);
+        }
       }
 
       function registeredProviderNames() {
@@ -3466,10 +4079,34 @@ __AUTH_GATE_CSS__
       }
 
       function grantDisplayName(g) {
-        return (g && g.name) ? String(g.name) : String(g && g.grant_id ? g.grant_id : "");
+        return cleanText((g && g.name) ? g.name : (g && g.grant_id ? g.grant_id : ""), 80);
+      }
+
+      function clearArmedLive() {
+        if (state.armedLiveTimer) {
+          window.clearTimeout(state.armedLiveTimer);
+          state.armedLiveTimer = null;
+        }
+        state.armedLiveId = null;
+      }
+
+      function armLiveConfirmation(g) {
+        const grantId = g.grant_id;
+        clearArmedLive();
+        state.armedLiveId = grantId;
+        state.armedLiveTimer = window.setTimeout(() => {
+          state.armedLiveId = null;
+          state.armedLiveTimer = null;
+          if (state.lastOverview) renderGrants(state.lastOverview.grants, true);
+        }, LIVE_CONFIRM_TTL_MS);
+        if (state.lastOverview) renderGrants(state.lastOverview.grants, true);
+        announce("Switch grant " + grantDisplayName(g) + " to LIVE? Writes will hit real tools. Press Confirm Live or Cancel.");
       }
 
       async function switchGrantMode(grantId, newMode) {
+        if (state.armedLiveId === grantId) {
+          clearArmedLive();
+        }
         state.pendingGrantIds.add(grantId);
         if (state.lastOverview) renderGrants(state.lastOverview.grants, true);
         try {
@@ -3477,11 +4114,11 @@ __AUTH_GATE_CSS__
             method: "PATCH",
             body: JSON.stringify({ mode: newMode }),
           });
-          announce("Grant " + grantId + " switched to " + modeLabel(newMode) + " mode.");
+          announce("Grant " + cleanText(grantId, 80) + " switched to " + modeLabel(newMode) + " mode.");
           await refreshNow(true);
         } catch (err) {
           if (!err || !err.sessionExpired) {
-            announce("Failed to update grant mode: " + err.message);
+            announce("Failed to update grant mode: " + cleanText(err.message, 200));
             showConnectionError(err.message);
           }
         } finally {
@@ -3556,8 +4193,8 @@ __AUTH_GATE_CSS__
           await refreshNow(true);
         } catch (err) {
           if (!err || !err.sessionExpired) {
-            state.editingAllowlistError = "Update failed: " + err.message;
-            announce("Failed to update grant policy: " + err.message);
+            state.editingAllowlistError = "Update failed: " + cleanText(err.message, 240);
+            announce("Failed to update grant policy: " + cleanText(err.message, 200));
           }
         } finally {
           state.pendingGrantIds.delete(grantId);
@@ -3649,6 +4286,60 @@ __AUTH_GATE_CSS__
         }
       }
 
+      function grantsSnapshotJson(list) {
+        return JSON.stringify({
+          regProviders: registeredProviderNames(),
+          armedRevokeId: state.armedRevokeId,
+          armedRotateId: state.armedRotateId,
+          armedLiveId: state.armedLiveId,
+          editingAllowlistId: state.editingAllowlistId,
+          editingAllowlistError: state.editingAllowlistError,
+          pendingGrantIds: Array.from(state.pendingGrantIds).sort(),
+          pendingRotateIds: Array.from(state.pendingRotateIds).sort(),
+          pendingGrantProviders: Array.from(state.pendingGrantProviders.entries()).sort((a, b) => a[0].localeCompare(b[0])),
+          grants: list.map((g) => ({
+            grant_id: g.grant_id || "",
+            name: g.name || null,
+            persistent: Boolean(g.persistent),
+            owner: g.owner || "",
+            workflow: g.workflow || "",
+            lane: g.lane || "",
+            run_id: g.run_id || "",
+            mode: g.mode || "",
+            effective_mode: g.effective_mode || g.mode || "",
+            policy_warnings: Array.isArray(g.policy_warnings) ? g.policy_warnings : [],
+            allowed_tools: Array.isArray(g.allowed_tools) ? g.allowed_tools : [],
+            allowed_providers: Array.isArray(g.allowed_providers) ? g.allowed_providers : [],
+            policy_rules: Array.isArray(g.policy_rules) ? g.policy_rules : [],
+            expires_at: g.expires_at === undefined ? null : g.expires_at,
+            revoked: Boolean(g.revoked),
+            last_seen_at: g.last_seen_at || null,
+            last_seen_client: g.last_seen_client || null,
+            mcp_url_masked: g.mcp_url_masked || "",
+          })),
+        });
+      }
+
+      function updateGrantCountdownsInPlace(list) {
+        const nodes = document.querySelectorAll("[data-grant-expiry-id]");
+        if (nodes.length === 0) return;
+        const byId = new Map();
+        for (const g of list) {
+          byId.set(String(g.grant_id || ""), g);
+        }
+        for (const node of nodes) {
+          const g = byId.get(node.dataset.grantExpiryId);
+          if (!g) continue;
+          const hasNoExpiry = g.expires_at === null || g.expires_at === undefined;
+          const next = g.revoked
+            ? "Revoked"
+            : (hasNoExpiry ? "Never" : formatDuration(remainingSeconds(g.expires_at, g.expires_in_seconds)));
+          if (node.textContent !== next && !sectionHasFocusOrSelection(node)) {
+            node.textContent = next;
+          }
+        }
+      }
+
       function renderGrants(grants, forceRender) {
         const container = $("grants-container");
         const list = Array.isArray(grants) ? grants : [];
@@ -3659,9 +4350,18 @@ __AUTH_GATE_CSS__
         }).length;
         $("grants-count").textContent = activeCount + " active · " + list.length + " total";
 
-        if (!forceRender && state.editingAllowlistId !== null && container.contains(document.activeElement)) {
+        const snapshot = grantsSnapshotJson(list);
+        if (!forceRender && snapshot === state.lastGrantsJson) {
+          updateGrantCountdownsInPlace(list);
           return;
         }
+        if (!forceRender && sectionHasFocusOrSelection(container)) {
+          state.dirtyGrants = true;
+          return;
+        }
+
+        state.lastGrantsJson = snapshot;
+        state.dirtyGrants = false;
 
         if (list.length === 0) {
           container.replaceChildren(el("div", { className: "card empty-state", text: "No grants minted yet. Use + New Grant to issue one." }));
@@ -3677,8 +4377,15 @@ __AUTH_GATE_CSS__
           const busy = state.pendingGrantIds.has(g.grant_id);
           const armed = state.armedRevokeId === g.grant_id;
           const rotateArmed = state.armedRotateId === g.grant_id;
+          const liveArmed = state.armedLiveId === g.grant_id && !inactive && g.mode !== "live";
           const isRotating = state.pendingRotateIds.has(g.grant_id);
           const isEditingAllowlist = state.editingAllowlistId === g.grant_id;
+          const safeGrantDisplay = grantDisplayName(g);
+          const safeGrantId = cleanText(g.grant_id || "", 80);
+          const safeWorkflow = cleanText(g.workflow || "", 80);
+          const safeLane = cleanText(g.lane || "", 80);
+          const safeOwner = cleanText(g.owner || "", 80);
+          const safeRunId = cleanText(g.run_id || "", 80);
 
           let statusBadge = null;
           if (g.revoked) {
@@ -3690,21 +4397,41 @@ __AUTH_GATE_CSS__
           }
 
           const titleChildren = [
-            el("span", { text: g.name ? String(g.name) : (g.workflow + " / " + g.lane) }),
+            el("span", { text: g.name ? cleanText(g.name, 80) : (safeWorkflow + " / " + safeLane) }),
           ];
           if (g.persistent) {
             titleChildren.push(el("span", { className: "badge info", text: "Persistent" }));
           }
           titleChildren.push(statusBadge);
 
+          // T20: Display effective_mode whenever policy_rules alter the grant's base mode
+          const effModeRaw = (typeof g.effective_mode === "string" && g.effective_mode.trim())
+            ? g.effective_mode.trim()
+            : String(g.mode || "");
+          const safeEffMode = cleanText(effModeRaw, 80);
+          if (!inactive && safeEffMode && safeEffMode !== g.mode) {
+            const elevatesToLive = /\blive\b/i.test(safeEffMode) && g.mode !== "live";
+            const effBadgeCls = elevatesToLive ? "badge live-elevated" : "badge warn";
+            titleChildren.push(
+              el("span", {
+                className: effBadgeCls,
+                title: "Effective mode after evaluating policy rules",
+                "aria-label": "Effective mode: " + safeEffMode,
+              },
+                elevatesToLive ? el("span", { "aria-hidden": "true", text: "!" }) : null,
+                "Effective: " + safeEffMode
+              )
+            );
+          }
+
           const subText = g.name
-            ? (g.grant_id + " · " + g.workflow + " / " + g.lane + " · owner=" + g.owner + " · run=" + g.run_id)
-            : (g.grant_id + " · owner=" + g.owner + " · run=" + g.run_id);
+            ? (safeGrantId + " · " + safeWorkflow + " / " + safeLane + " · owner=" + safeOwner + " · run=" + safeRunId)
+            : (safeGrantId + " · owner=" + safeOwner + " · run=" + safeRunId);
 
           const modeGroup = el("div", {
             className: "segmented",
             role: "group",
-            "aria-label": "Mode for grant " + grantDisplayName(g),
+            "aria-label": "Mode for grant " + safeGrantDisplay,
           },
             ...["readonly", "shadow", "live"].map((m) =>
               el("button", {
@@ -3714,7 +4441,12 @@ __AUTH_GATE_CSS__
                 disabled: inactive || busy,
                 text: modeLabel(m),
                 onclick: () => {
-                  if (g.mode !== m) switchGrantMode(g.grant_id, m);
+                  if (g.mode === m) return;
+                  if (m === "live" && (g.mode === "readonly" || g.mode === "shadow")) {
+                    armLiveConfirmation(g);
+                    return;
+                  }
+                  switchGrantMode(g.grant_id, m);
                 },
               })
             )
@@ -3726,8 +4458,8 @@ __AUTH_GATE_CSS__
             disabled: inactive || busy,
             dataset: { armed: rotateArmed ? "true" : "false" },
             "aria-label": rotateArmed
-              ? ("Confirm rotate grant " + grantDisplayName(g))
-              : ("Rotate grant " + grantDisplayName(g)),
+              ? ("Confirm rotate grant " + safeGrantDisplay)
+              : ("Rotate grant " + safeGrantDisplay),
             text: isRotating ? "Rotating…" : (rotateArmed ? "Confirm rotate?" : "Rotate"),
             onclick: () => rotateGrant(g),
           });
@@ -3738,15 +4470,41 @@ __AUTH_GATE_CSS__
             disabled: g.revoked || busy,
             dataset: { armed: armed ? "true" : "false" },
             "aria-label": armed
-              ? ("Confirm revoke grant " + grantDisplayName(g))
-              : ("Revoke grant " + grantDisplayName(g)),
+              ? ("Confirm revoke grant " + safeGrantDisplay)
+              : ("Revoke grant " + safeGrantDisplay),
             text: g.revoked ? "Revoked" : (armed ? "Confirm revoke" : "Revoke"),
             onclick: () => revokeGrant(g.grant_id),
           });
 
+          let liveConfirmBar = null;
+          if (liveArmed) {
+            liveConfirmBar = el("div", { className: "live-confirm-bar", role: "alert" },
+              el("span", { className: "live-confirm-text", text: "Switch to LIVE? Writes will hit real tools." }),
+              el("div", { className: "live-confirm-actions" },
+                el("button", {
+                  type: "button",
+                  className: "btn-xs confirm-live-btn",
+                  disabled: busy,
+                  text: "Confirm Live",
+                  onclick: () => switchGrantMode(g.grant_id, "live"),
+                }),
+                el("button", {
+                  type: "button",
+                  className: "btn-xs",
+                  disabled: busy,
+                  text: "Cancel",
+                  onclick: () => {
+                    clearArmedLive();
+                    if (state.lastOverview) renderGrants(state.lastOverview.grants, true);
+                  },
+                })
+              )
+            );
+          }
+
           const tagList = el("ul", { className: "tags", role: "list", "aria-label": "Allowed tools" },
             ...(Array.isArray(g.allowed_tools) ? g.allowed_tools : []).map((pat) =>
-              el("li", { className: "tag", text: pat })
+              el("li", { className: "tag", text: cleanText(pat, 160) })
             )
           );
 
@@ -3762,7 +4520,7 @@ __AUTH_GATE_CSS__
                 type: "button",
                 className: "btn-xs",
                 disabled: busy,
-                "aria-label": "Edit allowlist and policy rules for grant " + grantDisplayName(g),
+                "aria-label": "Edit allowlist and policy rules for grant " + safeGrantDisplay,
                 text: "Edit rules",
                 onclick: () => {
                   state.editingAllowlistId = g.grant_id;
@@ -3787,8 +4545,8 @@ __AUTH_GATE_CSS__
           if (policyRules.length > 0) {
             const ruleList = el("ul", { className: "tags", role: "list", "aria-label": "Policy rules" },
               ...policyRules.map((r) => {
-                const rMatch = r && r.match ? String(r.match) : "";
-                const rMode = r && r.mode ? String(r.mode) : "";
+                const rMatch = cleanText(r && r.match ? r.match : "", 160);
+                const rMode = cleanText(r && r.mode ? r.mode : "", 24);
                 return el("li", {
                   className: "rule-pill " + modeBadgeClass(rMode),
                   text: rMatch + " → " + rMode,
@@ -3798,6 +4556,23 @@ __AUTH_GATE_CSS__
             policyRulesRow = el("div", { className: "grant-rules-row" },
               el("span", { className: "grant-scope-label", text: "Policy rules:" }),
               ruleList
+            );
+          }
+
+          // T20: Render policy_warnings as compact amber warning notice
+          const policyWarnings = Array.isArray(g.policy_warnings)
+            ? g.policy_warnings.map((w) => cleanText(w, 240)).filter(Boolean)
+            : [];
+          let policyWarningsNotice = null;
+          if (policyWarnings.length > 0) {
+            policyWarningsNotice = el("div", { className: "grant-warnings", role: "status" },
+              el("div", {
+                className: "grant-warnings-title",
+                text: "▲ Policy warning" + (policyWarnings.length === 1 ? "" : "s") + " (" + policyWarnings.length + ")",
+              }),
+              el("ul", { className: "grant-warnings-list" },
+                ...policyWarnings.map((w) => el("li", { text: w }))
+              )
             );
           }
 
@@ -3873,7 +4648,7 @@ __AUTH_GATE_CSS__
                 el("div", {
                   className: "allowlist-editor-error",
                   role: "alert",
-                  text: state.editingAllowlistError,
+                  text: cleanText(state.editingAllowlistError, 260),
                 })
               );
             }
@@ -3925,7 +4700,7 @@ __AUTH_GATE_CSS__
                   dataset: { providerPill: pname },
                   "aria-pressed": active ? "true" : "false",
                   disabled: inactive || busy,
-                  text: pname,
+                  text: cleanText(pname, 80),
                   onclick: () => {
                     let next;
                     if (isAllProviders) {
@@ -3946,7 +4721,7 @@ __AUTH_GATE_CSS__
               el("div", {
                 className: "provider-pills",
                 role: "group",
-                "aria-label": "Allowed providers for grant " + grantDisplayName(g),
+                "aria-label": "Allowed providers for grant " + safeGrantDisplay,
               }, ...pillButtons)
             );
           }
@@ -3957,18 +4732,21 @@ __AUTH_GATE_CSS__
           else expiresValue = formatDuration(rem);
 
           const metaChildren = [
-            el("span", null, "Expires: ", el("strong", { text: expiresValue })),
+            el("span", null, "Expires: ", el("strong", {
+              dataset: { grantExpiryId: String(g.grant_id || "") },
+              text: expiresValue,
+            })),
           ];
           if (g.last_seen_client) {
             const ago = (typeof g.last_seen_at === "number" && Number.isFinite(g.last_seen_at))
               ? (" · " + formatRelativeAgo(g.last_seen_at))
               : "";
             metaChildren.push(
-              el("span", null, "Last client: ", el("strong", { text: String(g.last_seen_client) + ago }))
+              el("span", null, "Last client: ", el("strong", { text: cleanText(g.last_seen_client, 120) + ago }))
             );
           }
           metaChildren.push(
-            el("span", null, "URL: ", el("code", { text: g.mcp_url_masked || "—" }))
+            el("span", null, "URL: ", el("code", { text: cleanText(g.mcp_url_masked || "—", 160) }))
           );
 
           const card = el("article", { className: "card grant-card" + (inactive ? " inactive" : "") },
@@ -3979,9 +4757,11 @@ __AUTH_GATE_CSS__
               ),
               el("div", { className: "grant-controls" }, modeGroup, rotateBtn, revokeBtn)
             ),
+            liveConfirmBar,
             providerScopeRow,
             toolsRow,
             policyRulesRow,
+            policyWarningsNotice,
             allowlistEditor,
             el("div", { className: "grant-meta" }, ...metaChildren)
           );
@@ -4004,31 +4784,43 @@ __AUTH_GATE_CSS__
         const grantList = $("audit-grant-options");
         if (grantList && data && Array.isArray(data.grants)) {
           const seen = new Set();
-          const frag = document.createDocumentFragment();
+          const vals = [];
           for (const g of data.grants) {
             for (const candidate of [g.name, g.grant_id]) {
-              const val = typeof candidate === "string" ? candidate.trim() : "";
+              const val = typeof candidate === "string" ? cleanText(candidate.trim(), 120) : "";
               if (val && !seen.has(val)) {
                 seen.add(val);
-                frag.appendChild(el("option", { value: val }));
+                vals.push(val);
               }
             }
           }
-          grantList.replaceChildren(frag);
+          const gJson = JSON.stringify(vals);
+          if (gJson !== state.lastGrantDatalistJson) {
+            state.lastGrantDatalistJson = gJson;
+            const frag = document.createDocumentFragment();
+            for (const v of vals) frag.appendChild(el("option", { value: v }));
+            grantList.replaceChildren(frag);
+          }
         }
 
         const provList = $("audit-provider-options");
         if (provList && data && Array.isArray(data.providers)) {
           const seen = new Set();
-          const frag = document.createDocumentFragment();
+          const vals = [];
           for (const p of data.providers) {
-            const val = p && typeof p.provider === "string" ? p.provider.trim() : "";
+            const val = p && typeof p.provider === "string" ? cleanText(p.provider.trim(), 120) : "";
             if (val && !seen.has(val)) {
               seen.add(val);
-              frag.appendChild(el("option", { value: val }));
+              vals.push(val);
             }
           }
-          provList.replaceChildren(frag);
+          const pJson = JSON.stringify(vals);
+          if (pJson !== state.lastProviderDatalistJson) {
+            state.lastProviderDatalistJson = pJson;
+            const frag = document.createDocumentFragment();
+            for (const v of vals) frag.appendChild(el("option", { value: v }));
+            provList.replaceChildren(frag);
+          }
         }
       }
 
@@ -4104,11 +4896,11 @@ __AUTH_GATE_CSS__
             }
           }
           state.auditFilteredEntries = entries;
-          renderAudit(entries, true);
+          renderAudit(entries, true, true);
         } catch (err) {
           if (err && err.sessionExpired) return;
           if (state.lastOverview && Array.isArray(state.lastOverview.audit)) {
-            renderAudit(state.lastOverview.audit.filter(matchesAuditEntryClientSide), true);
+            renderAudit(state.lastOverview.audit.filter(matchesAuditEntryClientSide), true, true);
           }
         }
       }
@@ -4116,7 +4908,7 @@ __AUTH_GATE_CSS__
       function scheduleAuditFilterFetch() {
         syncClearAuditButton();
         if (state.lastOverview && Array.isArray(state.lastOverview.audit)) {
-          renderAudit(state.lastOverview.audit.filter(matchesAuditEntryClientSide), hasActiveAuditFilters());
+          renderAudit(state.lastOverview.audit.filter(matchesAuditEntryClientSide), hasActiveAuditFilters(), true);
         }
         if (state.auditFetchTimer) {
           window.clearTimeout(state.auditFetchTimer);
@@ -4131,8 +4923,9 @@ __AUTH_GATE_CSS__
         return String(entry.ts || "") + "|" + String(entry.grant_id || "") + "|" + String(entry.tool || entry.method || "") + "|" + String(entry.latency_ms || "");
       }
 
-      function renderAudit(entries, isFilteredQuery) {
+      function renderAudit(entries, isFilteredQuery, forceRender) {
         const tbody = $("audit-tbody");
+        const wrapper = tbody ? tbody.closest(".table-wrapper") : null;
         const list = Array.isArray(entries) ? entries : [];
         const activeFilter = Boolean(isFilteredQuery || hasActiveAuditFilters());
         const filtered = isFilteredQuery ? list : list.filter(matchesAuditEntryClientSide);
@@ -4142,6 +4935,20 @@ __AUTH_GATE_CSS__
         } else {
           $("audit-count").textContent = "Showing " + filtered.length + " of " + list.length + " latest events";
         }
+
+        const snapshot = JSON.stringify({ activeFilter, entries: filtered });
+        if (!forceRender && snapshot === state.lastAuditJson) {
+          return;
+        }
+        if (!forceRender && wrapper && sectionHasFocusOrSelection(wrapper)) {
+          state.dirtyAudit = true;
+          return;
+        }
+
+        const prevScrollTop = wrapper ? wrapper.scrollTop : 0;
+        const prevScrollLeft = wrapper ? wrapper.scrollLeft : 0;
+        state.lastAuditJson = snapshot;
+        state.dirtyAudit = false;
 
         if (filtered.length === 0) {
           tbody.replaceChildren(
@@ -4164,9 +4971,15 @@ __AUTH_GATE_CSS__
           const badge = decisionBadgeInfo(e.decision);
           let argsNode = el("span", { className: "count-note", text: "—" });
           if (e.arguments && typeof e.arguments === "object" && Object.keys(e.arguments).length > 0) {
+            let prettyArgs = "";
+            try {
+              prettyArgs = JSON.stringify(e.arguments, null, 2);
+            } catch (_jsonErr) {
+              prettyArgs = String(e.arguments);
+            }
             const det = el("details", { className: "args-box" },
               el("summary", { text: "JSON" }),
-              el("pre", { text: JSON.stringify(e.arguments, null, 2) })
+              el("pre", { text: cleanMultilineText(prettyArgs, 4096) })
             );
             if (state.expandedAuditKeys.has(key)) {
               det.open = true;
@@ -4178,55 +4991,60 @@ __AUTH_GATE_CSS__
             argsNode = det;
           }
 
-          const grantLabel = e.grant_name || e.grant_id || "—";
+          const grantLabel = cleanText(e.grant_name || e.grant_id || "—", 100);
           const row = el("tr", null,
             el("th", { scope: "row", text: formatClock(e.ts) }),
             el("td", null,
               el("span", { className: "badge " + badge.cls },
                 el("span", { "aria-hidden": "true", text: badge.sym }),
-                badge.label
+                cleanText(badge.label, 40)
               )
             ),
             el("td", null,
               e.mode
-                ? el("span", { className: "badge " + modeBadgeClass(e.mode), text: modeLabel(e.mode) })
+                ? el("span", { className: "badge " + modeBadgeClass(e.mode), text: cleanText(modeLabel(e.mode), 32) })
                 : "—"
             ),
             el("td", { className: "mono-cell", text: grantLabel }),
-            el("td", { className: "mono-cell", text: e.provider || "—" }),
-            el("td", { className: "mono-cell", text: e.tool || e.method || "—" }),
+            el("td", { className: "mono-cell", text: cleanText(e.provider || "—", 100) }),
+            el("td", { className: "mono-cell", text: cleanText(e.tool || e.method || "—", 160) }),
             el("td", { className: "num-cell", text: (typeof e.latency_ms === "number" ? e.latency_ms.toFixed(1) + " ms" : "—") }),
-            el("td", { className: "reason-cell", text: e.reason || "—" }),
+            el("td", { className: "reason-cell", text: cleanText(e.reason || "—", 240) }),
             el("td", null, argsNode)
           );
           frag.appendChild(row);
         }
         tbody.replaceChildren(frag);
+        if (wrapper) {
+          wrapper.scrollTop = prevScrollTop;
+          wrapper.scrollLeft = prevScrollLeft;
+        }
       }
 
       function showConnectionError(msg) {
         if (!state.signedIn || state.sessionExpired) return;
         const banner = $("conn-error");
-        $("conn-error-detail").textContent = msg;
+        $("conn-error-detail").textContent = cleanText(msg, 320);
         banner.hidden = false;
         const pill = $("gateway-status");
         pill.dataset.state = "error";
-        $("gateway-status-text").textContent = HOST_LABEL + " · offline";
+        $("gateway-status-text").textContent = cleanText(HOST_LABEL, 80) + " · offline";
       }
 
       function clearConnectionError(overallStatus) {
         state.sessionExpired = false;
         $("conn-error").hidden = true;
         const pill = $("gateway-status");
+        const safeHost = cleanText(HOST_LABEL, 80);
         if (overallStatus === "needs_auth") {
           pill.dataset.state = "error";
-          $("gateway-status-text").textContent = HOST_LABEL + " · needs auth";
+          $("gateway-status-text").textContent = safeHost + " · needs auth";
         } else if (overallStatus === "warning") {
           pill.dataset.state = "warning";
-          $("gateway-status-text").textContent = HOST_LABEL + " · warning";
+          $("gateway-status-text").textContent = safeHost + " · warning";
         } else {
           pill.dataset.state = "ok";
-          $("gateway-status-text").textContent = HOST_LABEL + " · live";
+          $("gateway-status-text").textContent = safeHost + " · live";
         }
       }
 
@@ -4247,13 +5065,13 @@ __AUTH_GATE_CSS__
           syncProviderHeaderMeta(data);
           populateAuditDatalists(data);
           renderSummary(data.summary);
-          renderProviders(data.providers);
+          renderProviders(data.providers, Boolean(force));
           renderGrants(data.grants, Boolean(force));
           if (hasActiveAuditFilters()) {
             await fetchFilteredAudit();
           } else {
             state.auditFilteredEntries = null;
-            renderAudit(data.audit, false);
+            renderAudit(data.audit, false, Boolean(force));
           }
           $("last-updated").textContent = "Updated " + formatClock(Date.now() / 1000);
         } catch (err) {
@@ -4313,43 +5131,118 @@ __AUTH_GATE_CSS__
         state.autoRefresh = !state.autoRefresh;
         syncAutoRefreshTimer();
       });
-      $("btn-refresh").addEventListener("click", () => refreshNow(true));
+      $("btn-refresh").addEventListener("click", () => {
+        state.providerToolsCache.clear();
+        refreshNow(true);
+      });
       $("btn-retry").addEventListener("click", () => refreshNow(true));
-      $("btn-logout").addEventListener("click", async () => {
-        const btn = $("btn-logout");
+      $("btn-reload-config").addEventListener("click", async () => {
+        const btn = $("btn-reload-config");
+        if (!state.signedIn || state.sessionExpired || btn.disabled) return;
         btn.disabled = true;
+        try {
+          await apiFetch("/admin/reload", {
+            method: "POST",
+            body: JSON.stringify({}),
+          });
+          state.providerToolsCache.clear();
+          announce("Configuration reloaded.");
+          await refreshNow(true);
+        } catch (err) {
+          if (!err || !err.sessionExpired) {
+            const msg = "Config reload failed: " + cleanText(err.message, 300);
+            showConnectionError(msg);
+            announce(msg);
+          }
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
+      async function performLogout(logoutAll) {
+        const btn = $("btn-logout");
+        const btnAll = $("btn-logout-all");
+        if (btn) btn.disabled = true;
+        if (btnAll) btnAll.disabled = true;
         const tok = state.sessionToken || readStoredSessionToken();
         state.autoRefresh = false;
         syncAutoRefreshTimer();
         clearMintedBanner();
+        let serverFailed = false;
+        let errDetail = "";
+        let revokedCount = null;
         try {
           if (tok) {
-            await fetch("/admin/logout", {
+            const url = logoutAll ? "/admin/logout?all=1" : "/admin/logout";
+            const resp = await fetch(url, {
               method: "POST",
               headers: {
                 "Accept": "application/json",
                 "Content-Type": "application/json",
                 "Authorization": "Bearer " + tok,
               },
-              body: JSON.stringify({}),
+              body: JSON.stringify(logoutAll ? { all: true } : {}),
               credentials: "omit",
               cache: "no-store",
             });
+            let data = null;
+            try {
+              data = await resp.json();
+            } catch (_jsonErr) {
+              data = null;
+            }
+            if (!resp.ok) {
+              serverFailed = true;
+              errDetail = cleanText((data && data.error) ? data.error : ("HTTP " + resp.status), 200);
+            } else if (logoutAll && data && typeof data.revoked_count === "number") {
+              revokedCount = data.revoked_count;
+            }
           }
-        } catch (_err) {
-          // Always transition to signed-out gate even if server unreachable or session expired.
+        } catch (netErr) {
+          serverFailed = true;
+          errDetail = cleanText(netErr && netErr.message ? netErr.message : "network error", 200);
         } finally {
-          btn.disabled = false;
-          showAuthGate({
-            expired: false,
-            badgeCls: "info",
-            badgeLabel: "Signed out",
-            heading: "Signed out of bouncer",
-            errorMessage: null,
-          });
-          announce("Signed out of bouncer.");
+          if (btn) btn.disabled = false;
+          if (btnAll) btnAll.disabled = false;
+          if (serverFailed) {
+            const warnMsg = "Server sign-out failed; local token cleared, retry or restart bouncer"
+              + (errDetail ? (" (" + errDetail + ").") : ".");
+            showAuthGate({
+              expired: false,
+              badgeCls: "warn",
+              badgeLabel: "Sign-out warning",
+              heading: "Local session cleared",
+              errorMessage: warnMsg,
+            });
+            announce(warnMsg);
+          } else if (logoutAll) {
+            const copyMsg = "All browser sessions were revoked"
+              + (revokedCount !== null ? (" (" + revokedCount + " revoked).") : ".")
+              + " Run this command in your terminal to open a new authenticated session:";
+            showAuthGate({
+              expired: false,
+              badgeCls: "info",
+              badgeLabel: "Signed out everywhere",
+              heading: "Signed out of all sessions",
+              copy: copyMsg,
+              errorMessage: null,
+            });
+            announce("All browser sessions were revoked.");
+          } else {
+            showAuthGate({
+              expired: false,
+              badgeCls: "info",
+              badgeLabel: "Signed out",
+              heading: "Signed out of bouncer",
+              errorMessage: null,
+            });
+            announce("Signed out of bouncer.");
+          }
         }
-      });
+      }
+
+      $("btn-logout").addEventListener("click", () => performLogout(false));
+      $("btn-logout-all").addEventListener("click", () => performLogout(true));
 
       document.addEventListener("visibilitychange", () => {
         if (!document.hidden && state.autoRefresh && state.signedIn && !state.sessionExpired) {
@@ -4452,8 +5345,8 @@ __AUTH_GATE_CSS__
           const banner = $("oauth-banner");
           const titleEl = $("oauth-banner-title");
           const detailEl = $("oauth-banner-detail");
-          const prov = typeof flash.provider === "string" ? flash.provider.trim() : "";
-          const msg = typeof flash.message === "string" ? flash.message.trim() : "";
+          const prov = typeof flash.provider === "string" ? cleanText(flash.provider.trim(), 80) : "";
+          const msg = typeof flash.message === "string" ? cleanText(flash.message.trim(), 280) : "";
           const store = tokenStoreLabel();
           if (flash.ok) {
             const savePending = msg.toLowerCase().includes("save pending");
@@ -4593,7 +5486,7 @@ __AUTH_GATE_CSS__
           frag.appendChild(
             el("label", { className: "check-opt" },
               box,
-              el("span", { text: pname })
+              el("span", { text: cleanText(pname, 80) })
             )
           );
         }
@@ -4734,7 +5627,7 @@ __AUTH_GATE_CSS__
           if (err && err.sessionExpired) {
             dialog.close();
           } else {
-            formError.textContent = "Could not create grant: " + err.message;
+            formError.textContent = "Could not create grant: " + cleanText(err.message, 280);
             formError.hidden = false;
           }
         } finally {
@@ -4742,40 +5635,33 @@ __AUTH_GATE_CSS__
         }
       });
 
-      // Add Provider <dialog> wiring
+      // Add Provider <dialog> wiring (zero-secrets-in-browser + clipboard CLI command builder)
       const providerDialog = $("add-provider-dialog");
       const providerForm = $("add-provider-form");
       const providerFormError = $("provider-form-error");
+      const providerDuplicateWarning = $("provider-duplicate-warning");
 
-      function setPasswordVisible(inputId, btnId, visible) {
-        const inp = $(inputId);
-        const btn = $(btnId);
-        if (!inp || !btn) return;
-        inp.type = visible ? "text" : "password";
-        btn.setAttribute("aria-pressed", visible ? "true" : "false");
-        btn.textContent = visible ? "Hide" : "Show";
+      function isCliProviderMode(mode) {
+        return mode === "static_cli" || mode === "oauth_secret_cli" || mode === "stdio_cli";
       }
 
-      function clearProviderSecretInputs() {
-        const secretInp = $("provider-client-secret");
-        const tokenInp = $("provider-token");
-        if (secretInp) secretInp.value = "";
-        if (tokenInp) tokenInp.value = "";
-        setPasswordVisible("provider-client-secret", "btn-toggle-client-secret", false);
-        setPasswordVisible("provider-token", "btn-toggle-provider-token", false);
+      function isDuplicateProviderName(rawName) {
+        const candidate = String(rawName || "").trim().toLowerCase();
+        if (!candidate) return false;
+        return registeredProviderNames().some((n) => String(n || "").toLowerCase() === candidate);
       }
 
       function resetProviderFormError() {
         providerFormError.textContent = "";
         providerFormError.hidden = true;
-        for (const id of ["provider-name", "provider-url", "provider-client-id", "provider-token"]) {
+        for (const id of ["provider-name", "provider-url", "provider-client-id", "provider-stdio-command"]) {
           const field = $(id);
           if (field) field.removeAttribute("aria-invalid");
         }
       }
 
       function showProviderFormError(msg, focusFieldId) {
-        providerFormError.textContent = msg;
+        providerFormError.textContent = cleanText(msg, 320);
         providerFormError.hidden = false;
         if (focusFieldId) {
           const field = $(focusFieldId);
@@ -4791,41 +5677,121 @@ __AUTH_GATE_CSS__
         return checked ? checked.value : "oauth_auto";
       }
 
+      function updateCliCommandPreviews() {
+        const rawName = cleanText($("provider-name").value.trim(), 80);
+        const rawUrl = cleanText($("provider-url").value.trim(), 260);
+        const rawClientId = cleanText($("provider-client-id").value.trim(), 160);
+        const rawCmd = cleanText($("provider-stdio-command").value.trim(), 200);
+        const rawArgs = cleanText($("provider-stdio-args").value.trim(), 512);
+
+        const qName = rawName ? shellQuote(rawName) : "<name>";
+        const qUrl = rawUrl ? shellQuote(rawUrl) : "<url>";
+        const qClientId = rawClientId ? shellQuote(rawClientId) : "<client_id>";
+        const qCmd = rawCmd ? shellQuote(rawCmd) : "<cmd>";
+        const parsedArgs = splitCliArgs(rawArgs);
+        const argsSuffix = parsedArgs.length > 0
+          ? (" -- " + parsedArgs.map((a) => shellQuote(a)).join(" "))
+          : "";
+
+        $("cli-cmd-static-add").textContent =
+          "bouncer provider add " + qName + " --url " + qUrl + " --auth token --token-clipboard --clear-clipboard";
+        $("cli-cmd-static-update").textContent =
+          "bouncer auth set " + qName + " --from-clipboard --clear-clipboard";
+        $("cli-cmd-oauth-secret").textContent =
+          "bouncer provider add " + qName + " --url " + qUrl + " --auth oauth --client-id " + qClientId + " --client-secret-clipboard --clear-clipboard";
+        $("cli-cmd-stdio").textContent =
+          "bouncer provider add " + qName + " --transport stdio --command " + qCmd + argsSuffix;
+      }
+
+      function syncDuplicateProviderWarning() {
+        const mode = currentProviderModalMode();
+        const isCli = isCliProviderMode(mode);
+        const rawName = $("provider-name").value.trim();
+        const dup = isDuplicateProviderName(rawName);
+        const submitBtn = $("btn-provider-dialog-submit");
+        const nameInput = $("provider-name");
+
+        if (dup) {
+          if (isCli) {
+            providerDuplicateWarning.textContent = mode === "static_cli"
+              ? "Provider already exists — use the update command below (bouncer auth set) or remove it first before adding a new one."
+              : "Provider already exists — remove it first before adding a new one.";
+            providerDuplicateWarning.className = "duplicate-warning";
+            nameInput.removeAttribute("aria-invalid");
+          } else {
+            providerDuplicateWarning.textContent = "Provider already exists — remove it first before adding a new one";
+            providerDuplicateWarning.className = "duplicate-warning blocking";
+            nameInput.setAttribute("aria-invalid", "true");
+          }
+          providerDuplicateWarning.hidden = false;
+        } else {
+          providerDuplicateWarning.textContent = "";
+          providerDuplicateWarning.hidden = true;
+          if (providerFormError.hidden) {
+            nameInput.removeAttribute("aria-invalid");
+          }
+        }
+        submitBtn.disabled = !isCli && dup;
+      }
+
       function syncProviderModalMode() {
         const mode = currentProviderModalMode();
-        const isOAuthApp = mode === "oauth_app";
-        const isStatic = mode === "static";
-        const isOAuth = !isStatic;
+        const isOAuthAuto = mode === "oauth_auto";
+        const isOAuthPublic = mode === "oauth_public";
+        const isStaticCli = mode === "static_cli";
+        const isOAuthSecretCli = mode === "oauth_secret_cli";
+        const isStdioCli = mode === "stdio_cli";
+        const isBrowserOAuth = isOAuthAuto || isOAuthPublic;
+        const isCli = isCliProviderMode(mode);
 
-        $("provider-oauth-app-fields").hidden = !isOAuthApp;
-        $("provider-oauth-common-fields").hidden = !isOAuth;
-        $("provider-static-fields").hidden = !isStatic;
+        $("provider-url-field").hidden = isStdioCli;
+        $("provider-url").required = isBrowserOAuth;
 
-        $("provider-client-id").required = isOAuthApp;
-        $("provider-token").required = isStatic;
+        $("provider-client-id-field").hidden = !(isOAuthPublic || isOAuthSecretCli);
+        $("provider-client-id").required = isOAuthPublic;
+
+        $("provider-oauth-common-fields").hidden = !isBrowserOAuth;
+        $("provider-static-cli-section").hidden = !isStaticCli;
+        $("provider-oauth-secret-cli-section").hidden = !isOAuthSecretCli;
+        $("provider-stdio-cli-section").hidden = !isStdioCli;
 
         const saveOnly = $("provider-save-only").checked;
         const submitBtn = $("btn-provider-dialog-submit");
-        if (isStatic) {
-          submitBtn.textContent = "Save Static Provider";
-        } else if (saveOnly) {
-          submitBtn.textContent = "Save Provider";
-        } else {
-          submitBtn.textContent = "Save & Connect with OAuth";
+        const cancelBtn = $("btn-provider-dialog-cancel");
+        submitBtn.hidden = isCli;
+        cancelBtn.textContent = isCli ? "Done" : "Cancel";
+        if (!isCli) {
+          submitBtn.textContent = saveOnly ? "Save Provider" : "Save & Connect with OAuth";
         }
+
+        updateCliCommandPreviews();
+        syncDuplicateProviderWarning();
       }
 
-      function wirePasswordToggle(inputId, btnId) {
+      function wireCliCopyButton(btnId, codeId, label) {
         const btn = $(btnId);
-        if (!btn) return;
-        btn.addEventListener("click", () => {
-          const next = btn.getAttribute("aria-pressed") !== "true";
-          setPasswordVisible(inputId, btnId, next);
+        const codeEl = $(codeId);
+        if (!btn || !codeEl) return;
+        btn.addEventListener("click", async () => {
+          const cmd = codeEl.textContent || "";
+          const ok = await copyTextToClipboard(cmd);
+          if (ok) {
+            const orig = btn.textContent;
+            btn.textContent = "Copied";
+            announce("Copied " + label + " command.");
+            window.setTimeout(() => {
+              btn.textContent = orig || "Copy command";
+            }, 2000);
+          } else {
+            announce("Could not access clipboard; select and copy the command manually.");
+          }
         });
       }
 
-      wirePasswordToggle("provider-client-secret", "btn-toggle-client-secret");
-      wirePasswordToggle("provider-token", "btn-toggle-provider-token");
+      wireCliCopyButton("btn-copy-static-add", "cli-cmd-static-add", "add static token provider");
+      wireCliCopyButton("btn-copy-static-update", "cli-cmd-static-update", "update token");
+      wireCliCopyButton("btn-copy-oauth-secret", "cli-cmd-oauth-secret", "add OAuth secret provider");
+      wireCliCopyButton("btn-copy-stdio", "cli-cmd-stdio", "add stdio provider");
 
       for (const radio of providerForm.querySelectorAll('input[name="provider_mode"]')) {
         radio.addEventListener("change", () => {
@@ -4835,21 +5801,20 @@ __AUTH_GATE_CSS__
       }
       $("provider-save-only").addEventListener("change", syncProviderModalMode);
 
-      for (const id of ["provider-name", "provider-url", "provider-client-id", "provider-token"]) {
+      for (const id of ["provider-name", "provider-url", "provider-client-id", "provider-stdio-command", "provider-stdio-args"]) {
         const field = $(id);
         if (field) {
           field.addEventListener("input", () => {
             field.removeAttribute("aria-invalid");
+            updateCliCommandPreviews();
+            if (id === "provider-name") syncDuplicateProviderWarning();
           });
         }
       }
 
       $("add-provider-btn").addEventListener("click", () => {
         providerForm.reset();
-        clearProviderSecretInputs();
         resetProviderFormError();
-        $("provider-auth-header").value = "Authorization";
-        $("provider-auth-scheme").value = "Bearer";
         syncProviderModalMode();
         providerDialog.showModal();
       });
@@ -4858,8 +5823,8 @@ __AUTH_GATE_CSS__
 
       providerDialog.addEventListener("close", () => {
         providerDialog.returnValue = "";
-        clearProviderSecretInputs();
         resetProviderFormError();
+        providerDuplicateWarning.hidden = true;
       });
 
       providerForm.addEventListener("submit", async (e) => {
@@ -4867,15 +5832,15 @@ __AUTH_GATE_CSS__
         resetProviderFormError();
 
         const mode = currentProviderModalMode();
+        if (isCliProviderMode(mode)) {
+          return;
+        }
+
         const name = $("provider-name").value.trim();
         const url = $("provider-url").value.trim();
         const scope = $("provider-scope").value.trim();
         const saveOnly = $("provider-save-only").checked;
         const clientId = $("provider-client-id").value.trim();
-        const clientSecret = $("provider-client-secret").value.trim();
-        const staticToken = $("provider-token").value.trim();
-        const authHeader = $("provider-auth-header").value.trim() || "Authorization";
-        const authScheme = $("provider-auth-scheme").value.trim();
 
         if (!PROVIDER_NAME_RE.test(name)) {
           showProviderFormError(
@@ -4884,46 +5849,34 @@ __AUTH_GATE_CSS__
           );
           return;
         }
+        if (isDuplicateProviderName(name)) {
+          syncDuplicateProviderWarning();
+          showProviderFormError(
+            "Provider already exists — remove it first before adding a new one",
+            "provider-name"
+          );
+          return;
+        }
         if (!url) {
-          showProviderFormError("Enter the upstream MCP server URL.", "provider-url");
+          showProviderFormError("Enter the upstream HTTPS MCP server URL.", "provider-url");
           return;
         }
-        if (mode === "oauth_app" && !clientId) {
-          showProviderFormError("Client ID is required for OAuth App Credentials mode.", "provider-client-id");
+        if (mode === "oauth_public" && !clientId) {
+          showProviderFormError("Client ID is required for OAuth (Public Client ID) mode.", "provider-client-id");
           return;
         }
-        if (mode === "static" && !staticToken) {
-          showProviderFormError("Token / API Key is required for Static Token mode.", "provider-token");
-          return;
-        }
-
-        // Immediately clear write-only secret inputs from the DOM before network I/O.
-        clearProviderSecretInputs();
 
         const submitBtn = $("btn-provider-dialog-submit");
         submitBtn.disabled = true;
         try {
-          let body;
-          if (mode === "static") {
-            body = {
-              name,
-              url,
-              auth: "static",
-              token: staticToken,
-              auth_header: authHeader,
-              auth_scheme: authScheme,
-            };
-          } else {
-            body = {
-              name,
-              url,
-              auth: "oauth",
-            };
-            if (scope) body.scope = scope;
-            if (mode === "oauth_app") {
-              body.client_id = clientId;
-              if (clientSecret) body.client_secret = clientSecret;
-            }
+          const body = {
+            name,
+            url,
+            auth: "oauth",
+          };
+          if (scope) body.scope = scope;
+          if (mode === "oauth_public") {
+            body.client_id = clientId;
           }
 
           await apiFetch("/admin/providers", {
@@ -4931,9 +5884,9 @@ __AUTH_GATE_CSS__
             body: JSON.stringify(body),
           });
 
-          if (mode === "static" || saveOnly) {
+          if (saveOnly) {
             providerDialog.close();
-            announce("Saved provider " + name + ".");
+            announce("Saved provider " + cleanText(name, 80) + ".");
             await refreshNow(true);
             return;
           }
@@ -4949,24 +5902,24 @@ __AUTH_GATE_CSS__
             if (!oauthRes || typeof oauthRes.authorize_url !== "string" || !oauthRes.authorize_url) {
               throw new Error("Server did not return an OAuth authorize_url.");
             }
-            announce("Redirecting to OAuth authorization for " + name + "…");
+            announce("Redirecting to OAuth authorization for " + cleanText(name, 80) + "…");
             window.location.assign(oauthRes.authorize_url);
           } catch (oauthErr) {
             if (oauthErr && oauthErr.sessionExpired) {
               providerDialog.close();
             } else {
               await refreshNow(true);
-              showProviderFormError("Provider saved, but OAuth discovery failed: " + oauthErr.message);
+              showProviderFormError("Provider saved, but OAuth discovery failed: " + cleanText(oauthErr.message, 260));
             }
           }
         } catch (err) {
           if (err && err.sessionExpired) {
             providerDialog.close();
           } else {
-            showProviderFormError("Could not save provider: " + err.message);
+            showProviderFormError("Could not save provider: " + cleanText(err.message, 300));
           }
         } finally {
-          submitBtn.disabled = false;
+          syncDuplicateProviderWarning();
         }
       });
 
@@ -5052,7 +6005,7 @@ __AUTH_GATE_CSS__
               return;
             }
             const errMsg = (data && data.error)
-              ? String(data.error)
+              ? cleanText(data.error, 280)
               : "Invalid or expired login code. Run 'bouncer ui' in your terminal for a fresh link.";
             showAuthGate({
               expired: true,
@@ -5112,8 +6065,9 @@ def render_dashboard_html(
     """
     _ = admin_secret  # Intentionally unused: zero secrets are ever embedded in HTML/JS.
     nonce_escaped = html.escape(csp_nonce, quote=True)
-    host_label_js = json.dumps(display_host_port).replace("<", "\\u003c").replace(">", "\\u003e")
-    host_label_html = html.escape(display_host_port, quote=True)
+    safe_host = _sanitize_display_text(display_host_port, 120)
+    host_label_js = json.dumps(safe_host).replace("<", "\\u003c").replace(">", "\\u003e")
+    host_label_html = html.escape(safe_host, quote=True)
 
     return (
         _DASHBOARD_TEMPLATE.replace("__CSP_NONCE__", nonce_escaped)

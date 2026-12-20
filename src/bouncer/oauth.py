@@ -20,6 +20,7 @@ import hashlib
 import hmac
 import html
 import http.client
+import io
 import ipaddress
 import json
 import math
@@ -52,13 +53,14 @@ from .config import (
     is_loopback_url,
     resolve_and_validate_host,
     validate_discovered_url,
+    validate_keychain_service,
     validate_mcp_url,
 )
 
 _is_loopback_url = is_loopback_url
 
 DEFAULT_KEYCHAIN_SERVICE = "databeets.bouncer"
-DEFAULT_USER_AGENT = "databeets-bouncer/0.1"
+DEFAULT_USER_AGENT = "databeets-bouncer/0.1.2"
 
 
 def default_token_file() -> Path:
@@ -422,6 +424,7 @@ class PendingOAuthFlow:
     issuer: str | None = None
     expected_issuer: str | None = None
     require_iss_param: bool = False
+    revocation_endpoint: str | None = None
 
     def __repr__(self) -> str:
         return (
@@ -456,6 +459,14 @@ def _opt_finite_float(value: Any, field_name: str) -> float | None:
     return num
 
 
+def _opt_nonneg_int(value: Any, field_name: str, default: int = 0) -> int:
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise OAuthStoreError(f"invalid integer field {field_name!r} in stored token record")
+    return value
+
+
 @dataclass(frozen=True)
 class OAuthTokenRecord:
     """Stored OAuth 2.1 (or static bearer/API-key) credential bundle for a provider."""
@@ -476,6 +487,8 @@ class OAuthTokenRecord:
     updated_at: float | None = None
     auth_header: str = "Authorization"
     auth_scheme: str = "Bearer"
+    revocation_endpoint: str | None = None
+    generation: int = 0
 
     def __repr__(self) -> str:
         return (
@@ -491,7 +504,9 @@ class OAuthTokenRecord:
             f"scope={self.scope!r}, "
             f"issuer={self.issuer!r}, "
             f"client_id={self.client_id!r}, "
-            f"resource={self.resource!r}"
+            f"resource={self.resource!r}, "
+            f"revocation_endpoint={self.revocation_endpoint!r}, "
+            f"generation={self.generation!r}"
             ")"
         )
 
@@ -520,6 +535,8 @@ class OAuthTokenRecord:
             "updated_at": self.updated_at,
             "auth_header": self.auth_header,
             "auth_scheme": self.auth_scheme,
+            "revocation_endpoint": self.revocation_endpoint,
+            "generation": self.generation,
         }
 
     @classmethod
@@ -548,6 +565,8 @@ class OAuthTokenRecord:
             updated_at=_opt_finite_float(data.get("updated_at"), "updated_at"),
             auth_header=_opt_str(data.get("auth_header")) or "Authorization",
             auth_scheme=auth_scheme,
+            revocation_endpoint=_opt_str(data.get("revocation_endpoint")),
+            generation=_opt_nonneg_int(data.get("generation"), "generation", default=0),
         )
 
     def safe_status_dict(self, now: float | None = None) -> dict[str, Any]:
@@ -571,6 +590,8 @@ class OAuthTokenRecord:
             "scope": self.scope,
             "issuer": self.issuer,
             "token_endpoint": self.token_endpoint,
+            "revocation_endpoint": self.revocation_endpoint,
+            "generation": self.generation,
             "client_id": self.client_id,
             "token_endpoint_auth_method": self.token_endpoint_auth_method,
             "resource": self.resource,
@@ -599,9 +620,25 @@ class OAuthTokenStore(Protocol):
 
 
 def _validate_keychain_identifier(value: str, label: str) -> str:
+    if label == "service":
+        try:
+            validate_keychain_service(value)
+        except ValueError as exc:
+            raise OAuthStoreError(str(exc)) from None
     if not isinstance(value, str) or not value or _KEYCHAIN_SAFE_RE.fullmatch(value) is None:
         raise OAuthStoreError(f"invalid Keychain {label}: must match [A-Za-z0-9._:-]+")
+    if len(value) > 128:
+        raise OAuthStoreError(f"invalid Keychain {label}: length exceeds 128 characters")
     return value
+
+
+_KEYCHAIN_GC_LOCK = threading.Lock()
+# Maps (service, keychain_path, safe_account) -> set of (version_tag_or_v1, chunk_account_name).
+_KEYCHAIN_TRACKED_CHUNKS: dict[tuple[str, str | None, str], set[tuple[str, str]]] = {}
+# Maps (service, keychain_path, safe_account) -> set of currently in-flight version tags.
+_KEYCHAIN_IN_FLIGHT_VERS: dict[tuple[str, str | None, str], set[str]] = {}
+_KEYCHAIN_DUMP_ATTR_RE = re.compile(r'^\s*"(acct|svce)"<blob>="([^"]*)"\s*$')
+_KEYCHAIN_DUMP_CLASS_RE = re.compile(r'^\s*class:\s*"([^"]*)"\s*$')
 
 
 @dataclass(frozen=True)
@@ -835,10 +872,185 @@ class MacOSKeychainStore:
             f"failed to delete token from macOS Keychain (exit {proc.returncode}){suffix}"
         )
 
-    def _delete_accounts_best_effort(self, accounts: Iterable[str]) -> None:
+    def _gc_key(self, safe_account: str) -> tuple[str, str | None, str]:
+        return (self.service, self._keychain, safe_account)
+
+    def _record_tracked_chunks(
+        self,
+        safe_account: str,
+        ver_tag: str,
+        chunk_accounts: Iterable[str],
+    ) -> None:
+        key = self._gc_key(safe_account)
+        with _KEYCHAIN_GC_LOCK:
+            bucket = _KEYCHAIN_TRACKED_CHUNKS.setdefault(key, set())
+            for acct in chunk_accounts:
+                bucket.add((ver_tag, acct))
+
+    def _record_manifest_chunks(
+        self,
+        safe_account: str,
+        manifest: _ChunkManifest | None,
+    ) -> None:
+        if manifest is None:
+            return
+        ver_tag = manifest.ver_tag if (manifest.version == "v2" and manifest.ver_tag) else "v1"
+        self._record_tracked_chunks(
+            safe_account,
+            ver_tag,
+            self._manifest_chunk_accounts(safe_account, manifest),
+        )
+
+    def _dump_keychain_chunk_accounts(self, safe_account: str) -> list[str]:
+        """Discover orphaned chunk accounts via `security dump-keychain` (real macOS Keychain only)."""
+        if self._runner is not None:
+            return []
+        argv = [self.security_bin, "dump-keychain"]
+        if self._keychain is not None:
+            argv.append(self._keychain)
+        try:
+            proc = self._run_security(argv)
+        except OAuthStoreError:
+            return []
+        if proc.returncode != 0 or not proc.stdout:
+            return []
+
+        v2_prefix = f"{safe_account}#v"
+        v1_prefix = f"{safe_account}#chunk"
+        found: list[str] = []
+        seen: set[str] = set()
+
+        cur_class: str | None = None
+        cur_svce: str | None = None
+        cur_acct: str | None = None
+
+        def _flush() -> None:
+            if (
+                cur_class == "genp"
+                and cur_svce == self.service
+                and cur_acct is not None
+                and (cur_acct.startswith(v2_prefix) or cur_acct.startswith(v1_prefix))
+                and cur_acct not in seen
+            ):
+                seen.add(cur_acct)
+                found.append(cur_acct)
+
+        for line in proc.stdout.splitlines():
+            if line.startswith("keychain:"):
+                _flush()
+                cur_class = None
+                cur_svce = None
+                cur_acct = None
+                continue
+            cm = _KEYCHAIN_DUMP_CLASS_RE.match(line)
+            if cm is not None:
+                cur_class = cm.group(1)
+                continue
+            am = _KEYCHAIN_DUMP_ATTR_RE.match(line)
+            if am is not None:
+                if am.group(1) == "svce":
+                    cur_svce = am.group(2)
+                elif am.group(1) == "acct":
+                    cur_acct = am.group(2)
+        _flush()
+        return found
+
+    @staticmethod
+    def _extract_chunk_ver(safe_account: str, chunk_acct: str) -> str | None:
+        v2_prefix = f"{safe_account}#v"
+        if chunk_acct.startswith(v2_prefix):
+            rest = chunk_acct[len(v2_prefix) :]
+            ver_part, sep, _ = rest.partition("#c")
+            if sep and _KEYCHAIN_VER_RE.fullmatch(ver_part):
+                return ver_part
+        if chunk_acct.startswith(f"{safe_account}#chunk"):
+            return "v1"
+        return None
+
+    def _delete_accounts_best_effort(self, accounts: Iterable[str]) -> set[str]:
+        """Delete each account best-effort and return the set that succeeded or was already absent."""
+        cleared: set[str] = set()
         for acct in accounts:
-            with contextlib.suppress(OAuthStoreError):
+            try:
                 self._delete_item_raw(acct)
+                cleared.add(acct)
+            except OAuthStoreError:
+                pass
+        return cleared
+
+    def _gc_stale_chunks(
+        self,
+        safe_account: str,
+        *,
+        active_manifest: _ChunkManifest | None,
+        old_manifest: _ChunkManifest | None,
+        active_ver_fallback: str | None = None,
+        run_real_scan: bool = False,
+    ) -> None:
+        """Delete all known/old/orphaned chunk items not referenced by the active manifest or in-flight writes."""
+        key = self._gc_key(safe_account)
+        active_accounts: set[str] = set(self._manifest_chunk_accounts(safe_account, active_manifest))
+        active_ver: str | None = None
+        if active_manifest is not None:
+            active_ver = (
+                active_manifest.ver_tag
+                if (active_manifest.version == "v2" and active_manifest.ver_tag)
+                else "v1"
+            )
+        elif active_ver_fallback is not None:
+            active_ver = active_ver_fallback
+
+        with _KEYCHAIN_GC_LOCK:
+            in_flight = set(_KEYCHAIN_IN_FLIGHT_VERS.get(key, ()))
+            tracked = list(_KEYCHAIN_TRACKED_CHUNKS.get(key, ()))
+
+        candidates: list[str] = []
+        seen: set[str] = set()
+
+        def _add_candidate(acct: str, ver: str | None) -> None:
+            if acct in seen or acct in active_accounts:
+                return
+            if ver is not None and (ver == active_ver or ver in in_flight):
+                return
+            seen.add(acct)
+            candidates.append(acct)
+
+        for acct in self._manifest_chunk_accounts(safe_account, old_manifest):
+            _add_candidate(acct, self._extract_chunk_ver(safe_account, acct))
+
+        for ver, acct in tracked:
+            _add_candidate(acct, ver)
+
+        if run_real_scan and self._runner is None:
+            for acct in self._dump_keychain_chunk_accounts(safe_account):
+                _add_candidate(acct, self._extract_chunk_ver(safe_account, acct))
+
+        if not candidates:
+            return
+
+        cleared = self._delete_accounts_best_effort(candidates)
+        if cleared:
+            with _KEYCHAIN_GC_LOCK:
+                bucket = _KEYCHAIN_TRACKED_CHUNKS.get(key)
+                if bucket is not None:
+                    bucket.difference_update(
+                        {(ver, acct) for (ver, acct) in list(bucket) if acct in cleared}
+                    )
+                    if not bucket:
+                        _KEYCHAIN_TRACKED_CHUNKS.pop(key, None)
+
+    def _read_current_manifest_strict(self, safe_account: str) -> tuple[bool, _ChunkManifest | None]:
+        """Re-read the manifest, distinguishing lookup failure `(False, None)` from success `(True, manifest)`."""
+        try:
+            raw = self._find_item_raw(safe_account)
+        except OAuthStoreError:
+            return False, None
+        if raw is None or not raw.startswith("chunked:"):
+            return True, None
+        try:
+            return True, _parse_chunk_manifest(raw)
+        except OAuthStoreError:
+            return True, None
 
     def _write_b64_payload(
         self,
@@ -850,9 +1062,11 @@ class MacOSKeychainStore:
         secrets_to_redact: Iterable[str | None],
     ) -> None:
         all_b64_blobs = (b64_payload, f"{single_prefix}{b64_payload}")
+        key = self._gc_key(safe_account)
 
         if len(b64_payload) <= _KEYCHAIN_CHUNK_SIZE:
             old_manifest = self._peek_existing_manifest(safe_account)
+            self._record_manifest_chunks(safe_account, old_manifest)
             encoded = f"{single_prefix}{b64_payload}"
             self._write_item_raw(
                 safe_account,
@@ -860,9 +1074,17 @@ class MacOSKeychainStore:
                 secrets_to_redact=secrets_to_redact,
                 extra_b64_blobs=all_b64_blobs,
             )
-            self._delete_accounts_best_effort(
-                self._manifest_chunk_accounts(safe_account, old_manifest)
-            )
+            with _KEYCHAIN_GC_LOCK:
+                has_tracked = bool(_KEYCHAIN_TRACKED_CHUNKS.get(key))
+            if old_manifest is not None or has_tracked:
+                ok, current_manifest = self._read_current_manifest_strict(safe_account)
+                self._gc_stale_chunks(
+                    safe_account,
+                    active_manifest=current_manifest if ok else None,
+                    old_manifest=old_manifest,
+                    active_ver_fallback=None,
+                    run_real_scan=(old_manifest is not None),
+                )
             return
 
         chunks = [
@@ -876,67 +1098,145 @@ class MacOSKeychainStore:
             )
 
         old_manifest = self._peek_existing_manifest(safe_account)
-        ver = secrets.token_hex(4)
-        while old_manifest is not None and old_manifest.ver_tag == ver:
+        self._record_manifest_chunks(safe_account, old_manifest)
+        with _KEYCHAIN_GC_LOCK:
+            in_flight_set = _KEYCHAIN_IN_FLIGHT_VERS.setdefault(key, set())
             ver = secrets.token_hex(4)
-        digest = hashlib.sha256(raw_bytes).hexdigest()
+            while (old_manifest is not None and old_manifest.ver_tag == ver) or ver in in_flight_set:
+                ver = secrets.token_hex(4)
+            in_flight_set.add(ver)
 
+        digest = hashlib.sha256(raw_bytes).hexdigest()
         written_chunk_accounts: list[str] = []
+        manifest_written_attempted = False
+        in_flight_cleared = False
+
+        def _clear_in_flight() -> None:
+            nonlocal in_flight_cleared
+            if in_flight_cleared:
+                return
+            in_flight_cleared = True
+            with _KEYCHAIN_GC_LOCK:
+                s = _KEYCHAIN_IN_FLIGHT_VERS.get(key)
+                if s is not None:
+                    s.discard(ver)
+                    if not s:
+                        _KEYCHAIN_IN_FLIGHT_VERS.pop(key, None)
+
         try:
-            for idx, chunk in enumerate(chunks):
-                chunk_acct = self._chunk_account_v2(safe_account, ver, idx)
+            try:
+                for idx, chunk in enumerate(chunks):
+                    chunk_acct = self._chunk_account_v2(safe_account, ver, idx)
+                    # Track before writing so even a crash (BaseException/SIGKILL) leaves a GC breadcrumb.
+                    self._record_tracked_chunks(safe_account, ver, (chunk_acct,))
+                    self._write_item_raw(
+                        chunk_acct,
+                        f"b64:{chunk}",
+                        secrets_to_redact=secrets_to_redact,
+                        extra_b64_blobs=all_b64_blobs,
+                    )
+                    written_chunk_accounts.append(chunk_acct)
+                manifest = f"{_KEYCHAIN_CHUNK_V2_PREFIX}{ver}:{new_chunk_count}:{digest}"
+                manifest_written_attempted = True
                 self._write_item_raw(
-                    chunk_acct,
-                    f"b64:{chunk}",
+                    safe_account,
+                    manifest,
                     secrets_to_redact=secrets_to_redact,
                     extra_b64_blobs=all_b64_blobs,
                 )
-                written_chunk_accounts.append(chunk_acct)
-            manifest = f"{_KEYCHAIN_CHUNK_V2_PREFIX}{ver}:{new_chunk_count}:{digest}"
-            self._write_item_raw(
-                safe_account,
-                manifest,
-                secrets_to_redact=secrets_to_redact,
-                extra_b64_blobs=all_b64_blobs,
-            )
-        except Exception:
-            self._delete_accounts_best_effort(written_chunk_accounts)
-            raise
+            except Exception:
+                _clear_in_flight()
+                should_delete_new = True
+                manifest_landed = False
+                if manifest_written_attempted:
+                    # T14: re-read the manifest BEFORE deleting newly written chunks.
+                    # If the write timed out or reported an error AFTER committing the manifest,
+                    # deleting the new chunks would corrupt the live record.
+                    ok, current_manifest = self._read_current_manifest_strict(safe_account)
+                    if not ok:
+                        # Cannot verify whether the manifest landed; leave chunks for future GC.
+                        should_delete_new = False
+                    elif (
+                        current_manifest is not None
+                        and current_manifest.version == "v2"
+                        and current_manifest.ver_tag == ver
+                    ):
+                        should_delete_new = False
+                        manifest_landed = True
+                if should_delete_new:
+                    cleared = self._delete_accounts_best_effort(written_chunk_accounts)
+                    if cleared:
+                        with _KEYCHAIN_GC_LOCK:
+                            bucket = _KEYCHAIN_TRACKED_CHUNKS.get(key)
+                            if bucket is not None:
+                                bucket.difference_update(
+                                    {(v, a) for (v, a) in list(bucket) if a in cleared}
+                                )
+                                if not bucket:
+                                    _KEYCHAIN_TRACKED_CHUNKS.pop(key, None)
+                elif manifest_landed:
+                    self._gc_stale_chunks(
+                        safe_account,
+                        active_manifest=current_manifest,
+                        old_manifest=old_manifest,
+                        active_ver_fallback=ver,
+                        run_real_scan=True,
+                    )
+                raise
+        finally:
+            _clear_in_flight()
 
-        self._delete_accounts_best_effort(
-            self._manifest_chunk_accounts(safe_account, old_manifest)
+        ok, current_manifest = self._read_current_manifest_strict(safe_account)
+        self._gc_stale_chunks(
+            safe_account,
+            active_manifest=current_manifest if ok else None,
+            old_manifest=old_manifest,
+            active_ver_fallback=ver,
+            run_real_scan=True,
         )
 
     def _read_reassembled_bytes(self, safe_account: str) -> tuple[bytes | None, str | None]:
-        raw = self._find_item_raw(safe_account)
-        if raw is None:
-            return None, None
-        manifest = _parse_chunk_manifest(raw)
-        if manifest is None:
-            return None, raw
-        parts: list[str] = []
-        for idx, chunk_acct in enumerate(self._manifest_chunk_accounts(safe_account, manifest)):
-            chunk = self._find_item_raw(chunk_acct)
-            if chunk is None:
+        for attempt in range(2):
+            raw = self._find_item_raw(safe_account)
+            if raw is None:
+                return None, None
+            manifest = _parse_chunk_manifest(raw)
+            if manifest is None:
+                return None, raw
+            self._record_manifest_chunks(safe_account, manifest)
+            parts: list[str] = []
+            missing_idx: int | None = None
+            for idx, chunk_acct in enumerate(self._manifest_chunk_accounts(safe_account, manifest)):
+                chunk = self._find_item_raw(chunk_acct)
+                if chunk is None:
+                    missing_idx = idx
+                    break
+                if chunk.startswith("b64:"):
+                    chunk = chunk[4:]
+                parts.append(chunk)
+            if missing_idx is not None:
+                # T14: concurrent writer may have replaced the manifest and deleted old chunks;
+                # retry once after a short pause before failing.
+                if attempt == 0:
+                    time.sleep(0.02)
+                    continue
                 raise OAuthStoreError(
-                    f"missing Keychain chunk {idx} of {manifest.count} for account {safe_account!r}"
+                    f"missing Keychain chunk {missing_idx} of {manifest.count} for account {safe_account!r}"
                 )
-            if chunk.startswith("b64:"):
-                chunk = chunk[4:]
-            parts.append(chunk)
-        try:
-            decoded_bytes = _decode_urlsafe_b64("".join(parts))
-        except (ValueError, binascii.Error) as exc:
-            raise OAuthStoreError(
-                f"failed to decode stored Keychain chunks ({type(exc).__name__})"
-            ) from None
-        if manifest.sha256 is not None:
-            actual_digest = hashlib.sha256(decoded_bytes).hexdigest()
-            if not hmac.compare_digest(actual_digest, manifest.sha256):
+            try:
+                decoded_bytes = _decode_urlsafe_b64("".join(parts))
+            except (ValueError, binascii.Error) as exc:
                 raise OAuthStoreError(
-                    f"Keychain chunk integrity check failed (SHA-256 mismatch) for account {safe_account!r}"
-                )
-        return decoded_bytes, None
+                    f"failed to decode stored Keychain chunks ({type(exc).__name__})"
+                ) from None
+            if manifest.sha256 is not None:
+                actual_digest = hashlib.sha256(decoded_bytes).hexdigest()
+                if not hmac.compare_digest(actual_digest, manifest.sha256):
+                    raise OAuthStoreError(
+                        f"Keychain chunk integrity check failed (SHA-256 mismatch) for account {safe_account!r}"
+                    )
+            return decoded_bytes, None
+        return None, None  # pragma: no cover - unreachable
 
     def load(self, account: str) -> OAuthTokenRecord | None:
         safe_account = _validate_keychain_identifier(account, "account")
@@ -981,8 +1281,12 @@ class MacOSKeychainStore:
     def delete(self, account: str) -> bool:
         safe_account = _validate_keychain_identifier(account, "account")
         old_manifest = self._peek_existing_manifest(safe_account)
-        self._delete_accounts_best_effort(
-            self._manifest_chunk_accounts(safe_account, old_manifest)
+        self._gc_stale_chunks(
+            safe_account,
+            active_manifest=None,
+            old_manifest=old_manifest,
+            active_ver_fallback=None,
+            run_real_scan=True,
         )
         return self._delete_item_raw(safe_account)
 
@@ -1045,13 +1349,17 @@ def _ensure_private_parent_dir(parent: Path) -> None:
 
 
 @contextlib.contextmanager
-def cross_process_lock(lock_path: Path | str) -> Any:
-    """Acquire an exclusive thread + cross-process flock on a `0o600` lock file.
+def cross_process_lock(lock_path: Path | str, *, timeout_s: float = 15.0) -> Any:
+    """Acquire a bounded-deadline thread + cross-process flock on a `0o600` lock file (T13).
 
     Creates missing parent directories with `0o700` without modifying permissions on
-    any pre-existing parent directory. Coordinates offline CLI refreshes and running
-    server refreshes even when credentials are stored in macOS Keychain.
+    any pre-existing parent directory. Polls `fcntl.flock(fd, LOCK_EX | LOCK_NB)`
+    until `timeout_s` elapses, raising `TimeoutError` rather than hanging forever.
     """
+    if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or not math.isfinite(timeout_s) or timeout_s <= 0:
+        raise ValueError("timeout_s must be a positive finite number")
+    deadline = time.monotonic() + float(timeout_s)
+
     path = Path(lock_path).expanduser()
     lock_key = os.path.abspath(str(path))
     with _CROSS_PROCESS_LOCKS_GUARD:
@@ -1060,7 +1368,11 @@ def cross_process_lock(lock_path: Path | str) -> Any:
             tlock = threading.Lock()
             _CROSS_PROCESS_LOCKS[lock_key] = tlock
 
-    with tlock:
+    acquired_tlock = tlock.acquire(timeout=max(0.0, deadline - time.monotonic()))
+    if not acquired_tlock:
+        raise TimeoutError(f"timed out after {timeout_s:.2f}s waiting for lock {path}")
+
+    try:
         try:
             _ensure_private_parent_dir(path.parent)
         except OSError as exc:
@@ -1070,11 +1382,40 @@ def cross_process_lock(lock_path: Path | str) -> Any:
 
         fd: int | None = None
         try:
-            fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+            open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(path, open_flags, 0o600)
             with contextlib.suppress(OSError):
                 os.fchmod(fd, 0o600)
             if fcntl is not None:
-                fcntl.flock(fd, fcntl.LOCK_EX)
+                poll_interval = 0.01
+                while True:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise TimeoutError(
+                                f"timed out after {timeout_s:.2f}s waiting for cross-process lock {path}"
+                            ) from None
+                        time.sleep(min(poll_interval, remaining))
+                        poll_interval = min(0.05, poll_interval * 1.5)
+                    except OSError as exc:
+                        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                raise TimeoutError(
+                                    f"timed out after {timeout_s:.2f}s waiting for cross-process lock {path}"
+                                ) from None
+                            time.sleep(min(poll_interval, remaining))
+                            poll_interval = min(0.05, poll_interval * 1.5)
+                        else:
+                            raise
+        except TimeoutError:
+            if fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+            raise
         except OSError as exc:
             if fd is not None:
                 with contextlib.suppress(OSError):
@@ -1091,6 +1432,8 @@ def cross_process_lock(lock_path: Path | str) -> Any:
                     fcntl.flock(fd, fcntl.LOCK_UN)
             with contextlib.suppress(OSError):
                 os.close(fd)
+    finally:
+        tlock.release()
 
 
 def _validate_account_name(account: str) -> str:
@@ -1321,6 +1664,10 @@ def build_token_store(
     platform: str | None = None,
 ) -> OAuthTokenStore:
     """Construct the requested token store (`auto`, `keychain`, or `file`)."""
+    try:
+        validate_keychain_service(keychain_service)
+    except ValueError as exc:
+        raise OAuthStoreError(str(exc)) from None
     active_platform = (sys.platform if platform is None else platform).lower()
     resolved_file = Path(token_file).expanduser() if token_file is not None else default_token_file()
     if mode == "file":
@@ -1382,6 +1729,109 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     http_error_308 = _reject_redirect
 
 
+class _DeadlineSocket:
+    """Socket wrapper enforcing a monotonic wall-clock deadline across connect/headers/body (T15)."""
+
+    __slots__ = ("_sock", "_deadline")
+
+    def __init__(self, sock: socket.socket, deadline: float) -> None:
+        self._sock = sock
+        self._deadline = deadline
+
+    def _apply_deadline(self) -> float:
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("OAuth HTTP request exceeded total wall-clock deadline.")
+        self._sock.settimeout(max(0.001, remaining))
+        return remaining
+
+    def recv(self, bufsize: int, flags: int = 0) -> bytes:
+        self._apply_deadline()
+        if flags == 0:
+            return self._sock.recv(bufsize)
+        return self._sock.recv(bufsize, flags)
+
+    def recv_into(self, buffer: Any, nbytes: int | None = None, flags: int = 0) -> int:
+        self._apply_deadline()
+        if nbytes is None and flags == 0:
+            return self._sock.recv_into(buffer)
+        if flags == 0:
+            return self._sock.recv_into(buffer, nbytes)
+        return self._sock.recv_into(buffer, 0 if nbytes is None else nbytes, flags)
+
+    def send(self, data: Any, flags: int = 0) -> int:
+        self._apply_deadline()
+        if flags == 0:
+            return self._sock.send(data)
+        return self._sock.send(data, flags)
+
+    def sendall(self, data: Any, flags: int = 0) -> None:
+        view = memoryview(data).cast("B")
+        total = len(view)
+        sent = 0
+        while sent < total:
+            self._apply_deadline()
+            n = self._sock.send(view[sent:]) if flags == 0 else self._sock.send(view[sent:], flags)
+            if n <= 0:
+                raise OSError("Socket connection broken during sendall")
+            sent += n
+
+    def makefile(
+        self,
+        mode: str = "r",
+        buffering: int | None = None,
+        *,
+        encoding: str | None = None,
+        errors: str | None = None,
+        newline: str | None = None,
+    ) -> Any:
+        if not set(mode) <= {"r", "w", "b"}:
+            raise ValueError(f"invalid mode {mode!r} (only r, w, b allowed)")
+        writing = "w" in mode
+        reading = "r" in mode or not writing
+        binary = "b" in mode
+        rawmode = ("r" if reading else "") + ("w" if writing else "")
+        raw = socket.SocketIO(self, rawmode)
+        self._sock._io_refs += 1  # type: ignore[attr-defined]
+        if buffering is None or buffering < 0:
+            buffering = io.DEFAULT_BUFFER_SIZE
+        if buffering == 0:
+            if not binary:
+                raise ValueError("unbuffered streams must be binary")
+            return raw
+        if reading and writing:
+            buf: Any = io.BufferedRWPair(raw, raw, buffering)
+        elif reading:
+            buf = io.BufferedReader(raw, buffering)
+        else:
+            buf = io.BufferedWriter(raw, buffering)
+        if binary:
+            return buf
+        encoding = io.text_encoding(encoding)
+        text = io.TextIOWrapper(buf, encoding, errors, newline)
+        text.mode = mode
+        return text
+
+    def settimeout(self, value: float | None) -> None:
+        if value is None:
+            self._sock.settimeout(None)
+            return
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            self._sock.settimeout(0.001)
+        else:
+            self._sock.settimeout(max(0.001, min(float(value), remaining)))
+
+    def close(self) -> None:
+        self._sock.close()
+
+    def _decref_socketios(self) -> None:
+        self._sock._decref_socketios()  # type: ignore[attr-defined]
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._sock, name)
+
+
 def _connect_pinned_ip(
     ip: str,
     port: int,
@@ -1406,7 +1856,7 @@ def _connect_pinned_ip(
 
 
 class _PinnedHTTPConnection(http.client.HTTPConnection):
-    """HTTPConnection that connects directly to pre-validated IP(s) without re-resolving DNS."""
+    """HTTPConnection connecting to pre-validated IP(s) with total wall-clock deadline (T15)."""
 
     def __init__(
         self,
@@ -1414,34 +1864,51 @@ class _PinnedHTTPConnection(http.client.HTTPConnection):
         port: int | None = None,
         *,
         pinned_ips: Sequence[str] = (),
+        deadline: float | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(host, port=port, **kwargs)
         self._pinned_ips = tuple(pinned_ips)
+        self._deadline = deadline
 
     def connect(self) -> None:
         last_exc: OSError | None = None
+        raw_sock: socket.socket | None = None
         for ip in self._pinned_ips:
+            if self._deadline is not None:
+                remaining = self._deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("OAuth HTTP request exceeded total wall-clock deadline.")
+                conn_timeout: Any = max(0.001, remaining)
+            else:
+                conn_timeout = self.timeout
             try:
-                self.sock = _connect_pinned_ip(ip, self.port, self.timeout, self.source_address)
+                raw_sock = _connect_pinned_ip(ip, self.port, conn_timeout, self.source_address)
                 break
             except OSError as exc:
                 last_exc = exc
-        else:
+                if self._deadline is not None and time.monotonic() >= self._deadline:
+                    raise TimeoutError(
+                        "OAuth HTTP request exceeded total wall-clock deadline."
+                    ) from exc
+        if raw_sock is None:
             if last_exc is not None:
                 raise last_exc
             raise OSError(f"No validated IP addresses available for {self.host!r}")
         try:
-            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         except OSError as exc:
             if exc.errno != errno.ENOPROTOOPT:
+                with contextlib.suppress(OSError):
+                    raw_sock.close()
                 raise
+        self.sock = _DeadlineSocket(raw_sock, self._deadline) if self._deadline is not None else raw_sock
         if self._tunnel_host:
             self._tunnel()
 
 
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):
-    """HTTPSConnection that connects directly to pre-validated IP(s) while keeping TLS SNI host."""
+    """HTTPSConnection connecting to pre-validated IP(s) with TLS SNI and total deadline (T15)."""
 
     def __init__(
         self,
@@ -1449,48 +1916,89 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
         port: int | None = None,
         *,
         pinned_ips: Sequence[str] = (),
+        deadline: float | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(host, port=port, **kwargs)
         self._pinned_ips = tuple(pinned_ips)
+        self._deadline = deadline
 
     def connect(self) -> None:
         last_exc: OSError | None = None
+        raw_sock: socket.socket | None = None
         for ip in self._pinned_ips:
+            if self._deadline is not None:
+                remaining = self._deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("OAuth HTTP request exceeded total wall-clock deadline.")
+                conn_timeout: Any = max(0.001, remaining)
+            else:
+                conn_timeout = self.timeout
             try:
-                self.sock = _connect_pinned_ip(ip, self.port, self.timeout, self.source_address)
+                raw_sock = _connect_pinned_ip(ip, self.port, conn_timeout, self.source_address)
                 break
             except OSError as exc:
                 last_exc = exc
-        else:
+                if self._deadline is not None and time.monotonic() >= self._deadline:
+                    raise TimeoutError(
+                        "OAuth HTTP request exceeded total wall-clock deadline."
+                    ) from exc
+        if raw_sock is None:
             if last_exc is not None:
                 raise last_exc
             raise OSError(f"No validated IP addresses available for {self.host!r}")
         try:
-            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         except OSError as exc:
             if exc.errno != errno.ENOPROTOOPT:
+                with contextlib.suppress(OSError):
+                    raw_sock.close()
                 raise
         if self._tunnel_host:
+            self.sock = (
+                _DeadlineSocket(raw_sock, self._deadline) if self._deadline is not None else raw_sock
+            )
             self._tunnel()
             server_hostname = self._tunnel_host
         else:
             server_hostname = self.host
         try:
-            self.sock = self._context.wrap_socket(self.sock, server_hostname=server_hostname)
+            if self._deadline is not None:
+                remaining = self._deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("OAuth HTTP request exceeded total wall-clock deadline.")
+                raw_sock.settimeout(max(0.001, remaining))
+            tls_sock = self._context.wrap_socket(raw_sock, server_hostname=server_hostname)
         except BaseException:
             with contextlib.suppress(OSError):
-                self.sock.close()
+                raw_sock.close()
             raise
+        if self._deadline is not None and time.monotonic() >= self._deadline:
+            with contextlib.suppress(OSError):
+                tls_sock.close()
+            raise TimeoutError("OAuth HTTP request exceeded total wall-clock deadline.")
+        self.sock = _DeadlineSocket(tls_sock, self._deadline) if self._deadline is not None else tls_sock
 
 
 class _PinnedHTTPHandler(urllib.request.HTTPHandler):
-    def __init__(self, pinned_ips: Sequence[str], debuglevel: int = 0) -> None:
+    def __init__(
+        self,
+        pinned_ips: Sequence[str],
+        *,
+        deadline: float | None = None,
+        debuglevel: int = 0,
+    ) -> None:
         super().__init__(debuglevel=debuglevel)
         self._pinned_ips = tuple(pinned_ips)
+        self._deadline = deadline
 
     def http_open(self, req: urllib.request.Request) -> Any:
-        return self.do_open(_PinnedHTTPConnection, req, pinned_ips=self._pinned_ips)
+        return self.do_open(
+            _PinnedHTTPConnection,
+            req,
+            pinned_ips=self._pinned_ips,
+            deadline=self._deadline,
+        )
 
 
 class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
@@ -1498,10 +2006,13 @@ class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
         self,
         pinned_ips: Sequence[str],
         context: ssl.SSLContext | None = None,
+        *,
+        deadline: float | None = None,
         debuglevel: int = 0,
     ) -> None:
         super().__init__(debuglevel=debuglevel, context=context)
         self._pinned_ips = tuple(pinned_ips)
+        self._deadline = deadline
 
     def https_open(self, req: urllib.request.Request) -> Any:
         return self.do_open(
@@ -1509,7 +2020,53 @@ class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
             req,
             context=self._context,
             pinned_ips=self._pinned_ips,
+            deadline=self._deadline,
         )
+
+
+def _url_origin(url: str | None) -> tuple[str, str, int] | None:
+    """Return canonical `(scheme, host, port)` origin tuple for an http(s) URL."""
+    if not isinstance(url, str) or not url.strip():
+        return None
+    try:
+        parts = urlsplit(url.strip())
+        port = parts.port
+    except ValueError:
+        return None
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https"):
+        return None
+    hostname = (parts.hostname or "").lower().rstrip(".")
+    if not hostname:
+        return None
+    effective_port = port if port is not None else (443 if scheme == "https" else 80)
+    return (scheme, hostname, effective_port)
+
+
+def _same_origin(url_a: str | None, url_b: str | None) -> bool:
+    orig_a = _url_origin(url_a)
+    orig_b = _url_origin(url_b)
+    return orig_a is not None and orig_b is not None and orig_a == orig_b
+
+
+def _validate_revocation_endpoint_origin(
+    revocation_endpoint: str | None,
+    *,
+    token_endpoint: str | None,
+    issuer: str | None,
+    allow_loopback: bool,
+) -> str | None:
+    """Validate revocation_endpoint URL and require exact `(scheme, host, port)` match with token_endpoint or issuer (T6)."""
+    cleaned = _opt_str(revocation_endpoint)
+    if not cleaned:
+        return None
+    try:
+        validated = validate_discovered_url(cleaned, allow_loopback=allow_loopback)
+    except ValueError:
+        return None
+    if _same_origin(validated, token_endpoint) or _same_origin(validated, issuer):
+        return validated
+    return None
 
 
 def _validate_oauth_endpoint_url(
@@ -1543,7 +2100,15 @@ def _urlopen(
     ssl_context: ssl.SSLContext | None,
     allow_private: bool = False,
     allow_loopback: bool = False,
+    deadline: float | None = None,
 ) -> Any:
+    effective_deadline = (
+        deadline if deadline is not None else (time.monotonic() + max(0.001, float(timeout)))
+    )
+    remaining = effective_deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("OAuth HTTP request exceeded total wall-clock deadline.")
+
     url = req.full_url
     try:
         if allow_private:
@@ -1559,14 +2124,18 @@ def _urlopen(
     except ValueError as exc:
         raise OAuthError(str(exc)) from None
 
+    remaining = effective_deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("OAuth HTTP request exceeded total wall-clock deadline.")
+
     ctx = ssl_context if ssl_context is not None else default_ssl_context()
     opener = urllib.request.build_opener(
         urllib.request.ProxyHandler({}),
-        _PinnedHTTPHandler(validated_ips),
-        _PinnedHTTPSHandler(validated_ips, context=ctx),
+        _PinnedHTTPHandler(validated_ips, deadline=effective_deadline),
+        _PinnedHTTPSHandler(validated_ips, context=ctx, deadline=effective_deadline),
         _NoRedirectHandler(),
     )
-    return opener.open(req, timeout=timeout)
+    return opener.open(req, timeout=max(0.001, remaining))
 
 
 def _probe_mcp_www_authenticate(
@@ -1596,7 +2165,7 @@ def _probe_mcp_www_authenticate(
             "params": {
                 "protocolVersion": "2025-03-26",
                 "capabilities": {},
-                "clientInfo": {"name": "databeets-bouncer", "version": "0.1.0"},
+                "clientInfo": {"name": "databeets-bouncer", "version": "0.1.2"},
             },
         }
     ).encode("utf-8")
@@ -1805,6 +2374,13 @@ def _parse_server_metadata(
     if rev_ep is not None:
         rev_ep = _validate_oauth_endpoint_url(
             rev_ep, "revocation_endpoint", resolve_dns=True, allow_loopback=allow_loopback
+        )
+        # T6: only accept revocation_endpoint sharing exact (scheme, host, port) with token_endpoint or issuer.
+        rev_ep = _validate_revocation_endpoint_origin(
+            rev_ep,
+            token_endpoint=token_ep,
+            issuer=meta_issuer,
+            allow_loopback=allow_loopback,
         )
 
     return OAuthServerMetadata(
@@ -2473,6 +3049,7 @@ def exchange_code(
     auth_method: str = "none",
     resource: str | None = None,
     issuer: str | None = None,
+    revocation_endpoint: str | None = None,
     scope: str | None = None,
     auth_header: str = "Authorization",
     auth_scheme: str = "Bearer",
@@ -2483,6 +3060,13 @@ def exchange_code(
     """Exchange an authorization code + PKCE verifier for an `OAuthTokenRecord`."""
     canonical_mcp_url = normalize_mcp_url(mcp_url)
     effective_resource = _opt_str(resource) or canonical_mcp_url
+    allow_loopback = _is_loopback_url(canonical_mcp_url)
+    validated_rev_ep = _validate_revocation_endpoint_origin(
+        revocation_endpoint,
+        token_endpoint=token_endpoint,
+        issuer=issuer,
+        allow_loopback=allow_loopback,
+    )
     token_params: dict[str, str] = {
         "grant_type": "authorization_code",
         "code": code,
@@ -2500,7 +3084,7 @@ def exchange_code(
         is_refresh=False,
         timeout=timeout,
         ssl_context=ssl_context,
-        allow_loopback=_is_loopback_url(canonical_mcp_url),
+        allow_loopback=allow_loopback,
         extra_secrets=(code, code_verifier),
     )
 
@@ -2527,6 +3111,8 @@ def exchange_code(
         updated_at=now,
         auth_header=auth_header,
         auth_scheme=auth_scheme,
+        revocation_endpoint=validated_rev_ep,
+        generation=0,
     )
 
 
@@ -2591,6 +3177,12 @@ def start_oauth_flow(
         scope=scope,
     )
 
+    validated_rev_ep = _validate_revocation_endpoint_origin(
+        discovery.server.revocation_endpoint,
+        token_endpoint=discovery.server.token_endpoint,
+        issuer=discovery.server.issuer,
+        allow_loopback=_is_loopback_url(discovery.mcp_url),
+    )
     now = clock()
     pending = PendingOAuthFlow(
         state=flow_state,
@@ -2612,6 +3204,7 @@ def start_oauth_flow(
         issuer=discovery.server.issuer,
         expected_issuer=discovery.server.issuer,
         require_iss_param=discovery.server.authorization_response_iss_parameter_supported,
+        revocation_endpoint=validated_rev_ep,
     )
     return authorize_url, pending
 
@@ -2657,6 +3250,7 @@ def complete_oauth_flow(
         auth_method=flow.token_endpoint_auth_method,
         resource=flow.resource,
         issuer=expected_iss,
+        revocation_endpoint=flow.revocation_endpoint,
         scope=flow.scope,
         auth_header=flow.auth_header,
         auth_scheme=flow.auth_scheme,
@@ -2744,6 +3338,8 @@ def refresh_token_ex(
         scope=_opt_str(token_payload.get("scope")) or record.scope,
         resource=effective_resource,
         token_endpoint_auth_method=auth_method,
+        revocation_endpoint=record.revocation_endpoint,
+        generation=record.generation + 1,
         obtained_at=record.obtained_at if record.obtained_at is not None else now,
         updated_at=now,
     )
@@ -2795,6 +3391,175 @@ def refresh_token(
     if save_error is not None:
         raise OAuthStoreSaveError(save_error, record=updated)
     return updated
+
+
+def revoke_oauth_token(
+    record: OAuthTokenRecord,
+    *,
+    total_timeout_s: float = 5.0,
+    ssl_context: ssl.SSLContext | None = None,
+    revocation_endpoint: str | None = None,
+) -> dict[str, Any]:
+    """Send RFC 7009 token revocation POSTs (refresh_token then access_token) under ONE wall-clock deadline (T6, T15).
+
+    Validates that the revocation endpoint passes `validate_discovered_url`, shares exact
+    `(scheme, host, port)` origin with `record.token_endpoint` or `record.issuer`, connects
+    only to pinned validated IPs, disables redirects, and bounds all network I/O by `total_timeout_s`.
+    """
+    if (
+        isinstance(total_timeout_s, bool)
+        or not isinstance(total_timeout_s, (int, float))
+        or not math.isfinite(total_timeout_s)
+        or total_timeout_s <= 0
+    ):
+        return {
+            "attempted": False,
+            "revoked": False,
+            "revoked_tokens": [],
+            "endpoint": None,
+            "errors": ["total_timeout_s must be a positive finite number"],
+            "timed_out": False,
+            "reason": "invalid_timeout",
+        }
+
+    deadline = time.monotonic() + float(total_timeout_s)
+    raw_rev_ep = _opt_str(revocation_endpoint) or _opt_str(record.revocation_endpoint)
+    if not raw_rev_ep:
+        return {
+            "attempted": False,
+            "revoked": False,
+            "revoked_tokens": [],
+            "endpoint": None,
+            "errors": [],
+            "timed_out": False,
+            "reason": "no_revocation_endpoint",
+        }
+
+    allow_loopback = _is_loopback_url(record.mcp_url)
+    try:
+        validated_url = validate_discovered_url(raw_rev_ep, allow_loopback=allow_loopback)
+    except ValueError as exc:
+        return {
+            "attempted": False,
+            "revoked": False,
+            "revoked_tokens": [],
+            "endpoint": None,
+            "errors": [sanitize_secret_text(str(exc))],
+            "timed_out": False,
+            "reason": "invalid_endpoint",
+        }
+
+    if not (_same_origin(validated_url, record.token_endpoint) or _same_origin(validated_url, record.issuer)):
+        return {
+            "attempted": False,
+            "revoked": False,
+            "revoked_tokens": [],
+            "endpoint": validated_url,
+            "errors": ["revocation_endpoint origin does not match token_endpoint or issuer"],
+            "timed_out": False,
+            "reason": "origin_mismatch",
+        }
+
+    tokens_to_revoke: list[tuple[str, str]] = []
+    if record.refresh_token:
+        tokens_to_revoke.append((record.refresh_token, "refresh_token"))
+    if record.access_token:
+        tokens_to_revoke.append((record.access_token, "access_token"))
+    if not tokens_to_revoke:
+        return {
+            "attempted": False,
+            "revoked": False,
+            "revoked_tokens": [],
+            "endpoint": validated_url,
+            "errors": [],
+            "timed_out": False,
+            "reason": "no_tokens",
+        }
+
+    auth_method = record.token_endpoint_auth_method or (
+        "client_secret_post" if record.client_secret is not None else "none"
+    )
+    secrets_to_redact = (record.refresh_token, record.access_token, record.client_secret)
+    revoked_tokens: list[str] = []
+    errors: list[str] = []
+    timed_out = False
+
+    for tok, hint in tokens_to_revoke:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            timed_out = True
+            errors.append(f"{hint}: revocation deadline exceeded")
+            break
+
+        form_params: dict[str, str] = {"token": tok, "token_type_hint": hint}
+        req_headers = {
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Accept": "application/json",
+            "User-Agent": DEFAULT_USER_AGENT,
+        }
+        if (
+            auth_method == "client_secret_basic"
+            and record.client_id is not None
+            and record.client_secret is not None
+        ):
+            creds_str = f"{quote(record.client_id, safe='')}:{quote(record.client_secret, safe='')}"
+            req_headers["Authorization"] = "Basic " + base64.b64encode(
+                creds_str.encode("ascii")
+            ).decode("ascii")
+        elif auth_method == "client_secret_post":
+            if record.client_id:
+                form_params["client_id"] = record.client_id
+            if record.client_secret is not None:
+                form_params["client_secret"] = record.client_secret
+        else:
+            if record.client_id:
+                form_params["client_id"] = record.client_id
+
+        req = urllib.request.Request(
+            validated_url,
+            data=urlencode(form_params).encode("ascii"),
+            headers=req_headers,
+            method="POST",
+        )
+        try:
+            with _urlopen(
+                req,
+                timeout=remaining,
+                deadline=deadline,
+                ssl_context=ssl_context,
+                allow_loopback=allow_loopback,
+            ) as resp:
+                status = getattr(resp, "status", 200)
+                with contextlib.suppress(OSError):
+                    resp.read(4096)
+                if 200 <= status < 300:
+                    revoked_tokens.append(hint)
+                else:
+                    errors.append(f"{hint}: HTTP {status}")
+        except urllib.error.HTTPError as exc:
+            with contextlib.suppress(Exception):
+                exc.close()
+            errors.append(f"{hint}: HTTP {exc.code}")
+        except TimeoutError as exc:
+            timed_out = True
+            safe_err = sanitize_secret_text(str(exc), secrets_to_redact=secrets_to_redact)
+            errors.append(f"{hint}: timeout ({safe_err})")
+            break
+        except (OAuthError, urllib.error.URLError, OSError) as exc:
+            safe_err = sanitize_secret_text(str(exc), secrets_to_redact=secrets_to_redact)
+            errors.append(f"{hint}: {type(exc).__name__} ({safe_err})")
+            if time.monotonic() >= deadline:
+                timed_out = True
+                break
+
+    return {
+        "attempted": True,
+        "revoked": bool(revoked_tokens),
+        "revoked_tokens": revoked_tokens,
+        "endpoint": validated_url,
+        "errors": errors,
+        "timed_out": timed_out,
+    }
 
 
 def login_provider(
@@ -2929,6 +3694,7 @@ __all__ = [
     "refresh_token",
     "refresh_token_ex",
     "register_client",
+    "revoke_oauth_token",
     "sanitize_secret_text",
     "start_oauth_flow",
 ]

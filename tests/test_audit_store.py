@@ -121,13 +121,13 @@ class AuditStoreTests(unittest.TestCase):
             daily_file = nested_audit_dir / "audit-2026-12-20.jsonl"
             self.assertEqual(stat.S_IMODE(daily_file.stat().st_mode), 0o600)
 
-            # Pre-existing audit_dir itself MUST also keep its existing permissions.
+            # Pre-existing audit_dir owned by current user MUST be tightened to 0o700 (T17).
             preexisting_audit = base / "existing_audit"
             preexisting_audit.mkdir(mode=0o755)
             os.chmod(preexisting_audit, 0o755)
             store2 = AuditStore(preexisting_audit, clock=lambda: day)
             store2.append({"seq": 2, "decision": "allow"})
-            self.assertEqual(stat.S_IMODE(preexisting_audit.stat().st_mode), 0o755)
+            self.assertEqual(stat.S_IMODE(preexisting_audit.stat().st_mode), 0o700)
             self.assertEqual(
                 stat.S_IMODE((preexisting_audit / "audit-2026-12-20.jsonl").stat().st_mode),
                 0o600,

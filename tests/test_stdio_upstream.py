@@ -366,7 +366,7 @@ class TestStdioUpstream(unittest.TestCase):
             init_req = state["initialized_request"]
             self.assertEqual(init_req["protocolVersion"], "2025-11-25")
             self.assertEqual(init_req["capabilities"], {})
-            self.assertEqual(init_req["clientInfo"], {"name": "bouncer", "version": "0.1.1"})
+            self.assertEqual(init_req["clientInfo"], {"name": "bouncer", "version": "0.1.2"})
 
             # JSON-RPC error response is returned intact (not turned into transport error).
             err_resp = client.call_tool("jsonrpc_error", {})
@@ -443,8 +443,8 @@ class TestStdioUpstream(unittest.TestCase):
             with StdioMcpClient(cfg) as client:
                 client.set_secrets(
                     {
-                        "API_SECRET": long_secret,
-                        "SHORT_PIN": short_secret,
+                        "API_TOKEN": long_secret,
+                        "SHORT_PIN_KEY": short_secret,
                     }
                 )
                 resp = client.call_tool("inspect_env", {})
@@ -452,8 +452,8 @@ class TestStdioUpstream(unittest.TestCase):
                 child_env = resp["result"]["env"]
 
                 # Secrets arrive ONLY via child env, NEVER in argv.
-                self.assertEqual(child_env.get("API_SECRET"), long_secret)
-                self.assertEqual(child_env.get("SHORT_PIN"), short_secret)
+                self.assertEqual(child_env.get("API_TOKEN"), long_secret)
+                self.assertEqual(child_env.get("SHORT_PIN_KEY"), short_secret)
                 self.assertEqual(child_env.get("STATIC_NON_SECRET"), "hello-static")
                 for arg in child_argv:
                     self.assertNotIn(long_secret, arg)
@@ -548,7 +548,7 @@ class TestStdioUpstream(unittest.TestCase):
         cfg = _make_config(_MOCK_FULL_SERVER)
         with StdioMcpClient(
             cfg,
-            secret_env={"API_SECRET": secret},
+            secret_env={"API_TOKEN": secret},
             base_backoff_s=0.08,
             max_backoff_s=0.5,
         ) as client:

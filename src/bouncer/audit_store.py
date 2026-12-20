@@ -1,27 +1,34 @@
 """Standalone on-disk rotating JSONL audit store (stdlib only).
 
-Implements A5:
+Implements A5 + T17 / F5 hardening:
 - Memory-only mode when `audit_dir` is `None` (zero disk I/O).
 - Daily UTC JSONL rotation (`audit-YYYY-MM-DD.jsonl`) with `0o600` file
-  permissions and `0o700` applied ONLY to directories newly created by
-  `AuditStore` (never modifying pre-existing user directories).
-- Thread-safe (`threading.Lock`) and cross-process-safe (`fcntl.flock`)
-  append writes.
-- Automatic startup reload of the newest `max_memory_entries` valid JSON
-  records across existing `audit-*.jsonl` files in chronological order,
-  gracefully skipping corrupt/truncated lines.
-- Retention pruning on day rollover or explicit `prune()` call.
-- Non-failing `append()` under transient disk errors, tracking `write_errors`
-  and `last_write_error` for `/health` reporting.
+  permissions, `O_NOFOLLOW` + `fstat` ownership/regular-file verification,
+  and `0o700` enforcement on user-owned audit directories (refusing symlinks
+  and foreign-owned directories).
+- Per-entry argument truncation (`MAX_ARGUMENTS_BYTES = 4096` with SHA-256),
+  total entry byte cap (`16 KiB`), per-grant denied rate limiting (`20/s`),
+  and total folder byte cap (`200 MiB`, deleting oldest files first).
+- Thread-safe (`threading.Lock`) and cross-process-safe non-blocking
+  `fcntl.flock` with a bounded retry budget (`0.25s`) so an external lock
+  never stalls `/health` or MCP calls.
+- Tail-only startup reload (at most `4 MiB` from newest files) plus startup
+  retention and size pruning.
+- `escape_log_field()` helper neutralizing control and BiDi characters to
+  prevent `bouncer.log` line forgery.
 """
 
 from __future__ import annotations
 
 import contextlib
+import errno
+import hashlib
 import json
 import os
 import re
+import stat
 import threading
+import time
 from collections import deque
 from collections.abc import Callable
 from datetime import date, datetime, timedelta, timezone
@@ -35,7 +42,60 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
 
 
+MAX_ARGUMENTS_BYTES = 4096
+MAX_ENTRY_BYTES = 16 * 1024
+DEFAULT_MAX_FOLDER_BYTES = 200 * 1024 * 1024
+DEFAULT_MAX_DENIED_PER_GRANT_PER_SEC = 20
+DEFAULT_FLOCK_TIMEOUT_S = 0.25
+DEFAULT_MAX_STARTUP_READ_BYTES = 4 * 1024 * 1024
+
 _AUDIT_FILENAME_RE = re.compile(r"^audit-(\d{4}-\d{2}-\d{2})\.jsonl$")
+_DENIED_DECISIONS = frozenset({"deny", "denied", "blocked", "unauthorized", "reject", "rejected"})
+
+_BIDI_CODEPOINTS = frozenset({
+    0x061C,  # ARABIC LETTER MARK
+    0x200E,  # LEFT-TO-RIGHT MARK
+    0x200F,  # RIGHT-TO-LEFT MARK
+    0x202A,  # LEFT-TO-RIGHT EMBEDDING
+    0x202B,  # RIGHT-TO-LEFT EMBEDDING
+    0x202C,  # POP DIRECTIONAL FORMATTING
+    0x202D,  # LEFT-TO-RIGHT OVERRIDE
+    0x202E,  # RIGHT-TO-LEFT OVERRIDE
+    0x2066,  # LEFT-TO-RIGHT ISOLATE
+    0x2067,  # RIGHT-TO-LEFT ISOLATE
+    0x2068,  # FIRST STRONG ISOLATE
+    0x2069,  # POP DIRECTIONAL ISOLATE
+})
+_LINE_SEP_CODEPOINTS = frozenset({0x0085, 0x2028, 0x2029})
+
+
+def escape_log_field(value: Any, *, max_len: int = 256) -> str:
+    """Escape control and BiDi characters so untrusted values cannot forge log lines (T17)."""
+    if value is None:
+        return ""
+    text = str(value)
+    out: list[str] = []
+    limit = max(0, int(max_len))
+    cur_len = 0
+    for ch in text:
+        code = ord(ch)
+        if ch == "\r":
+            piece = "\\r"
+        elif ch == "\n":
+            piece = "\\n"
+        elif ch == "\t":
+            piece = "\\t"
+        elif code < 0x20 or code == 0x7F or (0x80 <= code <= 0x9F):
+            piece = f"\\x{code:02x}"
+        elif code in _BIDI_CODEPOINTS or code in _LINE_SEP_CODEPOINTS:
+            piece = f"\\u{code:04x}"
+        else:
+            piece = ch
+        if limit and cur_len + len(piece) > limit:
+            break
+        out.append(piece)
+        cur_len += len(piece)
+    return "".join(out)
 
 
 def _parse_audit_date(path: Path) -> date | None:
@@ -61,11 +121,171 @@ def _write_all(fd: int, payload: bytes) -> None:
         written += count
 
 
+def _read_fd_bounded(fd: int, max_bytes: int) -> bytes:
+    """Read up to `max_bytes` from raw file descriptor `fd`."""
+    chunks: list[bytes] = []
+    remaining = max_bytes
+    while remaining > 0:
+        data = os.read(fd, min(65536, remaining))
+        if not data:
+            break
+        chunks.append(data)
+        remaining -= len(data)
+    return b"".join(chunks)
+
+
+def _acquire_flock_with_timeout(fd: int, lock_op: int, timeout_s: float) -> bool:
+    """Acquire a non-blocking `flock` with a bounded retry budget."""
+    if fcntl is None:
+        return True
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    sleep_s = 0.002
+    while True:
+        try:
+            fcntl.flock(fd, lock_op | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            pass
+        except OSError as exc:
+            if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                raise
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(sleep_s, remaining))
+        sleep_s = min(0.01, sleep_s * 1.5)
+
+
 def _tool_matches(entry_tool: Any, pattern: str) -> bool:
     """Return True if `entry_tool` matches `pattern` exactly or via `fnmatchcase`."""
     if not isinstance(entry_tool, str):
         return False
     return entry_tool == pattern or fnmatchcase(entry_tool, pattern)
+
+
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    if max_bytes <= 0:
+        return ""
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    return raw[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def _cap_arguments(arguments: Any, max_bytes: int) -> Any:
+    """Truncate serialized `arguments` to `<= max_bytes` bytes with a SHA-256 digest (F5)."""
+    serialized = json.dumps(
+        arguments,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        default=str,
+    )
+    raw = serialized.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return arguments
+
+    digest = hashlib.sha256(raw).hexdigest()
+    preview = serialized[:3800]
+    replacement: dict[str, Any] = {
+        "_truncated": True,
+        "preview": preview,
+        "original_bytes": len(raw),
+        "arguments_sha256": digest,
+    }
+    encoded = json.dumps(replacement, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(encoded) > max_bytes:
+        overhead = len(encoded) - len(preview.encode("utf-8"))
+        # Account conservatively for JSON escaping expansion of preview characters.
+        budget = max(0, max_bytes - overhead)
+        preview = _truncate_utf8(preview, budget)
+        replacement["preview"] = preview
+        encoded = json.dumps(replacement, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        while len(encoded) > max_bytes and preview:
+            excess = len(encoded) - max_bytes
+            cut = max(1, min(len(preview), excess))
+            preview = preview[:-cut]
+            replacement["preview"] = preview
+            encoded = json.dumps(
+                replacement, ensure_ascii=False, separators=(",", ":")
+            ).encode("utf-8")
+    return replacement
+
+
+def _serialize_capped_entry(
+    record: dict[str, Any],
+    *,
+    max_arguments_bytes: int,
+    max_entry_bytes: int,
+) -> tuple[dict[str, Any], bytes]:
+    """Normalize `record` to obey argument and total-entry byte caps, returning `(record, payload)`."""
+    if "arguments" in record and record["arguments"] is not None:
+        record["arguments"] = _cap_arguments(record["arguments"], max_arguments_bytes)
+
+    def _encode(obj: dict[str, Any]) -> bytes:
+        return (
+            json.dumps(obj, ensure_ascii=False, separators=(",", ":"), default=str) + "\n"
+        ).encode("utf-8")
+
+    payload = _encode(record)
+    if len(payload) <= max_entry_bytes:
+        return record, payload
+
+    orig_entry_bytes = len(payload)
+    # Trim oversized string fields first.
+    for key in list(record.keys()):
+        val = record[key]
+        if isinstance(val, str) and len(val.encode("utf-8")) > 512:
+            record[key] = _truncate_utf8(val, 512) + "..."
+    record["_entry_truncated"] = True
+    record["_entry_original_bytes"] = orig_entry_bytes
+    payload = _encode(record)
+    if len(payload) <= max_entry_bytes:
+        return record, payload
+
+    # If still oversized (e.g., huge extra dict/list fields), keep core metadata + compact preview.
+    core_keys = (
+        "ts",
+        "decision",
+        "method",
+        "tool",
+        "provider",
+        "owner",
+        "workflow",
+        "lane",
+        "run_id",
+        "grant_id",
+        "grant_name",
+        "last_seen_client",
+        "mode",
+        "latency_ms",
+        "reason",
+        "auth_method",
+    )
+    compact: dict[str, Any] = {}
+    for k in core_keys:
+        if k in record:
+            v = record[k]
+            if isinstance(v, str) and len(v.encode("utf-8")) > 256:
+                v = _truncate_utf8(v, 256) + "..."
+            compact[k] = v
+    if "arguments" in record:
+        compact["arguments"] = _cap_arguments(record["arguments"], min(1024, max_arguments_bytes))
+    compact["_entry_truncated"] = True
+    compact["_entry_original_bytes"] = orig_entry_bytes
+    payload = _encode(compact)
+    if len(payload) <= max_entry_bytes:
+        return compact, payload
+
+    # Ultimate minimal fallback guaranteed under `max_entry_bytes`.
+    minimal: dict[str, Any] = {
+        "ts": record.get("ts"),
+        "decision": _truncate_utf8(str(record.get("decision") or ""), 64),
+        "tool": _truncate_utf8(str(record.get("tool") or ""), 128),
+        "grant_id": _truncate_utf8(str(record.get("grant_id") or ""), 128),
+        "_entry_truncated": True,
+        "_entry_original_bytes": orig_entry_bytes,
+    }
+    return minimal, _encode(minimal)
 
 
 class AuditStore:
@@ -77,6 +297,12 @@ class AuditStore:
         *,
         retention_days: int = 30,
         max_memory_entries: int = 2000,
+        max_folder_bytes: int = DEFAULT_MAX_FOLDER_BYTES,
+        max_arguments_bytes: int = MAX_ARGUMENTS_BYTES,
+        max_entry_bytes: int = MAX_ENTRY_BYTES,
+        max_denied_per_grant_per_sec: int = DEFAULT_MAX_DENIED_PER_GRANT_PER_SEC,
+        flock_timeout_s: float = DEFAULT_FLOCK_TIMEOUT_S,
+        max_startup_read_bytes: int = DEFAULT_MAX_STARTUP_READ_BYTES,
         clock: Callable[[], datetime | date] | None = None,
     ) -> None:
         self._audit_dir: Path | None = (
@@ -84,23 +310,42 @@ class AuditStore:
         )
         self._retention_days: int = int(retention_days)
         self._max_memory_entries: int = max(1, int(max_memory_entries))
+        self._max_folder_bytes: int = max(0, int(max_folder_bytes))
+        self._max_arguments_bytes: int = max(256, int(max_arguments_bytes))
+        self._max_entry_bytes: int = max(1024, int(max_entry_bytes))
+        self._max_denied_per_grant_per_sec: int = max(0, int(max_denied_per_grant_per_sec))
+        self._flock_timeout_s: float = max(0.01, float(flock_timeout_s))
+        self._max_startup_read_bytes: int = max(4096, int(max_startup_read_bytes))
         self._clock: Callable[[], datetime | date] | None = clock
 
+        # Lock hierarchy: _io_lock -> _lock (stats/query only take _lock, never blocked by disk I/O).
+        self._io_lock = threading.Lock()
         self._lock = threading.Lock()
         self._entries: deque[dict[str, Any]] = deque(maxlen=self._max_memory_entries)
         self._write_errors: int = 0
         self._last_write_error: str | None = None
         self._corrupt_lines: int = 0
+        self._suppressed_denied: int = 0
+        self._denied_windows: dict[str, deque[float]] = {}
         self._last_write_date: date | None = None
+        self._writes_since_size_check: int = 0
+        self._bytes_since_size_check: int = 0
 
         if self._audit_dir is not None:
-            with self._lock:
-                self._last_write_date = self._today_utc()
+            with self._io_lock:
+                today = self._today_utc()
+                self._last_write_date = today
+                dir_ok = False
                 try:
                     self._ensure_private_dir_locked()
+                    dir_ok = True
                 except OSError as exc:
-                    self._record_write_error_locked(exc)
-                self._load_existing_locked()
+                    with self._lock:
+                        self._record_write_error_locked(exc)
+                if dir_ok:
+                    self._prune_locked(today)
+                    self._prune_size_locked(today)
+                    self._load_existing_locked()
 
     @property
     def audit_dir(self) -> Path | None:
@@ -113,6 +358,10 @@ class AuditStore:
     @property
     def max_memory_entries(self) -> int:
         return self._max_memory_entries
+
+    @property
+    def max_folder_bytes(self) -> int:
+        return self._max_folder_bytes
 
     @property
     def write_errors(self) -> int:
@@ -128,6 +377,11 @@ class AuditStore:
     def corrupt_lines(self) -> int:
         with self._lock:
             return self._corrupt_lines
+
+    @property
+    def suppressed_denied(self) -> int:
+        with self._lock:
+            return self._suppressed_denied
 
     def __len__(self) -> int:
         with self._lock:
@@ -154,34 +408,67 @@ class AuditStore:
         self._last_write_error = f"{type(exc).__name__}: {detail}"
 
     def _ensure_private_dir_locked(self) -> None:
-        if self._audit_dir is None or self._audit_dir.exists():
+        """Create/validate `audit_dir`: refuse symlinks/foreign owners and tighten user-owned dirs to `0o700`."""
+        if self._audit_dir is None:
             return
-        to_create: list[Path] = []
-        cur = self._audit_dir
-        while not cur.exists():
-            to_create.append(cur)
-            if cur.parent == cur:
-                break
-            cur = cur.parent
-        self._audit_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
-        for created_dir in to_create:
-            with contextlib.suppress(OSError):
-                os.chmod(created_dir, 0o700)
+        try:
+            st = os.lstat(self._audit_dir)
+        except FileNotFoundError:
+            to_create: list[Path] = []
+            cur = self._audit_dir
+            while True:
+                try:
+                    os.lstat(cur)
+                    break
+                except FileNotFoundError:
+                    to_create.append(cur)
+                    if cur.parent == cur:
+                        break
+                    cur = cur.parent
+            self._audit_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+            for created_dir in to_create:
+                with contextlib.suppress(OSError):
+                    os.chmod(created_dir, 0o700)
+            st = os.lstat(self._audit_dir)
+
+        if stat.S_ISLNK(st.st_mode):
+            raise PermissionError(f"Audit directory must not be a symlink: {self._audit_dir}")
+        if not stat.S_ISDIR(st.st_mode):
+            raise NotADirectoryError(f"Audit path is not a directory: {self._audit_dir}")
+        if hasattr(os, "geteuid"):
+            euid = os.geteuid()
+            if st.st_uid != euid:
+                raise PermissionError(
+                    f"Audit directory {self._audit_dir} is owned by uid {st.st_uid}, expected {euid}"
+                )
+            mode = stat.S_IMODE(st.st_mode)
+            if (mode & 0o077) != 0:
+                target_mode = (mode & 0o700) or 0o700
+                os.chmod(self._audit_dir, target_mode)
+                st = os.lstat(self._audit_dir)
+                if stat.S_ISLNK(st.st_mode) or (stat.S_IMODE(st.st_mode) & 0o077) != 0:
+                    raise PermissionError(
+                        f"Failed to enforce private permissions on audit directory: {self._audit_dir}"
+                    )
 
     def _list_dated_files_locked(self) -> list[tuple[date, Path]]:
-        if self._audit_dir is None or not self._audit_dir.exists():
+        if self._audit_dir is None:
             return []
-        dated: list[tuple[date, Path]] = []
         try:
+            dir_st = os.lstat(self._audit_dir)
+            if stat.S_ISLNK(dir_st.st_mode) or not stat.S_ISDIR(dir_st.st_mode):
+                return []
             entries = list(self._audit_dir.iterdir())
         except OSError:
             return []
+        dated: list[tuple[date, Path]] = []
         for path in entries:
             file_date = _parse_audit_date(path)
             if file_date is None:
                 continue
             try:
-                if not path.is_file():
+                st = os.lstat(path)
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
                     continue
             except OSError:
                 continue
@@ -189,55 +476,114 @@ class AuditStore:
         dated.sort(key=lambda item: (item[0], item[1].name))
         return dated
 
-    def _read_jsonl_file_locked(self, path: Path) -> list[dict[str, Any]]:
-        entries: list[dict[str, Any]] = []
+    def _read_jsonl_tail_locked(
+        self,
+        path: Path,
+        *,
+        max_bytes: int,
+    ) -> tuple[list[dict[str, Any]], int, int]:
+        """Read up to the last `max_bytes` of a verified regular audit file.
+
+        Returns `(entries, bytes_read, corrupt_count)`.
+        """
+        if max_bytes <= 0:
+            return [], 0, 0
+        flags = os.O_RDONLY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        if hasattr(os, "O_CLOEXEC"):
+            flags |= os.O_CLOEXEC
         try:
-            with path.open("rb") as fh:
-                if fcntl is not None:
-                    with contextlib.suppress(OSError):
-                        fcntl.flock(fh.fileno(), fcntl.LOCK_SH)
-                try:
-                    for raw_line in fh:
-                        stripped = raw_line.strip()
-                        if not stripped:
-                            continue
-                        try:
-                            parsed = json.loads(stripped.decode("utf-8"))
-                        except (UnicodeDecodeError, ValueError):
-                            self._corrupt_lines += 1
-                            continue
-                        if not isinstance(parsed, dict):
-                            self._corrupt_lines += 1
-                            continue
-                        entries.append(parsed)
-                finally:
-                    if fcntl is not None:
-                        with contextlib.suppress(OSError):
-                            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            fd = os.open(path, flags)
         except OSError:
-            return []
-        return entries
+            return [], 0, 0
+
+        entries: list[dict[str, Any]] = []
+        corrupt = 0
+        bytes_read = 0
+        locked = False
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                return [], 0, 0
+            if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
+                return [], 0, 0
+            if fcntl is not None:
+                locked = _acquire_flock_with_timeout(fd, fcntl.LOCK_SH, self._flock_timeout_s)
+                if not locked:
+                    return [], 0, 0
+
+            file_size = st.st_size
+            if file_size <= 0:
+                return [], 0, 0
+
+            truncated_head = False
+            if file_size > max_bytes:
+                os.lseek(fd, file_size - max_bytes, os.SEEK_SET)
+                raw = _read_fd_bounded(fd, max_bytes)
+                truncated_head = True
+            else:
+                raw = _read_fd_bounded(fd, file_size)
+            bytes_read = len(raw)
+
+            if truncated_head:
+                nl_idx = raw.find(b"\n")
+                if nl_idx == -1:
+                    return [], bytes_read, 0
+                raw = raw[nl_idx + 1 :]
+
+            for raw_line in raw.splitlines():
+                stripped = raw_line.strip()
+                if not stripped:
+                    continue
+                try:
+                    parsed = json.loads(stripped.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError):
+                    corrupt += 1
+                    continue
+                if not isinstance(parsed, dict):
+                    corrupt += 1
+                    continue
+                entries.append(parsed)
+        except OSError:
+            return [], bytes_read, corrupt
+        finally:
+            if locked and fcntl is not None:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        return entries, bytes_read, corrupt
 
     def _load_existing_locked(self) -> None:
         dated_files = self._list_dated_files_locked()
         if not dated_files:
             return
-        remaining = self._max_memory_entries
+        remaining_entries = self._max_memory_entries
+        remaining_bytes = self._max_startup_read_bytes
         chunks_newest_first: list[list[dict[str, Any]]] = []
+        total_corrupt = 0
         for _file_date, path in reversed(dated_files):
-            if remaining <= 0:
+            if remaining_entries <= 0 or remaining_bytes <= 0:
                 break
-            file_entries = self._read_jsonl_file_locked(path)
+            file_entries, read_bytes, corrupt = self._read_jsonl_tail_locked(
+                path,
+                max_bytes=remaining_bytes,
+            )
+            remaining_bytes -= read_bytes
+            total_corrupt += corrupt
             if not file_entries:
                 continue
-            if len(file_entries) >= remaining:
-                chunks_newest_first.append(file_entries[-remaining:])
-                remaining = 0
+            if len(file_entries) >= remaining_entries:
+                chunks_newest_first.append(file_entries[-remaining_entries:])
+                remaining_entries = 0
             else:
                 chunks_newest_first.append(file_entries)
-                remaining -= len(file_entries)
-        for chunk in reversed(chunks_newest_first):
-            self._entries.extend(chunk)
+                remaining_entries -= len(file_entries)
+        with self._lock:
+            self._corrupt_lines += total_corrupt
+            for chunk in reversed(chunks_newest_first):
+                self._entries.extend(chunk)
 
     def _prune_locked(self, today: date) -> int:
         if self._audit_dir is None or self._retention_days <= 0:
@@ -252,57 +598,161 @@ class AuditStore:
                 except FileNotFoundError:
                     continue
                 except OSError as exc:
+                    with self._lock:
+                        self._record_write_error_locked(exc)
+        return removed
+
+    def _prune_size_locked(self, today: date | None = None) -> int:
+        """Delete oldest `audit-*.jsonl` files first when total folder bytes exceed `max_folder_bytes`."""
+        if self._audit_dir is None or self._max_folder_bytes <= 0:
+            return 0
+        dated = self._list_dated_files_locked()
+        if not dated:
+            return 0
+        sized: list[tuple[date, Path, int]] = []
+        total = 0
+        for file_date, path in dated:
+            try:
+                sz = os.lstat(path).st_size
+            except OSError:
+                continue
+            sized.append((file_date, path, sz))
+            total += sz
+
+        if total <= self._max_folder_bytes:
+            return 0
+
+        removed = 0
+        remaining_count = len(sized)
+        for file_date, path, sz in sized:
+            if total <= self._max_folder_bytes:
+                break
+            # Keep the active/newest file if it is the only file left for today.
+            if remaining_count <= 1 and (today is None or file_date >= today):
+                break
+            try:
+                path.unlink()
+                removed += 1
+                total -= sz
+                remaining_count -= 1
+            except FileNotFoundError:
+                total -= sz
+                remaining_count -= 1
+            except OSError as exc:
+                with self._lock:
                     self._record_write_error_locked(exc)
         return removed
 
     def prune(self, today: date | None = None) -> int:
-        """Delete `audit-YYYY-MM-DD.jsonl` files older than `retention_days`.
+        """Delete `audit-YYYY-MM-DD.jsonl` files older than `retention_days` or over `max_folder_bytes`.
 
-        Returns the number of deleted files. No-op when `audit_dir` is `None`
-        or `retention_days <= 0`.
+        Returns the number of deleted files. No-op when `audit_dir` is `None`.
         """
-        with self._lock:
+        with self._io_lock:
             ref_day = today if today is not None else self._today_utc()
-            return self._prune_locked(ref_day)
+            removed = self._prune_locked(ref_day)
+            removed += self._prune_size_locked(ref_day)
+            return removed
+
+    def _check_denied_rate_limit_locked(self, entry: dict[str, Any]) -> bool:
+        """Return True if entry should be accepted, False if suppressed by per-grant denied rate limit."""
+        limit = self._max_denied_per_grant_per_sec
+        if limit <= 0:
+            return True
+        decision = str(entry.get("decision") or "").strip().lower()
+        if decision not in _DENIED_DECISIONS:
+            return True
+        grant_key = str(entry.get("grant_id") or entry.get("grant_name") or "_anonymous_")
+        now = time.monotonic()
+        cutoff = now - 1.0
+        window = self._denied_windows.get(grant_key)
+        if window is None:
+            # Bound map size against unbounded distinct grant IDs.
+            if len(self._denied_windows) >= 1024:
+                stale_keys = [
+                    k for k, dq in self._denied_windows.items() if not dq or dq[-1] < cutoff
+                ]
+                for k in stale_keys:
+                    self._denied_windows.pop(k, None)
+                if len(self._denied_windows) >= 1024:
+                    self._denied_windows.pop(next(iter(self._denied_windows)), None)
+            window = deque()
+            self._denied_windows[grant_key] = window
+        while window and window[0] < cutoff:
+            window.popleft()
+        if len(window) >= limit:
+            self._suppressed_denied += 1
+            return False
+        window.append(now)
+        return True
 
     def append(self, entry: dict[str, Any]) -> None:
         """Record an audit entry in memory and (when enabled) append it to disk.
 
-        Never raises on transient disk or serialization errors; errors are
-        counted in `write_errors` and captured in `last_write_error`.
+        Enforces per-grant denied rate limits, 4 KiB argument caps, 16 KiB entry caps,
+        `O_NOFOLLOW` + `fstat` ownership checks, and bounded `0.25s` non-blocking `flock`.
+        Never raises on transient disk or serialization errors; errors are tracked in
+        `write_errors` and `last_write_error`.
         """
-        record = dict(entry)
+        raw_record = dict(entry)
+        with self._lock:
+            if not self._check_denied_rate_limit_locked(raw_record):
+                return
+
+        try:
+            record, payload = _serialize_capped_entry(
+                raw_record,
+                max_arguments_bytes=self._max_arguments_bytes,
+                max_entry_bytes=self._max_entry_bytes,
+            )
+        except (TypeError, ValueError) as exc:
+            with self._lock:
+                self._record_write_error_locked(exc)
+            return
+
         with self._lock:
             self._entries.append(record)
             if self._audit_dir is None:
                 return
+
+        with self._io_lock:
             try:
-                serialized = json.dumps(
-                    record,
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                    default=str,
-                )
-                payload = (serialized + "\n").encode("utf-8")
                 self._ensure_private_dir_locked()
                 today = self._today_utc()
                 file_path = self._daily_file_path(today)
                 flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+                if hasattr(os, "O_NOFOLLOW"):
+                    flags |= os.O_NOFOLLOW
                 if hasattr(os, "O_CLOEXEC"):
                     flags |= os.O_CLOEXEC
                 fd = os.open(file_path, flags, 0o600)
+                locked = False
                 try:
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode):
+                        raise PermissionError(f"Audit file is not a regular file: {file_path}")
+                    if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
+                        raise PermissionError(
+                            f"Audit file {file_path} is owned by uid {st.st_uid}, expected {os.geteuid()}"
+                        )
                     if fcntl is not None:
-                        fcntl.flock(fd, fcntl.LOCK_EX)
-                    if (os.fstat(fd).st_mode & 0o777) != 0o600:
+                        locked = _acquire_flock_with_timeout(
+                            fd,
+                            fcntl.LOCK_EX,
+                            self._flock_timeout_s,
+                        )
+                        if not locked:
+                            raise TimeoutError("Timed out waiting for audit file lock")
+                    if (st.st_mode & 0o777) != 0o600:
                         with contextlib.suppress(OSError):
                             os.fchmod(fd, 0o600)
                     _write_all(fd, payload)
                 finally:
-                    if fcntl is not None:
+                    if locked and fcntl is not None:
                         with contextlib.suppress(OSError):
                             fcntl.flock(fd, fcntl.LOCK_UN)
                     os.close(fd)
+
                 rolled_over = (
                     self._last_write_date is not None
                     and today != self._last_write_date
@@ -310,8 +760,23 @@ class AuditStore:
                 self._last_write_date = today
                 if rolled_over:
                     self._prune_locked(today)
-            except (OSError, TypeError, ValueError) as exc:
-                self._record_write_error_locked(exc)
+                    self._prune_size_locked(today)
+                    self._writes_since_size_check = 0
+                    self._bytes_since_size_check = 0
+                elif self._max_folder_bytes > 0:
+                    self._writes_since_size_check += 1
+                    self._bytes_since_size_check += len(payload)
+                    size_check_threshold = min(1024 * 1024, max(4096, self._max_folder_bytes // 4))
+                    if (
+                        self._writes_since_size_check >= 64
+                        or self._bytes_since_size_check >= size_check_threshold
+                    ):
+                        self._prune_size_locked(today)
+                        self._writes_since_size_check = 0
+                        self._bytes_since_size_check = 0
+            except (OSError, TimeoutError, TypeError, ValueError) as exc:
+                with self._lock:
+                    self._record_write_error_locked(exc)
 
     def query(
         self,
@@ -362,7 +827,18 @@ class AuditStore:
                 "last_write_error": self._last_write_error,
                 "retention_days": self._retention_days,
                 "corrupt_lines": self._corrupt_lines,
+                "suppressed_denied": self._suppressed_denied,
+                "max_folder_bytes": self._max_folder_bytes,
             }
 
 
-__all__ = ["AuditStore"]
+__all__ = [
+    "AuditStore",
+    "DEFAULT_FLOCK_TIMEOUT_S",
+    "DEFAULT_MAX_DENIED_PER_GRANT_PER_SEC",
+    "DEFAULT_MAX_FOLDER_BYTES",
+    "DEFAULT_MAX_STARTUP_READ_BYTES",
+    "MAX_ARGUMENTS_BYTES",
+    "MAX_ENTRY_BYTES",
+    "escape_log_field",
+]

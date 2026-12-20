@@ -5,6 +5,9 @@ Implements:
   shadowing across providers are structurally impossible.
 - S2 / D2: Per-provider tool classification policy (`write_tools` > `read_tools`
   > annotations > opt-in word-boundary heuristic > fail-closed write default).
+- A4 / T20: Case-insensitive ordered policy rule evaluation, effective mode
+  summaries, and policy rule linting (unreachable rules, unprefixed globs,
+  zero-match globs).
 - L2: Pure, side-effect-free policy engine decoupled from HTTP transport.
 """
 
@@ -19,6 +22,158 @@ from .upstream import classify_tool_with_reason
 
 VALID_GRANT_MODES = ("readonly", "shadow", "live")
 VALID_POLICY_RULE_MODES = ("readonly", "shadow", "live", "deny")
+
+
+def _glob_match(name: str, pattern: str) -> bool:
+    """Case-insensitive glob match (T20) so mixed-case tool names cannot bypass rules."""
+    return fnmatchcase(name.lower(), pattern.lower())
+
+
+def _is_catchall_glob(pattern: str) -> bool:
+    """Return True if `pattern` matches every `<provider>__<tool>` exposed tool name."""
+    p = pattern.strip()
+    if not p:
+        return False
+    if set(p) == {"*"}:
+        return True
+    if "__" in p:
+        left, right = p.split("__", 1)
+        if left and right and set(left) == {"*"} and set(right) == {"*"}:
+            return True
+    return False
+
+
+def _looks_unprefixed_glob(pattern: str) -> bool:
+    """Return True if `pattern` omits `<provider>__` and is neither `*` nor `*-prefixed` (R21/T20)."""
+    p = pattern.strip()
+    if not p:
+        return False
+    if "__" in p:
+        return False
+    if p == "*" or p.startswith("*"):
+        return False
+    return True
+
+
+def _tokenize_glob(pattern: str) -> list[tuple[bool, str]]:
+    """Split a glob into `(is_literal, text)` chunks, keeping `[...]` classes opaque."""
+    n = len(pattern)
+    i = 0
+    chunks: list[tuple[bool, str]] = []
+    buf: list[str] = []
+
+    def flush() -> None:
+        if buf:
+            chunks.append((True, "".join(buf)))
+            buf.clear()
+
+    while i < n:
+        ch = pattern[i]
+        if ch in ("*", "?"):
+            flush()
+            chunks.append((False, ch))
+            i += 1
+        elif ch == "[":
+            j = i + 1
+            if j < n and pattern[j] == "!":
+                j += 1
+            if j < n and pattern[j] == "]":
+                j += 1
+            while j < n and pattern[j] != "]":
+                j += 1
+            if j < n:
+                flush()
+                chunks.append((False, pattern[i : j + 1]))
+                i = j + 1
+            else:
+                buf.append(ch)
+                i += 1
+        else:
+            buf.append(ch)
+            i += 1
+    flush()
+    return chunks
+
+
+def _glob_subsumes(earlier: str, later: str) -> bool:
+    """Return True if every exposed tool matched by `later` is guaranteed to match `earlier`."""
+    e = earlier.strip().lower()
+    l = later.strip().lower()
+    if not e or not l:
+        return False
+    if _is_catchall_glob(e):
+        return True
+    if e == l:
+        return True
+    if not any(ch in l for ch in "*?["):
+        return fnmatchcase(l, e)
+    if "?" in e or "[" in e or "*" not in e:
+        return False
+
+    parts = e.split("*")
+    head = parts[0]
+    tail = parts[-1]
+    middles = [p for p in parts[1:-1] if p]
+
+    chunks = _tokenize_glob(l)
+    if not chunks:
+        return False
+
+    if head:
+        is_lit, text = chunks[0]
+        if not is_lit or not text.startswith(head):
+            return False
+        rem = text[len(head) :]
+        if rem:
+            chunks[0] = (True, rem)
+        else:
+            chunks.pop(0)
+
+    if tail:
+        if not chunks:
+            return False
+        is_lit, text = chunks[-1]
+        if not is_lit or not text.endswith(tail):
+            return False
+        rem = text[: len(text) - len(tail)]
+        if rem:
+            chunks[-1] = (True, rem)
+        else:
+            chunks.pop()
+
+    if not middles:
+        return True
+
+    lit_chunks = [text for is_lit, text in chunks if is_lit]
+    chunk_idx = 0
+    pos = 0
+    for mid in middles:
+        found = False
+        while chunk_idx < len(lit_chunks):
+            hit = lit_chunks[chunk_idx].find(mid, pos)
+            if hit != -1:
+                pos = hit + len(mid)
+                found = True
+                break
+            chunk_idx += 1
+            pos = 0
+        if not found:
+            return False
+    return True
+
+
+def _coerce_policy_rules(
+    policy_rules: Sequence[PolicyRule | Mapping[str, Any]],
+) -> list[PolicyRule]:
+    out: list[PolicyRule] = []
+    for item in policy_rules:
+        if isinstance(item, PolicyRule):
+            out.append(item)
+        elif isinstance(item, Mapping):
+            out.append(PolicyRule.from_dict(item))
+        else:
+            raise ValueError("each policy rule must be a PolicyRule or mapping with 'match' and 'mode'")
+    return out
 
 
 @dataclass(frozen=True)
@@ -54,11 +209,111 @@ def resolve_effective_mode(
     exposed_name: str,
     policy_rules: Sequence[PolicyRule] = (),
 ) -> str:
-    """Resolve effective mode for `exposed_name` (first matching `fnmatchcase` rule wins)."""
+    """Resolve effective mode for `exposed_name` (first case-insensitive glob match wins)."""
     for rule in policy_rules:
-        if fnmatchcase(exposed_name, rule.match):
+        if _glob_match(exposed_name, rule.match):
             return rule.mode
     return default_mode
+
+
+def effective_mode_summary(
+    default_mode: str,
+    policy_rules: Sequence[PolicyRule | Mapping[str, Any]],
+) -> str:
+    """Summarize the effective grant mode taking `policy_rules` into account (T20).
+
+    - No rules: returns `default_mode`.
+    - First catch-all rule (`*`, `*__*`) overrides the default mode; if it is first
+      (or all preceding rules share its mode), returns that mode directly (e.g. `"live"`
+      when `*=live` is first on a `readonly` grant).
+    - Otherwise, if any reachable rule elevates to `"live"` while the effective base
+      is not `"live"`, returns `f"{effective_base} (+live rules)"` so listings and UIs
+      never misleadingly show only `"readonly"`.
+    """
+    rules = _coerce_policy_rules(policy_rules)
+    if not rules:
+        return default_mode
+
+    reachable: list[PolicyRule] = []
+    has_catchall = False
+    for rule in rules:
+        reachable.append(rule)
+        if _is_catchall_glob(rule.match):
+            has_catchall = True
+            break
+
+    if has_catchall:
+        effective_base = reachable[-1].mode
+        preceding = reachable[:-1]
+    else:
+        effective_base = default_mode
+        preceding = reachable
+
+    override_modes = {r.mode for r in preceding if r.mode != effective_base}
+    if not override_modes:
+        return effective_base
+
+    if "live" in override_modes and effective_base != "live":
+        return f"{effective_base} (+live rules)"
+    if "shadow" in override_modes and effective_base == "readonly":
+        return f"{effective_base} (+shadow rules)"
+    return f"{effective_base} (+rules)"
+
+
+def lint_policy_rules(
+    policy_rules: Sequence[PolicyRule | Mapping[str, Any]],
+    *,
+    allowed_tools: Sequence[str] = (),
+    known_tools: Sequence[str] = (),
+) -> list[str]:
+    """Inspect `policy_rules` and `allowed_tools` for common configuration mistakes (T20/R21).
+
+    Returns human-readable warnings for:
+    1. Unreachable policy rules shadowed by an earlier broader glob (e.g. `*`, `*__*`,
+       or `<prefix>*` preceding `<prefix>delete_*`).
+    2. Unprefixed globs missing `<provider>__` (neither `*` nor starting with `*`,
+       such as `list_*` instead of `*__list_*` or `linear__list_*`).
+    3. Globs in `allowed_tools` or `policy_rules` that match 0 tools in `known_tools`
+       (when `known_tools` is non-empty).
+    """
+    rules = _coerce_policy_rules(policy_rules)
+    warnings: list[str] = []
+
+    for pat in allowed_tools:
+        if isinstance(pat, str) and _looks_unprefixed_glob(pat):
+            warnings.append(
+                f"allowed_tools pattern {pat!r} has no '<provider>__' prefix; "
+                f"use '*__{pat.strip()}' or '<provider>__{pat.strip()}'"
+            )
+
+    for idx, rule in enumerate(rules):
+        if _looks_unprefixed_glob(rule.match):
+            warnings.append(
+                f"policy rule #{idx + 1} ({rule.match}={rule.mode}) has no '<provider>__' prefix; "
+                f"use '*__{rule.match}' or '<provider>__{rule.match}'"
+            )
+        for earlier_idx in range(idx):
+            earlier = rules[earlier_idx]
+            if _glob_subsumes(earlier.match, rule.match):
+                warnings.append(
+                    f"policy rule #{idx + 1} ({rule.match}={rule.mode}) is unreachable: "
+                    f"shadowed by earlier rule #{earlier_idx + 1} ({earlier.match}={earlier.mode})"
+                )
+                break
+
+    if known_tools:
+        for pat in allowed_tools:
+            if isinstance(pat, str) and not any(_glob_match(tool, pat) for tool in known_tools):
+                warnings.append(
+                    f"allowed_tools pattern {pat!r} matches 0 known tools"
+                )
+        for idx, rule in enumerate(rules):
+            if not any(_glob_match(tool, rule.match) for tool in known_tools):
+                warnings.append(
+                    f"policy rule #{idx + 1} ({rule.match}={rule.mode}) matches 0 known tools"
+                )
+
+    return warnings
 
 
 @dataclass(frozen=True)
@@ -104,8 +359,8 @@ def classify_tool(
 
 
 def tool_matches_allowlist(exposed_name: str, allowed_tools: Sequence[str]) -> bool:
-    """Return True if `exposed_name` matches any glob pattern in `allowed_tools`."""
-    return any(fnmatchcase(exposed_name, pat) for pat in allowed_tools)
+    """Return True if `exposed_name` matches any glob pattern in `allowed_tools` (case-insensitive)."""
+    return any(_glob_match(exposed_name, pat) for pat in allowed_tools)
 
 
 def evaluate_tool_policy(
@@ -159,7 +414,9 @@ __all__ = [
     "VALID_GRANT_MODES",
     "VALID_POLICY_RULE_MODES",
     "classify_tool",
+    "effective_mode_summary",
     "evaluate_tool_policy",
+    "lint_policy_rules",
     "make_exposed_name",
     "resolve_effective_mode",
     "split_exposed_name",

@@ -7,6 +7,7 @@ import io
 import json
 import os
 import secrets
+import shutil
 import socket
 import sys
 import tempfile
@@ -18,6 +19,8 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
+
+from tests.test_bouncer import _unix_json
 
 from bouncer.cli import _parse_allow_providers, build_parser, main as cli_main
 from bouncer.config import (
@@ -301,14 +304,23 @@ class ConfigAndValidationTests(unittest.TestCase):
             # Missing config returns defaults cleanly.
             empty = load_config(cfg_path)
             self.assertEqual(empty.server.port, 8090)
-            self.assertEqual(empty.server.allow_providers, ["*"])
+            self.assertFalse(hasattr(empty.server, "allow_providers"))
+            self.assertFalse(hasattr(empty.server, "ttl"))
+            self.assertFalse(hasattr(empty.server, "allow"))
             self.assertEqual(empty.providers, {})
 
-            # Default allow_providers=["*"] omits allow_providers from TOML and round-trips cleanly.
-            default_cfg_path = Path(tmpdir) / "default.toml"
-            save_config(BouncerConfig(), default_cfg_path)
-            self.assertNotIn("allow_providers", default_cfg_path.read_text(encoding="utf-8"))
-            self.assertEqual(load_config(default_cfg_path).server.allow_providers, ["*"])
+            # T27: Deprecated server keys (ttl, allow, allow_providers) warn and are ignored on load.
+            legacy_cfg_path = Path(tmpdir) / "legacy.toml"
+            legacy_cfg_path.write_text(
+                '[server]\nport = 8090\nttl = 1800\nallow = ["list_*"]\nallow_providers = ["linear"]\n',
+                encoding="utf-8",
+            )
+            err_buf = io.StringIO()
+            with mock.patch("sys.stderr", err_buf):
+                legacy_loaded = load_config(legacy_cfg_path)
+            self.assertEqual(legacy_loaded.server.port, 8090)
+            for dep in ("ttl", "allow", "allow_providers"):
+                self.assertIn(dep, err_buf.getvalue())
 
             cfg = BouncerConfig(
                 server=ServerConfig(
@@ -316,9 +328,6 @@ class ConfigAndValidationTests(unittest.TestCase):
                     port=8095,
                     owner="dmitry",
                     mode="readonly",
-                    ttl=1800.0,
-                    allow=["list_*", "get_*"],
-                    allow_providers=["linear", "custom"],
                     allow_dynamic_providers=False,
                 ),
                 providers={
@@ -346,7 +355,6 @@ class ConfigAndValidationTests(unittest.TestCase):
             )
             save_config(cfg, cfg_path)
             rendered_toml = cfg_path.read_text(encoding="utf-8")
-            self.assertIn('allow_providers = ["linear", "custom"]', rendered_toml)
             # Defaults omitted for `linear`, non-defaults emitted for `custom`.
             self.assertIn('read_tools = ["get_*", "list_*"]', rendered_toml)
             self.assertIn('write_tools = ["delete_*"]', rendered_toml)
@@ -355,7 +363,6 @@ class ConfigAndValidationTests(unittest.TestCase):
             self.assertIn("allow_unverified_pkce = true", rendered_toml)
             loaded = load_config(cfg_path)
             self.assertEqual(loaded, cfg)
-            self.assertEqual(loaded.server.allow_providers, ["linear", "custom"])
             self.assertEqual(loaded.providers["linear"].read_tools, [])
             self.assertTrue(loaded.providers["linear"].trust_annotations)
             self.assertFalse(loaded.providers["linear"].name_heuristic)
@@ -365,12 +372,6 @@ class ConfigAndValidationTests(unittest.TestCase):
             self.assertFalse(loaded.providers["custom"].trust_annotations)
             self.assertTrue(loaded.providers["custom"].name_heuristic)
             self.assertTrue(loaded.providers["custom"].allow_unverified_pkce)
-
-            # Invalid ServerConfig.allow_providers rejected.
-            with self.assertRaises(ValueError):
-                ServerConfig(allow_providers=[])
-            with self.assertRaises(ValueError):
-                ServerConfig(allow_providers=["Bad Name"])
 
             # C13: Deep recursive forbidden secret keys in TOML are rejected on load.
             forbidden_samples = [
@@ -440,7 +441,11 @@ class DynamicProvidersAndWebOAuthTests(unittest.TestCase):
         self.remote_apikey.server_close()
 
     def test_01_zero_provider_startup_dynamic_static_and_web_oauth_flow(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
+        sock_dir = Path(tempfile.mkdtemp(prefix="cd-", dir="/tmp"))
+        os.chmod(sock_dir, 0o700)
+        sock_path = sock_dir / "b.sock"
+        try:
+          with tempfile.TemporaryDirectory() as tmpdir:
             cfg_path = Path(tmpdir) / "bouncer.toml"
             store = InMemoryTokenStore()
             admin_secret = f"adm_{secrets.token_urlsafe(24)}"
@@ -457,6 +462,7 @@ class DynamicProvidersAndWebOAuthTests(unittest.TestCase):
                 token_store=store,
                 allow_dynamic_providers=True,
                 default_owner="local",
+                socket_path=sock_path,
             )
             srv.start_background()
             try:
@@ -470,8 +476,10 @@ class DynamicProvidersAndWebOAuthTests(unittest.TestCase):
                 )
                 slug_url = f"{srv.base_url}/mcp/{grant['token']}"
 
-                # Overview reports 0 providers + dynamic flags + config_path.
-                st_ov0, _, ov0, _ = http_json_request("GET", f"{srv.base_url}/admin/overview", headers=admin_hdr)
+                # TCP _admin bearer is rejected (F2/T24); Unix socket admin succeeds.
+                st_tcp, _, _, _ = http_json_request("GET", f"{srv.base_url}/admin/overview", headers=admin_hdr)
+                self.assertEqual(st_tcp, 401)
+                st_ov0, ov0 = _unix_json(sock_path, "GET", "/admin/overview")
                 self.assertEqual(st_ov0, 200)
                 assert ov0 is not None
                 self.assertEqual(ov0["providers"], [])
@@ -479,9 +487,10 @@ class DynamicProvidersAndWebOAuthTests(unittest.TestCase):
                 self.assertEqual(ov0["config_path"], str(cfg_path))
 
                 # 1. Dynamically add static X-API-Key provider (auth_scheme="").
-                st_add1, _, body_add1, _ = http_json_request(
+                st_add1, body_add1 = _unix_json(
+                    sock_path,
                     "POST",
-                    f"{srv.base_url}/admin/providers",
+                    "/admin/providers",
                     {
                         "name": "widgets",
                         "url": f"{self.remote_apikey.base_url}/mcp",
@@ -490,7 +499,6 @@ class DynamicProvidersAndWebOAuthTests(unittest.TestCase):
                         "auth_header": "X-API-Key",
                         "auth_scheme": "",
                     },
-                    admin_hdr,
                 )
                 self.assertEqual(st_add1, 201)
                 assert body_add1 is not None
@@ -522,26 +530,26 @@ class DynamicProvidersAndWebOAuthTests(unittest.TestCase):
                 self.assertNotIn("authorization", self.remote_apikey.seen_headers[-1])
 
                 # 2. Dynamically add OAuth provider + run Web UI /oauth/start -> /oauth/callback flow!
-                st_add2, _, body_add2, _ = http_json_request(
+                st_add2, body_add2 = _unix_json(
+                    sock_path,
                     "POST",
-                    f"{srv.base_url}/admin/providers",
+                    "/admin/providers",
                     {
                         "name": "linear",
                         "url": f"{self.remote_oauth.base_url}/mcp",
                         "auth": "oauth",
                         "scope": "read write",
                     },
-                    admin_hdr,
                 )
                 self.assertEqual(st_add2, 201)
                 assert body_add2 is not None
                 self.assertEqual(body_add2["status"], "missing")
 
-                st_start, _, start_body, _ = http_json_request(
+                st_start, start_body = _unix_json(
+                    sock_path,
                     "POST",
-                    f"{srv.base_url}/admin/providers/linear/oauth/start",
+                    "/admin/providers/linear/oauth/start",
                     {},
-                    admin_hdr,
                 )
                 self.assertEqual(st_start, 200)
                 assert start_body is not None
@@ -564,17 +572,13 @@ class DynamicProvidersAndWebOAuthTests(unittest.TestCase):
                 self.assertTrue(cb_loc.startswith("/?oauth_flash="), f"Unexpected redirect: {cb_loc!r}")
                 self.assertEqual(cb_hdrs.get("cache-control"), "no-store")
                 flash_id = parse_qs(urlsplit(cb_loc).query)["oauth_flash"][0]
-                st_fl, _, fl_body, _ = http_json_request(
-                    "GET", f"{srv.base_url}/admin/oauth-flash/{flash_id}", headers=admin_hdr
-                )
+                st_fl, fl_body = _unix_json(sock_path, "GET", f"/admin/oauth-flash/{flash_id}")
                 self.assertEqual(st_fl, 200)
                 assert fl_body is not None
                 self.assertTrue(fl_body["ok"])
                 self.assertEqual(fl_body["provider"], "linear")
                 # Flash is single-use.
-                st_fl2, _, _, _ = http_json_request(
-                    "GET", f"{srv.base_url}/admin/oauth-flash/{flash_id}", headers=admin_hdr
-                )
+                st_fl2, _ = _unix_json(sock_path, "GET", f"/admin/oauth-flash/{flash_id}")
                 self.assertEqual(st_fl2, 404)
 
                 # Replaying the exact same single-use state fails cleanly!
@@ -583,9 +587,7 @@ class DynamicProvidersAndWebOAuthTests(unittest.TestCase):
                 replay_loc = replay_hdrs.get("location", "")
                 self.assertTrue(replay_loc.startswith("/?oauth_flash="), f"Unexpected replay redirect: {replay_loc!r}")
                 replay_fid = parse_qs(urlsplit(replay_loc).query)["oauth_flash"][0]
-                st_rfl, _, rfl_body, _ = http_json_request(
-                    "GET", f"{srv.base_url}/admin/oauth-flash/{replay_fid}", headers=admin_hdr
-                )
+                st_rfl, rfl_body = _unix_json(sock_path, "GET", f"/admin/oauth-flash/{replay_fid}")
                 self.assertEqual(st_rfl, 200)
                 assert rfl_body is not None
                 self.assertFalse(rfl_body["ok"])
@@ -605,8 +607,8 @@ class DynamicProvidersAndWebOAuthTests(unittest.TestCase):
                 self.assertIn("widgets__get_widget", names2)
 
                 # Provider error callback redirects to /?oauth_flash=<id> with error details server-side.
-                st_start2, _, start_body2, _ = http_json_request(
-                    "POST", f"{srv.base_url}/admin/providers/linear/oauth/start", {}, admin_hdr
+                st_start2, start_body2 = _unix_json(
+                    sock_path, "POST", "/admin/providers/linear/oauth/start", {}
                 )
                 self.assertEqual(st_start2, 200)
                 assert start_body2 is not None
@@ -618,31 +620,29 @@ class DynamicProvidersAndWebOAuthTests(unittest.TestCase):
                 loc = err_cb_hdrs.get("location", "")
                 self.assertTrue(loc.startswith("/?oauth_flash="), f"Unexpected error redirect: {loc!r}")
                 err_fid = parse_qs(urlsplit(loc).query)["oauth_flash"][0]
-                st_efl, _, efl_body, _ = http_json_request(
-                    "GET", f"{srv.base_url}/admin/oauth-flash/{err_fid}", headers=admin_hdr
-                )
+                st_efl, efl_body = _unix_json(sock_path, "GET", f"/admin/oauth-flash/{err_fid}")
                 self.assertEqual(st_efl, 200)
                 assert efl_body is not None
                 self.assertFalse(efl_body["ok"])
                 self.assertEqual(efl_body["provider"], "linear")
                 self.assertIn("access_denied", efl_body["message"])
 
-                # 3. Remove providers: ?keep_credentials=1 keeps store entry; default deletes it.
-                st_rm1, _, rm1_body, _ = http_json_request(
+                # 3. T2: Remove ALWAYS deletes credentials even if ?keep_credentials=1 is passed!
+                st_rm1, rm1_body = _unix_json(
+                    sock_path,
                     "DELETE",
-                    f"{srv.base_url}/admin/providers/widgets?keep_credentials=1",
-                    headers=admin_hdr,
+                    "/admin/providers/widgets?keep_credentials=1",
                 )
                 self.assertEqual(st_rm1, 200)
                 assert rm1_body is not None
                 self.assertTrue(rm1_body["removed"])
-                self.assertFalse(rm1_body["credentials_deleted"])
-                self.assertIsNotNone(store.load("widgets"))
+                self.assertTrue(rm1_body["credentials_deleted"])
+                self.assertIsNone(store.load("widgets"))
 
-                st_rm2, _, rm2_body, _ = http_json_request(
+                st_rm2, rm2_body = _unix_json(
+                    sock_path,
                     "DELETE",
-                    f"{srv.base_url}/admin/providers/linear",
-                    headers=admin_hdr,
+                    "/admin/providers/linear",
                 )
                 self.assertEqual(st_rm2, 200)
                 assert rm2_body is not None
@@ -652,8 +652,8 @@ class DynamicProvidersAndWebOAuthTests(unittest.TestCase):
                 self.assertEqual(load_config(cfg_path).providers, {})
 
                 # Zero secret leakage in audit or overview.
-                _, _, audit_body, _ = http_json_request("GET", f"{srv.base_url}/admin/audit", headers=admin_hdr)
-                _, _, ov_end, _ = http_json_request("GET", f"{srv.base_url}/admin/overview", headers=admin_hdr)
+                _, audit_body = _unix_json(sock_path, "GET", "/admin/audit")
+                _, ov_end = _unix_json(sock_path, "GET", "/admin/overview")
                 blob = json.dumps(audit_body) + json.dumps(ov_end) + cfg_path.read_text(encoding="utf-8")
                 for secret in (
                     self.api_key_secret,
@@ -666,10 +666,14 @@ class DynamicProvidersAndWebOAuthTests(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+        finally:
+            shutil.rmtree(sock_dir, ignore_errors=True)
 
     def test_02_allow_dynamic_providers_false_blocks_crud_but_allows_oauth_start(self) -> None:
+        sock_dir = Path(tempfile.mkdtemp(prefix="cd2-", dir="/tmp"))
+        os.chmod(sock_dir, 0o700)
+        sock_path = sock_dir / "b.sock"
         admin_secret = f"adm_{secrets.token_urlsafe(24)}"
-        admin_hdr = {"Authorization": f"Bearer {admin_secret}"}
         store = InMemoryTokenStore()
         srv = BouncerServer(
             "127.0.0.1",
@@ -685,30 +689,31 @@ class DynamicProvidersAndWebOAuthTests(unittest.TestCase):
             ],
             token_store=store,
             allow_dynamic_providers=False,
+            socket_path=sock_path,
         )
         srv.start_background()
         try:
-            st_add, _, _, _ = http_json_request(
+            st_add, _ = _unix_json(
+                sock_path,
                 "POST",
-                f"{srv.base_url}/admin/providers",
+                "/admin/providers",
                 {"name": "other", "url": "https://mcp.example.com/mcp"},
-                admin_hdr,
             )
             self.assertEqual(st_add, 403)
 
-            st_del, _, _, _ = http_json_request(
+            st_del, _ = _unix_json(
+                sock_path,
                 "DELETE",
-                f"{srv.base_url}/admin/providers/linear",
-                headers=admin_hdr,
+                "/admin/providers/linear",
             )
             self.assertEqual(st_del, 403)
 
             # OAuth start is STILL allowed so users can connect admin-configured providers!
-            st_start, _, start_body, _ = http_json_request(
+            st_start, start_body = _unix_json(
+                sock_path,
                 "POST",
-                f"{srv.base_url}/admin/providers/linear/oauth/start",
+                "/admin/providers/linear/oauth/start",
                 {},
-                admin_hdr,
             )
             self.assertEqual(st_start, 200)
             assert start_body is not None
@@ -716,6 +721,7 @@ class DynamicProvidersAndWebOAuthTests(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+            shutil.rmtree(sock_dir, ignore_errors=True)
 
 
 class CliSubcommandsTests(unittest.TestCase):
@@ -836,13 +842,30 @@ class CliSubcommandsTests(unittest.TestCase):
                 self.assertNotEqual(rotated.access_token, old_at)
                 self.assertEqual(rotated.access_token, remote.valid_access_token)
 
-                # provider remove --keep-credentials then remove without flag
+                # T2: --keep-credentials is removed from `provider remove`; remove always deletes creds.
+                with self.assertRaises(SystemExit) as ctx_kc:
+                    self._run_cli(
+                        [
+                            "provider",
+                            "remove",
+                            "widgets",
+                            "--keep-credentials",
+                            "--config",
+                            cfg_file,
+                            "--socket-path",
+                            sock_file,
+                            "--token-store",
+                            "file",
+                            "--token-file",
+                            tok_file,
+                        ]
+                    )
+                self.assertEqual(ctx_kc.exception.code, 2)
                 rc_rm, out_rm, err_rm = self._run_cli(
                     [
                         "provider",
                         "remove",
                         "widgets",
-                        "--keep-credentials",
                         "--config",
                         cfg_file,
                         "--socket-path",
@@ -856,8 +879,8 @@ class CliSubcommandsTests(unittest.TestCase):
                 self.assertEqual(rc_rm, 0, err_rm)
                 rm_obj = json.loads(out_rm)
                 self.assertTrue(rm_obj["removed"])
-                self.assertFalse(rm_obj["credentials_deleted"])
-                self.assertIsNotNone(fs.load("widgets"))
+                self.assertTrue(rm_obj["credentials_deleted"])
+                self.assertIsNone(fs.load("widgets"))
 
                 # R14: serve parser works with 0 --provider flags and --no-config / --no-dynamic-providers;
                 # --allow-provider lives on `grant create` (and is rejected on `serve`).

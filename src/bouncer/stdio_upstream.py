@@ -7,7 +7,13 @@ import contextlib
 import json
 import os
 import queue
+import re
+import select
+import shutil
+import signal
+import stat
 import subprocess
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -19,13 +25,13 @@ from .protocol import SecretRedactor
 DEFAULT_PROTOCOL_VERSION = "2025-11-25"
 DEFAULT_MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 DEFAULT_CLIENT_NAME = "bouncer"
-DEFAULT_CLIENT_VERSION = "0.1.1"
+DEFAULT_CLIENT_VERSION = "0.1.2"
 DEFAULT_BASE_BACKOFF_S = 0.25
 DEFAULT_MAX_BACKOFF_S = 5.0
 DEFAULT_HEALTHY_RESET_S = 10.0
 DEFAULT_STDERR_MAX_LINES = 20
 DEFAULT_STDERR_MAX_BYTES = 4096
-DEFAULT_SHUTDOWN_TIMEOUT_S = 2.0
+DEFAULT_SHUTDOWN_TIMEOUT_S = 1.0
 MAX_TOOLS_LIST_PAGES = 10
 
 SAFE_BASE_ENV_KEYS: tuple[str, ...] = (
@@ -39,9 +45,57 @@ SAFE_BASE_ENV_KEYS: tuple[str, ...] = (
     "SSL_CERT_DIR",
 )
 
+_SECRET_ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*_(TOKEN|KEY)$")
+_PROVIDER_PREFIX_RE = re.compile(r"[^A-Za-z0-9_-]+")
 _MIN_LITERAL_SCRUB_LEN = 4
 _NOTIFICATION_QUEUE_MAXSIZE = 1024
-_OVERSIZED_DRAIN_CHUNK = 65536
+_REPLY_QUEUE_MAXSIZE = 32
+_RAW_READ_CHUNK = 65536
+_SELECT_POLL_S = 0.1
+
+
+def _sanitize_cancel_reason(reason: Any) -> str | None:
+    """Sanitize a cancellation reason string (strip control chars, cap length)."""
+    if not isinstance(reason, str):
+        return None
+    cleaned = "".join(ch for ch in reason if ord(ch) >= 0x20 and ord(ch) != 0x7F).strip()
+    if not cleaned:
+        return None
+    return cleaned[:256]
+
+
+def _pgid_alive(pgid: int) -> bool:
+    """Return True if any process in process group `pgid` is still alive."""
+    if not hasattr(os, "killpg") or pgid <= 0:
+        return False
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _signal_process_group(pgid: int, proc: subprocess.Popen[bytes], sig: int) -> None:
+    """Best-effort signal the entire child process group, falling back to `proc`."""
+    signaled_group = False
+    if hasattr(os, "killpg") and pgid > 0:
+        try:
+            os.killpg(pgid, sig)
+            signaled_group = True
+        except ProcessLookupError:
+            signaled_group = True
+        except (PermissionError, OSError):
+            signaled_group = False
+    if not signaled_group and proc.poll() is None:
+        with contextlib.suppress(ProcessLookupError, OSError):
+            if sig == getattr(signal, "SIGKILL", 9):
+                proc.kill()
+            else:
+                proc.terminate()
 
 
 class StdioTransportError(RuntimeError):
@@ -95,9 +149,13 @@ class _PendingWaiter:
 class _ProcState:
     generation: int
     proc: subprocess.Popen[bytes]
+    pgid: int
     stdin: Any
     stdout: Any
     stderr: Any
+    stdout_fd: int
+    stderr_fd: int
+    stop_event: threading.Event = field(default_factory=threading.Event)
     started_at: float | None = None
     initialized: bool = False
     stopping: bool = False
@@ -161,6 +219,7 @@ class StdioMcpClient:
         self._generation = 0
         self._next_request_id = 0
         self._pending: dict[int, _PendingWaiter] = {}
+        self._cancel_map: dict[tuple[str, Any], int] = {}
 
         self._launch_count = 0
         self._restart_count = 0
@@ -179,9 +238,15 @@ class StdioMcpClient:
 
         self._notif_queue: queue.Queue[dict[str, Any] | None] | None = None
         self._notif_thread: threading.Thread | None = None
+        self._reply_queue: queue.Queue[tuple[_ProcState, dict[str, Any]] | None] | None = None
+        self._reply_thread: threading.Thread | None = None
+
+        self._owned_cwd: str | None = None
 
         if secret_env:
             self.set_secrets(secret_env)
+        else:
+            self._rebuild_redactor_locked({})
 
     # ------------------------------------------------------------------
     # Context manager & configuration
@@ -203,9 +268,31 @@ class StdioMcpClient:
             return self._server_protocol_version
 
     def set_secrets(self, secret_env: Mapping[str, str]) -> None:
-        """Update dynamic secret environment variables injected into the child process."""
-        cleaned = {str(k): str(v) for k, v in secret_env.items()}
-        values = [v for v in cleaned.values() if isinstance(v, str) and v]
+        """Update dynamic secret environment variables injected into the child process (T1).
+
+        All keys MUST match `^[A-Z][A-Z0-9_]*_(TOKEN|KEY)$`.
+        """
+        cleaned: dict[str, str] = {}
+        for k, v in secret_env.items():
+            key = str(k)
+            if not _SECRET_ENV_KEY_RE.match(key):
+                raise ValueError(
+                    f"Invalid secret environment variable name {key!r}: "
+                    "must match ^[A-Z][A-Z0-9_]*_(TOKEN|KEY)$"
+                )
+            cleaned[key] = str(v)
+
+        with self._state_lock:
+            self._secret_env = cleaned
+            self._rebuild_redactor_locked(cleaned)
+
+    def _rebuild_redactor_locked(self, secret_env: Mapping[str, str]) -> None:
+        # T18: Scrub both injected secret_env values and static config.env values from stderr/last_error.
+        values = [
+            v
+            for v in (*self._config.env.values(), *secret_env.values())
+            if isinstance(v, str) and v
+        ]
         redactor = SecretRedactor(values)
         short = tuple(
             sorted(
@@ -214,23 +301,21 @@ class StdioMcpClient:
                 reverse=True,
             )
         )
-        with self._state_lock:
-            self._secret_env = cleaned
-            with self._stderr_lock:
-                self._redactor = redactor
-                self._short_secrets = short
-                if self._stderr_lines:
-                    rescanned: collections.deque[tuple[str, int]] = collections.deque()
-                    total = 0
-                    for line, _ in self._stderr_lines:
-                        scrubbed = self._scrub_with(line, redactor, short)
-                        b_len = len(scrubbed.encode("utf-8"))
-                        rescanned.append((scrubbed, b_len))
-                        total += b_len
-                    self._stderr_lines = rescanned
-                    self._stderr_total_bytes = total
-            if self._last_error:
-                self._last_error = self._scrub_with(self._last_error, redactor, short)
+        with self._stderr_lock:
+            self._redactor = redactor
+            self._short_secrets = short
+            if self._stderr_lines:
+                rescanned: collections.deque[tuple[str, int]] = collections.deque()
+                total = 0
+                for line, _ in self._stderr_lines:
+                    scrubbed = self._scrub_with(line, redactor, short)
+                    b_len = len(scrubbed.encode("utf-8"))
+                    rescanned.append((scrubbed, b_len))
+                    total += b_len
+                self._stderr_lines = rescanned
+                self._stderr_total_bytes = total
+        if self._last_error:
+            self._last_error = self._scrub_with(self._last_error, redactor, short)
 
     def stderr_tail(self) -> list[str]:
         """Return a snapshot of the bounded, secret-scrubbed stderr ring buffer."""
@@ -257,7 +342,7 @@ class StdioMcpClient:
             }
 
     # ------------------------------------------------------------------
-    # Secret scrubbing & environment isolation
+    # Secret scrubbing & environment / cwd isolation
     # ------------------------------------------------------------------
 
     @staticmethod
@@ -289,8 +374,34 @@ class StdioMcpClient:
                 env[key] = val
         return env
 
+    def _resolve_child_cwd(self) -> str:
+        """Return explicit `config.cwd` or a dedicated empty `0o700` private directory (T23)."""
+        if self._config.cwd is not None:
+            return self._config.cwd
+        existing = self._owned_cwd
+        if existing is not None:
+            try:
+                st = os.lstat(existing)
+                if (
+                    stat.S_ISDIR(st.st_mode)
+                    and not stat.S_ISLNK(st.st_mode)
+                    and (not hasattr(os, "geteuid") or st.st_uid == os.geteuid())
+                ):
+                    if (stat.S_IMODE(st.st_mode) & 0o077) != 0:
+                        os.chmod(existing, 0o700)
+                    return existing
+            except OSError:
+                self._owned_cwd = None
+
+        safe_provider = _PROVIDER_PREFIX_RE.sub("_", self._config.provider)[:32] or "upstream"
+        private_dir = tempfile.mkdtemp(prefix=f"bouncer-stdio-{safe_provider}-")
+        with contextlib.suppress(OSError):
+            os.chmod(private_dir, 0o700)
+        self._owned_cwd = private_dir
+        return private_dir
+
     # ------------------------------------------------------------------
-    # Notification dispatcher (never blocks stdout reader thread)
+    # Notification & bounded server-request reply dispatchers
     # ------------------------------------------------------------------
 
     def _ensure_notification_dispatcher(self) -> None:
@@ -342,6 +453,52 @@ class StdioMcpClient:
                 q.get_nowait()
             with contextlib.suppress(queue.Full):
                 q.put_nowait(msg)
+
+    def _ensure_reply_dispatcher(self) -> queue.Queue[tuple[_ProcState, dict[str, Any]] | None] | None:
+        """Lazily start a single bounded worker for server-initiated JSON-RPC replies (T30)."""
+        with self._state_lock:
+            if self._closed:
+                return None
+            if (
+                self._reply_queue is not None
+                and self._reply_thread is not None
+                and self._reply_thread.is_alive()
+            ):
+                return self._reply_queue
+            q: queue.Queue[tuple[_ProcState, dict[str, Any]] | None] = queue.Queue(
+                maxsize=_REPLY_QUEUE_MAXSIZE
+            )
+            self._reply_queue = q
+            thread = threading.Thread(
+                target=self._reply_worker,
+                args=(q,),
+                name=f"bouncer-stdio-reply-{self._config.provider}",
+                daemon=True,
+            )
+            self._reply_thread = thread
+            thread.start()
+            return q
+
+    def _reply_worker(
+        self,
+        q: queue.Queue[tuple[_ProcState, dict[str, Any]] | None],
+    ) -> None:
+        while True:
+            item = q.get()
+            if item is None:
+                return
+            state, reply = item
+            if state.stopping or state.stop_event.is_set():
+                continue
+            with contextlib.suppress(StdioTransportError):
+                self._write_json_line(state, reply)
+
+    def _enqueue_server_reply(self, state: _ProcState, reply: dict[str, Any]) -> None:
+        q = self._ensure_reply_dispatcher()
+        if q is None:
+            return
+        with contextlib.suppress(queue.Full):
+            q.put_nowait((state, reply))
 
     # ------------------------------------------------------------------
     # Lifecycle: start, handshake, backoff, crash recovery, close
@@ -398,7 +555,7 @@ class StdioMcpClient:
                     and existing.proc.poll() is None
                 ):
                     return existing
-                if existing.proc.poll() is not None:
+                if existing.proc.poll() is not None or existing.stopping:
                     if not existing.crash_recorded and not existing.stopping:
                         existing.crash_recorded = True
                         self._record_crash_locked(
@@ -406,6 +563,7 @@ class StdioMcpClient:
                             error_msg="stdio upstream process exited unexpectedly",
                         )
                     existing.stopping = True
+                    existing.stop_event.set()
                     self._current = None
                     dead_existing = existing
                     dead_waiters = self._pop_generation_waiters_locked(existing.generation)
@@ -417,7 +575,7 @@ class StdioMcpClient:
                 StdioTransportError("stdio upstream process exited unexpectedly"),
             )
         if dead_existing is not None:
-            self._teardown_state(dead_existing)
+            self._terminate_process_unlocked(dead_existing, term_timeout_s=0.3)
 
         # Wait out any exponential restart backoff while respecting caller deadline & close().
         wait_s = next_restart_at - time.monotonic()
@@ -441,18 +599,30 @@ class StdioMcpClient:
 
         self._ensure_notification_dispatcher()
 
-        # Clear stale stderr ring buffer on fresh launch? Keep buffer bounded; fresh launch is cleaner.
-        argv = [self._config.command, *self._config.args]
+        cmd = self._config.command
+        if os.sep not in cmd:
+            resolved = shutil.which(cmd, path=os.environ.get("PATH", ""))
+            if resolved is None:
+                err_msg = self._scrub(
+                    f"failed to start stdio upstream '{self._config.provider}': command '{cmd}' not found on host PATH"
+                )
+                with self._state_lock:
+                    self._record_crash_locked(started_at=None, error_msg=err_msg)
+                raise StdioTransportError(err_msg)
+            cmd = resolved
+        argv = [cmd, *self._config.args]
         child_env = self._build_child_env()
         try:
+            child_cwd = self._resolve_child_cwd()
             proc = subprocess.Popen(
                 argv,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 env=child_env,
-                cwd=self._config.cwd,
+                cwd=child_cwd,
                 shell=False,
+                start_new_session=True,
             )
         except OSError as exc:
             err_msg = self._scrub(f"failed to start stdio upstream '{self._config.provider}': {exc}")
@@ -466,9 +636,16 @@ class StdioMcpClient:
                 f"stdio upstream '{self._config.provider}' did not expose stdio pipes"
             )
 
+        stdout_fd = proc.stdout.fileno()
+        stderr_fd = proc.stderr.fileno()
+        if hasattr(os, "set_blocking"):
+            with contextlib.suppress(OSError):
+                os.set_blocking(stdout_fd, False)
+            with contextlib.suppress(OSError):
+                os.set_blocking(stderr_fd, False)
+
         with self._state_lock:
             if self._closed:
-                # Closed while Popen was in flight; clean up immediately.
                 self._terminate_proc_raw(proc)
                 raise StdioTransportError("stdio upstream client is closed")
             self._generation += 1
@@ -479,9 +656,12 @@ class StdioMcpClient:
             state = _ProcState(
                 generation=gen,
                 proc=proc,
+                pgid=proc.pid,
                 stdin=proc.stdin,
                 stdout=proc.stdout,
                 stderr=proc.stderr,
+                stdout_fd=stdout_fd,
+                stderr_fd=stderr_fd,
             )
             self._current = state
 
@@ -515,11 +695,12 @@ class StdioMcpClient:
                     state.crash_recorded = True
                     self._record_crash_locked(started_at=None, error_msg=err_detail)
                 state.stopping = True
+                state.stop_event.set()
                 if self._current is state:
                     self._current = None
                 waiters = self._pop_generation_waiters_locked(state.generation)
             self._fail_waiters(waiters, StdioTransportError(err_detail))
-            self._teardown_state(state)
+            self._terminate_process_unlocked(state, term_timeout_s=min(self._shutdown_timeout_s, 0.3))
             if isinstance(exc, StdioTransportError):
                 raise
             raise StdioTransportError(err_detail) from exc
@@ -584,7 +765,7 @@ class StdioMcpClient:
             self._last_error = error_msg
 
     # ------------------------------------------------------------------
-    # I/O: serialized stdin writes, stdout reader thread, stderr drain
+    # I/O: serialized stdin writes, raw fd select/read stdout & stderr
     # ------------------------------------------------------------------
 
     def _write_json_line(self, state: _ProcState, payload: dict[str, Any]) -> None:
@@ -592,7 +773,7 @@ class StdioMcpClient:
             "utf-8"
         )
         with self._write_lock:
-            if state.stopping:
+            if state.stopping or state.stop_event.is_set():
                 raise StdioTransportError("stdio upstream process is stopping")
             try:
                 state.stdin.write(encoded)
@@ -602,49 +783,138 @@ class StdioMcpClient:
                     "stdio upstream process exited unexpectedly"
                 ) from exc
 
+    @staticmethod
+    def _drain_ready_nonblocking(fd: int, buf: bytearray, *, max_chunks: int = 16) -> bool:
+        """Read immediately available non-blocking bytes into `buf`. Returns True if any bytes read."""
+        got_any = False
+        for _ in range(max_chunks):
+            try:
+                r, _, _ = select.select([fd], [], [], 0.0)
+            except (OSError, ValueError):
+                break
+            if not r:
+                break
+            try:
+                chunk = os.read(fd, _RAW_READ_CHUNK)
+            except BlockingIOError:
+                break
+            except OSError:
+                break
+            if not chunk:
+                break
+            buf.extend(chunk)
+            got_any = True
+        return got_any
+
     def _stdout_reader_loop(self, state: _ProcState) -> None:
-        stdout = state.stdout
+        stdout_fd = state.stdout_fd
         max_bytes = self._config.max_response_bytes
-        read_limit = max_bytes + 2  # accommodates payload up to max_bytes + \r\n
+        drain_cap = max(max_bytes * 4, 16 * 1024 * 1024)
+        buf = bytearray()
+        discarding = False
+        discarded_bytes = 0
+        discard_idle_ticks = 0
 
         try:
-            while True:
+            while not state.stop_event.is_set():
                 try:
-                    raw = stdout.readline(read_limit)
+                    readable, _, _ = select.select([stdout_fd], [], [], _SELECT_POLL_S)
                 except (OSError, ValueError):
                     break
-                if not raw:
-                    break
 
-                if raw.endswith(b"\n"):
-                    line = raw[:-1]
-                    if line.endswith(b"\r"):
-                        line = line[:-1]
-                    if len(line) > max_bytes:
-                        self._handle_oversized_frame(state, max_bytes)
-                        continue
-                elif len(raw) >= read_limit:
-                    # Exceeded max_response_bytes without hitting newline.
-                    self._handle_oversized_frame(state, max_bytes)
-                    if not self._drain_oversized_line(stdout, max_bytes):
-                        # Child is streaming unbounded non-newline data; kill it.
-                        with contextlib.suppress(OSError):
-                            state.proc.terminate()
+                if not readable:
+                    if discarding:
+                        discard_idle_ticks += 1
+                        if discard_idle_ticks >= 5:
+                            self._abort_oversized_stream(state, max_bytes)
+                            break
+                    if state.proc.poll() is not None:
+                        if not discarding:
+                            self._drain_ready_nonblocking(stdout_fd, buf)
+                            self._flush_complete_lines(state, buf, max_bytes)
+                            if buf:
+                                line = bytes(buf[:-1] if buf.endswith(b"\r") else buf)
+                                buf.clear()
+                                if len(line) > max_bytes:
+                                    self._handle_oversized_frame(state, max_bytes)
+                                elif line.strip():
+                                    self._dispatch_stdout_line(state, line)
                         break
                     continue
-                else:
-                    # Final partial line right before EOF.
-                    line = raw[:-1] if raw.endswith(b"\r") else raw
-                    if len(line) > max_bytes:
-                        self._handle_oversized_frame(state, max_bytes)
-                        continue
 
-                if not line or not line.strip():
+                try:
+                    chunk = os.read(stdout_fd, _RAW_READ_CHUNK)
+                except BlockingIOError:
                     continue
+                except OSError:
+                    break
 
-                self._dispatch_stdout_line(state, line)
+                if not chunk:
+                    if buf and not discarding:
+                        line = bytes(buf[:-1] if buf.endswith(b"\r") else buf)
+                        buf.clear()
+                        if len(line) > max_bytes:
+                            self._handle_oversized_frame(state, max_bytes)
+                        elif line.strip():
+                            self._dispatch_stdout_line(state, line)
+                    break
+
+                if discarding:
+                    discard_idle_ticks = 0
+                    nl = chunk.find(b"\n")
+                    if nl != -1:
+                        discarding = False
+                        discarded_bytes = 0
+                        # Resync complete: fail oversized waiters AFTER draining past '\n'.
+                        self._handle_oversized_frame(state, max_bytes)
+                        rest = chunk[nl + 1 :]
+                        if rest:
+                            buf.extend(rest)
+                        else:
+                            continue
+                    else:
+                        discarded_bytes += len(chunk)
+                        if discarded_bytes >= drain_cap:
+                            self._abort_oversized_stream(state, max_bytes)
+                            break
+                        continue
+                else:
+                    buf.extend(chunk)
+
+                # Extract complete newline-delimited frames; detect oversized lines cleanly.
+                oversized_pending = self._flush_complete_lines(state, buf, max_bytes)
+                if oversized_pending:
+                    discarded_bytes = len(buf)
+                    buf.clear()
+                    discarding = True
+                    discard_idle_ticks = 0
+                    if discarded_bytes >= drain_cap:
+                        self._abort_oversized_stream(state, max_bytes)
+                        break
         finally:
             self._handle_process_exit(state)
+
+    def _flush_complete_lines(
+        self,
+        state: _ProcState,
+        buf: bytearray,
+        max_bytes: int,
+    ) -> bool:
+        """Dispatch all complete lines in `buf`. Returns True if remaining partial line exceeds `max_bytes`."""
+        while True:
+            nl = buf.find(b"\n")
+            if nl != -1:
+                line_len = nl - 1 if (nl > 0 and buf[nl - 1] == 0x0D) else nl
+                if line_len > max_bytes:
+                    del buf[: nl + 1]
+                    self._handle_oversized_frame(state, max_bytes)
+                    continue
+                line = bytes(buf[:line_len])
+                del buf[: nl + 1]
+                if line and line.strip():
+                    self._dispatch_stdout_line(state, line)
+                continue
+            return len(buf) > max_bytes
 
     def _handle_oversized_frame(self, state: _ProcState, max_bytes: int) -> None:
         err = StdioTransportError(
@@ -655,22 +925,20 @@ class StdioMcpClient:
             waiters = self._pop_generation_waiters_locked(state.generation)
         self._fail_waiters(waiters, err)
 
-    @staticmethod
-    def _drain_oversized_line(stdout: Any, max_bytes: int) -> bool:
-        """Discard remainder of an oversized line until newline or cap. Returns True if resynced."""
-        drain_cap = max(max_bytes * 4, 16 * 1024 * 1024)
-        drained = 0
-        while drained < drain_cap:
-            try:
-                chunk = stdout.readline(_OVERSIZED_DRAIN_CHUNK)
-            except (OSError, ValueError):
-                return False
-            if not chunk:
-                return False
-            drained += len(chunk)
-            if chunk.endswith(b"\n"):
-                return True
-        return False
+    def _abort_oversized_stream(self, state: _ProcState, max_bytes: int) -> None:
+        """Detach and terminate a child streaming unbounded oversized output before waking waiters (T30)."""
+        err = StdioTransportError(
+            f"stdio upstream '{self._config.provider}' response exceeded {max_bytes} byte limit"
+        )
+        with self._state_lock:
+            state.stopping = True
+            state.stop_event.set()
+            if self._current is state:
+                self._current = None
+            self._last_error = err.detail
+            waiters = self._pop_generation_waiters_locked(state.generation)
+        self._fail_waiters(waiters, err)
+        _signal_process_group(state.pgid, state.proc, signal.SIGTERM)
 
     def _dispatch_stdout_line(self, state: _ProcState, line: bytes) -> None:
         try:
@@ -709,7 +977,7 @@ class StdioMcpClient:
             self._enqueue_notification(decoded)
             return
 
-        # Server-initiated request (both method and id): reply to ping cleanly off-band.
+        # Server-initiated request (both method and id): reply via bounded single worker (T30).
         if has_method and has_id:
             method = decoded["method"]
             req_id = decoded["id"]
@@ -724,38 +992,81 @@ class StdioMcpClient:
                         "message": f"Method not supported by client: {method}",
                     },
                 }
-            threading.Thread(
-                target=self._safe_reply,
-                args=(state, reply),
-                name=f"bouncer-stdio-reply-{self._config.provider}",
-                daemon=True,
-            ).start()
-
-    def _safe_reply(self, state: _ProcState, reply: dict[str, Any]) -> None:
-        with contextlib.suppress(StdioTransportError):
-            self._write_json_line(state, reply)
+            self._enqueue_server_reply(state, reply)
 
     def _stderr_drain_loop(self, state: _ProcState) -> None:
-        stderr = state.stderr
-        max_line_read = max(self._stderr_max_bytes, 4096) + 2
-        while True:
+        stderr_fd = state.stderr_fd
+        max_line_bytes = max(self._stderr_max_bytes, 4096)
+        buf = bytearray()
+        discarding = False
+
+        while not state.stop_event.is_set():
             try:
-                raw = stderr.readline(max_line_read)
+                readable, _, _ = select.select([stderr_fd], [], [], _SELECT_POLL_S)
             except (OSError, ValueError):
                 break
-            if not raw:
+
+            if not readable:
+                if state.proc.poll() is not None:
+                    self._drain_ready_nonblocking(stderr_fd, buf, max_chunks=4)
+                    self._drain_stderr_buf(buf, max_line_bytes, discarding=discarding, flush_partial=True)
+                    break
+                continue
+
+            try:
+                chunk = os.read(stderr_fd, _RAW_READ_CHUNK)
+            except BlockingIOError:
+                continue
+            except OSError:
                 break
-            # If a single stderr line exceeds our cap without newline, drain the rest cleanly.
-            if not raw.endswith(b"\n") and len(raw) >= max_line_read:
-                while True:
-                    try:
-                        extra = stderr.readline(_OVERSIZED_DRAIN_CHUNK)
-                    except (OSError, ValueError):
-                        extra = b""
-                    if not extra or extra.endswith(b"\n"):
-                        break
-            text = raw.decode("utf-8", errors="replace").rstrip("\r\n")
-            self._append_stderr_line(text)
+
+            if not chunk:
+                self._drain_stderr_buf(buf, max_line_bytes, discarding=discarding, flush_partial=True)
+                break
+
+            if discarding:
+                nl = chunk.find(b"\n")
+                if nl == -1:
+                    continue
+                discarding = False
+                chunk = chunk[nl + 1 :]
+                if not chunk:
+                    continue
+
+            buf.extend(chunk)
+            discarding = self._drain_stderr_buf(
+                buf, max_line_bytes, discarding=False, flush_partial=False
+            )
+
+    def _drain_stderr_buf(
+        self,
+        buf: bytearray,
+        max_line_bytes: int,
+        *,
+        discarding: bool,
+        flush_partial: bool,
+    ) -> bool:
+        while True:
+            nl = buf.find(b"\n")
+            if nl != -1:
+                raw_line = bytes(buf[:nl])
+                del buf[: nl + 1]
+                text = raw_line.decode("utf-8", errors="replace").rstrip("\r")
+                self._append_stderr_line(text)
+                continue
+            if len(buf) >= max_line_bytes:
+                raw_line = bytes(buf[:max_line_bytes])
+                buf.clear()
+                text = raw_line.decode("utf-8", errors="replace").rstrip("\r")
+                self._append_stderr_line(text)
+                return True
+            if flush_partial and buf and not discarding:
+                raw_line = bytes(buf)
+                buf.clear()
+                text = raw_line.decode("utf-8", errors="replace").rstrip("\r")
+                if text:
+                    self._append_stderr_line(text)
+            return discarding
 
     def _append_stderr_line(self, line: str) -> None:
         with self._stderr_lock:
@@ -782,6 +1093,8 @@ class StdioMcpClient:
             waiters = self._pop_generation_waiters_locked(state.generation)
             if not state.stopping and not self._closed:
                 unexpected = True
+                state.stopping = True
+                state.stop_event.set()
                 if self._current is state:
                     self._current = None
                 if not state.crash_recorded:
@@ -796,17 +1109,18 @@ class StdioMcpClient:
                 waiters,
                 StdioTransportError("stdio upstream process exited unexpectedly"),
             )
-            # Reap exited child (or terminate if it only closed stdout) to avoid zombies.
-            rc = self._reap_after_eof(state.proc)
+            # Reap exited child and kill any lingering grandchildren in its process group (T9).
             with self._write_lock:
                 with contextlib.suppress(OSError, ValueError):
                     state.stdin.close()
+            rc = self._reap_and_kill_group(state.pgid, state.proc)
             if state.stderr_thread is not None and state.stderr_thread is not threading.current_thread():
-                state.stderr_thread.join(timeout=0.3)
+                state.stderr_thread.join(timeout=0.4)
             with contextlib.suppress(OSError, ValueError):
                 state.stdout.close()
-            with contextlib.suppress(OSError, ValueError):
-                state.stderr.close()
+            if state.stderr_thread is None or not state.stderr_thread.is_alive():
+                with contextlib.suppress(OSError, ValueError):
+                    state.stderr.close()
 
             tail = self.stderr_tail()
             diag = f"stdio upstream process exited unexpectedly (exit code {rc})"
@@ -814,30 +1128,64 @@ class StdioMcpClient:
                 diag = f"{diag}: {' | '.join(tail[-3:])}"
             with self._state_lock:
                 self._last_error = self._scrub(diag)
+        elif state.stopping and not self._closed:
+            # Stopped due to e.g. oversized stream abort: ensure group is killed & reaped.
+            with self._write_lock:
+                with contextlib.suppress(OSError, ValueError):
+                    state.stdin.close()
+            self._reap_and_kill_group(state.pgid, state.proc)
+            if state.stderr_thread is not None and state.stderr_thread is not threading.current_thread():
+                state.stderr_thread.join(timeout=0.4)
+            with contextlib.suppress(OSError, ValueError):
+                state.stdout.close()
+            if state.stderr_thread is None or not state.stderr_thread.is_alive():
+                with contextlib.suppress(OSError, ValueError):
+                    state.stderr.close()
 
     @staticmethod
-    def _reap_after_eof(proc: subprocess.Popen[bytes]) -> int | None:
-        try:
-            return proc.wait(timeout=0.5)
-        except subprocess.TimeoutExpired:
-            with contextlib.suppress(ProcessLookupError, OSError):
-                proc.terminate()
-            try:
-                return proc.wait(timeout=1.0)
-            except subprocess.TimeoutExpired:
-                with contextlib.suppress(ProcessLookupError, OSError):
-                    proc.kill()
+    def _reap_and_kill_group(
+        pgid: int,
+        proc: subprocess.Popen[bytes],
+        *,
+        term_timeout_s: float = 0.5,
+    ) -> int | None:
+        """Reap `proc` and ensure all processes in `pgid` are terminated (SIGTERM -> SIGKILL)."""
+        rc = proc.poll()
+        if rc is None or _pgid_alive(pgid):
+            _signal_process_group(pgid, proc, signal.SIGTERM)
+            deadline = time.monotonic() + max(0.05, term_timeout_s)
+            while time.monotonic() < deadline:
+                rc = proc.poll()
+                if rc is not None and not _pgid_alive(pgid):
+                    return rc
+                time.sleep(0.02)
+            rc = proc.poll()
+            if rc is None or _pgid_alive(pgid):
+                _signal_process_group(pgid, proc, signal.SIGKILL)
                 with contextlib.suppress(subprocess.TimeoutExpired, OSError):
-                    return proc.wait(timeout=1.0)
-                return proc.poll()
+                    rc = proc.wait(timeout=0.5)
+                kill_deadline = time.monotonic() + 0.2
+                while _pgid_alive(pgid) and time.monotonic() < kill_deadline:
+                    time.sleep(0.02)
+                if rc is None:
+                    rc = proc.poll()
+        else:
+            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                rc = proc.wait(timeout=0.2)
+        return rc
 
     def _pop_generation_waiters_locked(self, generation: int) -> list[_PendingWaiter]:
         popped: list[_PendingWaiter] = []
         to_delete = [
             req_id for req_id, waiter in self._pending.items() if waiter.generation == generation
         ]
+        deleted_set = set(to_delete)
         for req_id in to_delete:
             popped.append(self._pending.pop(req_id))
+        if deleted_set and self._cancel_map:
+            stale_cancel = [k for k, rid in self._cancel_map.items() if rid in deleted_set]
+            for k in stale_cancel:
+                self._cancel_map.pop(k, None)
         return popped
 
     @staticmethod
@@ -850,19 +1198,11 @@ class StdioMcpClient:
         if proc.stdin is not None:
             with contextlib.suppress(OSError, ValueError):
                 proc.stdin.close()
-        if proc.poll() is None:
-            with contextlib.suppress(ProcessLookupError, OSError):
-                proc.terminate()
-            try:
-                proc.wait(timeout=self._shutdown_timeout_s)
-            except subprocess.TimeoutExpired:
-                with contextlib.suppress(ProcessLookupError, OSError):
-                    proc.kill()
-                with contextlib.suppress(subprocess.TimeoutExpired, OSError):
-                    proc.wait(timeout=2.0)
-        else:
-            with contextlib.suppress(OSError):
-                proc.wait(timeout=1.0)
+        self._reap_and_kill_group(
+            proc.pid,
+            proc,
+            term_timeout_s=min(self._shutdown_timeout_s, 1.0),
+        )
         if proc.stdout is not None:
             with contextlib.suppress(OSError, ValueError):
                 proc.stdout.close()
@@ -870,39 +1210,44 @@ class StdioMcpClient:
             with contextlib.suppress(OSError, ValueError):
                 proc.stderr.close()
 
-    def _teardown_state(self, state: _ProcState) -> None:
+    def _terminate_process_unlocked(
+        self,
+        state: _ProcState,
+        *,
+        term_timeout_s: float | None = None,
+    ) -> None:
+        """Stop child process group (`SIGTERM -> <=1.0s -> SIGKILL`), stop reader threads, close fds (T9)."""
+        state.stopping = True
+        state.stop_event.set()
+
         with self._write_lock:
             with contextlib.suppress(OSError, ValueError):
                 state.stdin.close()
 
-        proc = state.proc
-        if proc.poll() is None:
-            with contextlib.suppress(ProcessLookupError, OSError):
-                proc.terminate()
-            try:
-                proc.wait(timeout=self._shutdown_timeout_s)
-            except subprocess.TimeoutExpired:
-                with contextlib.suppress(ProcessLookupError, OSError):
-                    proc.kill()
-                with contextlib.suppress(subprocess.TimeoutExpired, OSError):
-                    proc.wait(timeout=2.0)
-        else:
-            with contextlib.suppress(OSError):
-                proc.wait(timeout=1.0)
+        effective_term = (
+            min(self._shutdown_timeout_s, 1.0)
+            if term_timeout_s is None
+            else min(max(0.05, float(term_timeout_s)), 1.0)
+        )
+        self._reap_and_kill_group(state.pgid, state.proc, term_timeout_s=effective_term)
 
         current_thread = threading.current_thread()
         if state.stdout_thread is not None and state.stdout_thread is not current_thread:
-            state.stdout_thread.join(timeout=2.0)
+            state.stdout_thread.join(timeout=0.5)
         if state.stderr_thread is not None and state.stderr_thread is not current_thread:
-            state.stderr_thread.join(timeout=2.0)
+            state.stderr_thread.join(timeout=0.5)
 
-        with contextlib.suppress(OSError, ValueError):
-            state.stdout.close()
-        with contextlib.suppress(OSError, ValueError):
-            state.stderr.close()
+        if state.stdout_thread is None or not state.stdout_thread.is_alive():
+            with contextlib.suppress(OSError, ValueError):
+                state.stdout.close()
+        if state.stderr_thread is None or not state.stderr_thread.is_alive():
+            with contextlib.suppress(OSError, ValueError):
+                state.stderr.close()
+
+    _teardown_state = _terminate_process_unlocked
 
     def close(self) -> None:
-        """Gracefully stop the child process (stdin.close -> SIGTERM -> 2s -> SIGKILL) and join threads."""
+        """Gracefully stop the child process group (`SIGTERM -> <=1s -> SIGKILL`), join threads, and clean up."""
         with self._state_lock:
             self._closed = True
             self._closed_event.set()
@@ -910,38 +1255,54 @@ class StdioMcpClient:
             self._current = None
             if state is not None:
                 state.stopping = True
+                state.stop_event.set()
             waiters = list(self._pending.values())
             self._pending.clear()
+            self._cancel_map.clear()
             notif_q = self._notif_queue
             notif_thread = self._notif_thread
             self._notif_queue = None
             self._notif_thread = None
+            reply_q = self._reply_queue
+            reply_thread = self._reply_thread
+            self._reply_queue = None
+            self._reply_thread = None
 
         self._fail_waiters(waiters, StdioTransportError("stdio upstream client closed"))
 
         if state is not None:
-            self._teardown_state(state)
+            self._terminate_process_unlocked(state)
 
-        # Wait for any concurrent start() to finish cleaning up its local proc if it was mid-spawn.
-        with self._lifecycle_lock:
-            with self._state_lock:
-                extra_state = self._current
-                self._current = None
-                if extra_state is not None:
-                    extra_state.stopping = True
-            if extra_state is not None:
-                self._teardown_state(extra_state)
-
-        if notif_q is not None:
+        # Wait briefly for any concurrent start() to finish cleaning up its local proc.
+        if self._lifecycle_lock.acquire(timeout=2.0):
             try:
-                notif_q.put_nowait(None)
-            except queue.Full:
-                with contextlib.suppress(queue.Empty):
-                    notif_q.get_nowait()
-                with contextlib.suppress(queue.Full):
-                    notif_q.put_nowait(None)
-            if notif_thread is not None and notif_thread is not threading.current_thread():
-                notif_thread.join(timeout=2.0)
+                with self._state_lock:
+                    extra_state = self._current
+                    self._current = None
+                    if extra_state is not None:
+                        extra_state.stopping = True
+                        extra_state.stop_event.set()
+                if extra_state is not None:
+                    self._terminate_process_unlocked(extra_state)
+            finally:
+                self._lifecycle_lock.release()
+
+        for q_obj, thread_obj in ((notif_q, notif_thread), (reply_q, reply_thread)):
+            if q_obj is not None:
+                try:
+                    q_obj.put_nowait(None)
+                except queue.Full:
+                    with contextlib.suppress(queue.Empty):
+                        q_obj.get_nowait()
+                    with contextlib.suppress(queue.Full):
+                        q_obj.put_nowait(None)
+                if thread_obj is not None and thread_obj is not threading.current_thread():
+                    thread_obj.join(timeout=0.5)
+
+        owned_cwd = self._owned_cwd
+        self._owned_cwd = None
+        if owned_cwd is not None:
+            shutil.rmtree(owned_cwd, ignore_errors=True)
 
     # ------------------------------------------------------------------
     # Public RPC API
@@ -953,12 +1314,22 @@ class StdioMcpClient:
         method: str,
         params: dict[str, Any] | None,
         deadline: float,
+        *,
+        cancel_key: tuple[str, Any] | None = None,
     ) -> dict[str, Any]:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise StdioTransportError(
                 f"stdio upstream '{self._config.provider}' request '{method}' timed out"
             )
+
+        valid_cancel_key: tuple[str, Any] | None = None
+        if cancel_key is not None:
+            try:
+                hash(cancel_key)
+                valid_cancel_key = cancel_key
+            except TypeError:
+                valid_cancel_key = None
 
         waiter = _PendingWaiter(generation=state.generation, event=threading.Event())
         with self._state_lock:
@@ -969,6 +1340,8 @@ class StdioMcpClient:
             self._next_request_id += 1
             req_id = self._next_request_id
             self._pending[req_id] = waiter
+            if valid_cancel_key is not None:
+                self._cancel_map[valid_cancel_key] = req_id
 
         payload: dict[str, Any] = {
             "jsonrpc": "2.0",
@@ -979,31 +1352,103 @@ class StdioMcpClient:
             payload["params"] = params
 
         try:
-            self._write_json_line(state, payload)
-        except StdioTransportError:
-            with self._state_lock:
-                self._pending.pop(req_id, None)
-            raise
+            try:
+                self._write_json_line(state, payload)
+            except StdioTransportError:
+                with self._state_lock:
+                    self._pending.pop(req_id, None)
+                raise
 
-        remaining = deadline - time.monotonic()
-        if remaining <= 0 or not waiter.event.wait(timeout=remaining):
-            with self._state_lock:
-                self._pending.pop(req_id, None)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not waiter.event.wait(timeout=remaining):
+                with self._state_lock:
+                    self._pending.pop(req_id, None)
+                if waiter.error is not None:
+                    raise waiter.error
+                if waiter.response is not None:
+                    return waiter.response
+                # Automatically notify child of cancellation on Bouncer's own deadline (T7).
+                if method != "initialize":
+                    with contextlib.suppress(StdioTransportError, OSError):
+                        self._write_json_line(
+                            state,
+                            {
+                                "jsonrpc": "2.0",
+                                "method": "notifications/cancelled",
+                                "params": {
+                                    "requestId": req_id,
+                                    "reason": "Request timed out",
+                                },
+                            },
+                        )
+                raise StdioTransportError(
+                    f"stdio upstream '{self._config.provider}' request '{method}' timed out"
+                )
+
             if waiter.error is not None:
                 raise waiter.error
-            if waiter.response is not None:
-                return waiter.response
-            raise StdioTransportError(
-                f"stdio upstream '{self._config.provider}' request '{method}' timed out"
-            )
+            if waiter.response is None:
+                raise StdioTransportError(
+                    f"stdio upstream '{self._config.provider}' returned empty response for '{method}'"
+                )
+            return waiter.response
+        finally:
+            if valid_cancel_key is not None:
+                with self._state_lock:
+                    if self._cancel_map.get(valid_cancel_key) == req_id:
+                        self._cancel_map.pop(valid_cancel_key, None)
 
-        if waiter.error is not None:
-            raise waiter.error
-        if waiter.response is None:
-            raise StdioTransportError(
-                f"stdio upstream '{self._config.provider}' returned empty response for '{method}'"
+    def cancel_request(
+        self,
+        cancel_key: tuple[str, Any],
+        reason: str | None = None,
+    ) -> bool:
+        """Cancel an in-flight request by `(grant_id, agent_request_id)` (T7).
+
+        Rewrites `requestId` to the child's internal `rpc_id` and forwards only
+        `requestId` (and sanitized `reason` if provided). Returns `False` and sends
+        nothing if `cancel_key` is not currently mapped to an active in-flight call.
+        """
+        try:
+            hash(cancel_key)
+        except TypeError:
+            return False
+
+        with self._state_lock:
+            if self._closed:
+                return False
+            child_rpc_id = self._cancel_map.get(cancel_key)
+            if child_rpc_id is None:
+                return False
+            state = self._current
+            if (
+                state is None
+                or not state.initialized
+                or state.stopping
+                or state.proc.poll() is not None
+            ):
+                return False
+            waiter = self._pending.get(child_rpc_id)
+            if waiter is None or waiter.generation != state.generation:
+                return False
+
+        params: dict[str, Any] = {"requestId": child_rpc_id}
+        clean_reason = _sanitize_cancel_reason(reason)
+        if clean_reason is not None:
+            params["reason"] = clean_reason
+
+        try:
+            self._write_json_line(
+                state,
+                {
+                    "jsonrpc": "2.0",
+                    "method": "notifications/cancelled",
+                    "params": params,
+                },
             )
-        return waiter.response
+            return True
+        except StdioTransportError:
+            return False
 
     def request(
         self,
@@ -1011,6 +1456,7 @@ class StdioMcpClient:
         params: dict[str, Any] | None = None,
         *,
         timeout_s: float | None = None,
+        cancel_key: tuple[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Send a JSON-RPC 2.0 request, enforcing total deadline across start/handshake + RPC wait.
 
@@ -1023,7 +1469,7 @@ class StdioMcpClient:
             )
         deadline = time.monotonic() + effective_timeout
         state = self._ensure_running(deadline)
-        return self._send_rpc(state, method, params, deadline)
+        return self._send_rpc(state, method, params, deadline, cancel_key=cancel_key)
 
     def list_tools(self, *, timeout_s: float | None = None) -> list[dict[str, Any]]:
         """Fetch all tools via `tools/list`, following cursor pagination up to 10 pages."""
@@ -1081,12 +1527,14 @@ class StdioMcpClient:
         arguments: dict[str, Any],
         *,
         timeout_s: float | None = None,
+        cancel_key: tuple[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Send a `tools/call` request and return the JSON-RPC response dict."""
         return self.request(
             "tools/call",
             {"name": tool_name, "arguments": dict(arguments)},
             timeout_s=timeout_s,
+            cancel_key=cancel_key,
         )
 
     def send_notification(
@@ -1114,6 +1562,7 @@ class StdioMcpClient:
 
 
 __all__ = [
+    "DEFAULT_CLIENT_VERSION",
     "DEFAULT_MAX_RESPONSE_BYTES",
     "DEFAULT_PROTOCOL_VERSION",
     "SAFE_BASE_ENV_KEYS",

@@ -14,6 +14,7 @@ from typing import Any
 from urllib.parse import quote, quote_plus, urlsplit
 
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
+DEFAULT_MAX_JSON_DEPTH = 64
 MAX_BODY_BYTES = 1024 * 1024  # 1 MiB
 
 # Standard JSON-RPC 2.0 error codes
@@ -31,13 +32,24 @@ ERR_UPSTREAM = -32005
 
 _MIN_SECRET_LEN = 8
 
+_PCT_HEX_RE = re.compile(r"%[0-9A-F]{2}")
+_JSON_ESCAPE_RE = re.compile(r"\\/|\\u([0-9a-fA-F]{4})")
+
 _BEARER_HEADER_RE = re.compile(r"(?i)(authorization['\"]?\s*[:=]\s*['\"]?bearer\s+)([^\s'\",}]+)")
 _BEARER_VALUE_RE = re.compile(
-    r"\b((?i:bearer\s+))(?:"
-    r"(?:cap_|adm_|sk-|ghp_|gho_|lin_api_|xox[baprs]-|eyJ)[A-Za-z0-9._~+/=-]{4,}"
-    r"|[A-Za-z0-9._~+/=-]{20,}"
+    r"\b((?i:bearer)[ \t]+)(?:"
+    r"(?:cap_|adm_|sk-|ghp_|gho_|ghu_|ghs_|ghr_|glpat-|lin_api_|xox[baprs]-|eyJ)[A-Za-z0-9._~+/=-]{4,}"
+    r"|(?!([a-z]+-)+[a-z]+(?![A-Za-z0-9._~+/=-]))[A-Za-z0-9._~+/=-]{20,}"
     r")"
 )
+_GRANT_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_-])cap_[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])")
+_TOKEN_AUTH_RE = re.compile(
+    r"\b((?i:token)[ \t]+)(?!([a-z]+-)+[a-z]+(?![A-Za-z0-9._~+/=-]))[A-Za-z0-9._~+/=-]{16,}"
+)
+_BASIC_AUTH_RE = re.compile(
+    r"\b((?i:basic)[ \t]+)(?=[A-Za-z0-9+/=]*(?:[0-9+/=]|[A-Z]))[A-Za-z0-9+/=]{12,}"
+)
+_API_KEY_HEADER_RE = re.compile(r"(?i)(x-api-key['\"]?\s*[:=]\s*['\"]?)([^\s'\",}]{8,})")
 
 
 def jsonrpc_result(req_id: Any, result: dict[str, Any]) -> dict[str, Any]:
@@ -76,47 +88,179 @@ def is_loopback_ip(addr: str) -> bool:
     return ip.is_loopback
 
 
+def check_json_depth(obj: Any, max_depth: int = DEFAULT_MAX_JSON_DEPTH) -> bool:
+    """Iteratively verify that nested dict/list/tuple depth does not exceed `max_depth` (T16)."""
+    if max_depth < 0:
+        return False
+    if not isinstance(obj, (dict, list, tuple)):
+        return True
+    stack: list[tuple[Any, int]] = [(obj, 0)]
+    while stack:
+        cur, depth = stack.pop()
+        if isinstance(cur, dict):
+            next_depth = depth + 1
+            if next_depth > max_depth:
+                return False
+            for val in cur.values():
+                if isinstance(val, (dict, list, tuple)):
+                    stack.append((val, next_depth))
+        elif isinstance(cur, (list, tuple)):
+            next_depth = depth + 1
+            if next_depth > max_depth:
+                return False
+            for item in cur:
+                if isinstance(item, (dict, list, tuple)):
+                    stack.append((item, next_depth))
+    return True
+
+
+def _lower_pct_hex(encoded: str) -> str:
+    return _PCT_HEX_RE.sub(lambda m: m.group(0).lower(), encoded)
+
+
 def _expand_secret_variants(secret: str) -> set[str]:
-    """Expand a registered secret (>=8 chars) into literal, URL-encoded, and canonical base64 variants."""
+    """Expand a registered secret (>=8 chars) into literal, URL, base64 (all 3 alignments), hex, and JSON variants."""
     variants: set[str] = {secret}
 
-    # URL-encoded variants
+    # URL-encoded variants: uppercase & lowercase %xx, safe="" and safe="/", quote_plus, double-encoded
     url_quoted = quote(secret, safe="")
     if url_quoted and url_quoted != secret:
         variants.add(url_quoted)
+        url_quoted_lower = _lower_pct_hex(url_quoted)
+        if url_quoted_lower != url_quoted:
+            variants.add(url_quoted_lower)
+        dbl_upper = quote(url_quoted, safe="")
+        if dbl_upper and dbl_upper != url_quoted:
+            variants.add(dbl_upper)
+            dbl_lower = _lower_pct_hex(dbl_upper)
+            if dbl_lower != dbl_upper:
+                variants.add(dbl_lower)
+        if url_quoted_lower != url_quoted:
+            dbl_mixed = quote(url_quoted_lower, safe="")
+            if dbl_mixed:
+                variants.add(dbl_mixed)
+
+    if "/" in secret:
+        url_keep_slash = quote(secret, safe="/")
+        if url_keep_slash and url_keep_slash != secret:
+            variants.add(url_keep_slash)
+            url_keep_slash_lower = _lower_pct_hex(url_keep_slash)
+            if url_keep_slash_lower != url_keep_slash:
+                variants.add(url_keep_slash_lower)
+        # JSON slash-escaped form (PHP/Go style)
+        variants.add(secret.replace("/", r"\/"))
+
     if " " in secret:
         url_plus = quote_plus(secret)
         if url_plus:
             variants.add(url_plus)
+            url_plus_lower = _lower_pct_hex(url_plus)
+            if url_plus_lower != url_plus:
+                variants.add(url_plus_lower)
 
-    # Canonical base64 variants (standard & URL-safe, padded & unpadded)
     raw = secret.encode("utf-8")
-    b64_std = base64.b64encode(raw).decode("ascii")
-    variants.add(b64_std)
-    b64_url = base64.urlsafe_b64encode(raw).decode("ascii")
-    if b64_url != b64_std:
-        variants.add(b64_url)
 
-    b64_std_unpadded = b64_std.rstrip("=")
-    if len(b64_std_unpadded) >= _MIN_SECRET_LEN and b64_std_unpadded != b64_std:
-        variants.add(b64_std_unpadded)
-    b64_url_unpadded = b64_url.rstrip("=")
-    if (
-        len(b64_url_unpadded) >= _MIN_SECRET_LEN
-        and b64_url_unpadded != b64_url
-        and b64_url_unpadded != b64_std_unpadded
-    ):
-        variants.add(b64_url_unpadded)
+    # Base64 variants: standard & URL-safe, padded & unpadded, and all 3 byte-alignment cores
+    for encoder in (base64.b64encode, base64.urlsafe_b64encode):
+        full_padded = encoder(raw).decode("ascii")
+        if len(full_padded) >= _MIN_SECRET_LEN:
+            variants.add(full_padded)
+        full_unpadded = full_padded.rstrip("=")
+        if len(full_unpadded) >= _MIN_SECRET_LEN:
+            variants.add(full_unpadded)
+        for pad_len in (0, 1, 2):
+            padded = (b"\x00" * pad_len) + raw
+            encoded = encoder(padded).decode("ascii").rstrip("=")
+            start = (0, 2, 3)[pad_len]
+            rem = len(padded) % 3
+            end = len(encoded) - 1 if rem != 0 else len(encoded)
+            if end > start:
+                core = encoded[start:end]
+                if len(core) >= _MIN_SECRET_LEN:
+                    variants.add(core)
+
+    # Hex encoding (lowercase & uppercase)
+    hex_lower = raw.hex()
+    if len(hex_lower) >= _MIN_SECRET_LEN:
+        variants.add(hex_lower)
+        hex_upper = hex_lower.upper()
+        if hex_upper != hex_lower:
+            variants.add(hex_upper)
 
     return variants
 
 
+def _decode_json_escapes_with_map(text: str) -> tuple[str, list[int], list[int]] | None:
+    """Decode JSON `\\/` and `\\uXXXX` escapes while tracking original index spans per decoded char."""
+    matches = list(_JSON_ESCAPE_RE.finditer(text))
+    if not matches:
+        return None
+    chars: list[str] = []
+    starts: list[int] = []
+    ends: list[int] = []
+    pos = 0
+    for m in matches:
+        ms, me = m.span()
+        if ms > pos:
+            seg = text[pos:ms]
+            chars.append(seg)
+            starts.extend(range(pos, ms))
+            ends.extend(range(pos + 1, ms + 1))
+        hex_part = m.group(1)
+        if hex_part is None:
+            chars.append("/")
+        else:
+            chars.append(chr(int(hex_part, 16)))
+        starts.append(ms)
+        ends.append(me)
+        pos = me
+    if pos < len(text):
+        seg = text[pos:]
+        chars.append(seg)
+        starts.extend(range(pos, len(text)))
+        ends.extend(range(pos + 1, len(text) + 1))
+    return "".join(chars), starts, ends
+
+
+def _merge_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Return sorted union of overlapping/adjacent `(start, end)` spans."""
+    if len(spans) <= 1:
+        return spans
+    spans.sort()
+    merged: list[tuple[int, int]] = []
+    cur_s, cur_e = spans[0]
+    for s, e in spans[1:]:
+        if s <= cur_e:
+            if e > cur_e:
+                cur_e = e
+        else:
+            merged.append((cur_s, cur_e))
+            cur_s, cur_e = s, e
+    merged.append((cur_s, cur_e))
+    return merged
+
+
+def _replace_spans(text: str, spans: list[tuple[int, int]], repl: str) -> str:
+    if not spans:
+        return text
+    parts: list[str] = []
+    last = 0
+    for s, e in spans:
+        if s > last:
+            parts.append(text[last:s])
+        parts.append(repl)
+        last = e
+    if last < len(text):
+        parts.append(text[last:])
+    return "".join(parts)
+
+
 class _MultiPatternMatcher:
-    """Fast single-pass Wu-Manber multi-pattern replacer (pure Python stdlib, R13).
+    """Fast single-pass Wu-Manber multi-pattern replacer (pure Python stdlib, R13 / T18).
 
     Uses 4-character shift blocks over the minimum pattern prefix and length-grouped
-    hash buckets so both random secret sets and shared-prefix tokens (e.g. JWTs)
-    scan 1 MB payloads in milliseconds with longest-match-first semantics.
+    hash buckets, collecting the union of all overlapping/adjacent match spans so
+    overlapping secrets never leave trailing fragments.
     """
 
     __slots__ = ("_block_len", "_min_len", "_offset", "_default_shift", "_shift", "_buckets")
@@ -158,10 +302,11 @@ class _MultiPatternMatcher:
         self._shift = shift
         self._buckets = buckets
 
-    def sub(self, text: str, repl: str = "[REDACTED]") -> str:
+    def find_spans(self, text: str) -> list[tuple[int, int]]:
+        """Find all matched intervals in `text`, already merged as a union of overlapping/adjacent spans."""
         n = len(text)
         if n < self._min_len:
-            return text
+            return []
         block_len = self._block_len
         offset = self._offset
         default_shift = self._default_shift
@@ -169,8 +314,10 @@ class _MultiPatternMatcher:
         buckets_get = self._buckets.get
         limit = n - block_len
         i = offset
-        parts: list[str] | None = None
-        last = 0
+
+        spans: list[tuple[int, int]] = []
+        cur_start = -1
+        cur_end = -1
 
         while i <= limit:
             blk = text[i : i + block_len]
@@ -180,34 +327,45 @@ class _MultiPatternMatcher:
                 continue
             start = i - offset
             entry = buckets_get(blk)
-            matched_len = 0
+            matched_end = 0
             if isinstance(entry, str):
-                if text.startswith(entry, start):
-                    matched_len = len(entry)
+                end = start + len(entry)
+                if end > cur_end and end <= n and text.startswith(entry, start):
+                    matched_end = end
             elif entry is not None:
                 for plen, pset in entry:
                     end = start + plen
-                    if end <= n and text[start:end] in pset:
-                        matched_len = plen
+                    if end <= cur_end:
                         break
-            if matched_len:
-                if parts is None:
-                    parts = []
-                parts.append(text[last:start])
-                parts.append(repl)
-                last = start + matched_len
-                i = last + offset
-            else:
-                i += 1
+                    if end <= n and text[start:end] in pset:
+                        matched_end = end
+                        break
+            if matched_end:
+                if cur_start < 0:
+                    cur_start = start
+                    cur_end = matched_end
+                elif start <= cur_end:
+                    if matched_end > cur_end:
+                        cur_end = matched_end
+                else:
+                    spans.append((cur_start, cur_end))
+                    cur_start = start
+                    cur_end = matched_end
+            i += 1
 
-        if parts is None:
+        if cur_start >= 0:
+            spans.append((cur_start, cur_end))
+        return spans
+
+    def sub(self, text: str, repl: str = "[REDACTED]") -> str:
+        spans = self.find_spans(text)
+        if not spans:
             return text
-        parts.append(text[last:])
-        return "".join(parts)
+        return _replace_spans(text, spans, repl)
 
 
 class SecretRedactor:
-    """Compiled secret redactor that scrubs literal, URL-encoded, base64, and bearer shapes."""
+    """Compiled secret redactor scrubbing literal, encoded, overlapping, and token/header shapes."""
 
     __slots__ = ("_matcher", "_secret_count")
 
@@ -226,21 +384,113 @@ class SecretRedactor:
     def redact_str(self, text: str) -> str:
         if not text:
             return text
-        out = self._matcher.sub(text, "[REDACTED]") if self._matcher is not None else text
+        out = text
+        matcher = self._matcher
+        if matcher is not None:
+            spans = matcher.find_spans(out)
+            if "\\/" in out or "\\u" in out:
+                decoded_info = _decode_json_escapes_with_map(out)
+                if decoded_info is not None:
+                    decoded_text, orig_starts, orig_ends = decoded_info
+                    dec_spans = matcher.find_spans(decoded_text)
+                    if dec_spans:
+                        for ds, de in dec_spans:
+                            if 0 <= ds < de <= len(orig_starts):
+                                spans.append((orig_starts[ds], orig_ends[de - 1]))
+                        spans = _merge_spans(spans)
+            if spans:
+                out = _replace_spans(out, spans, "[REDACTED]")
+
         out = _BEARER_HEADER_RE.sub(r"\1[REDACTED]", out)
         out = _BEARER_VALUE_RE.sub(r"\1[REDACTED]", out)
+        if "cap_" in out:
+            out = _GRANT_TOKEN_RE.sub("[REDACTED]", out)
+        out = _TOKEN_AUTH_RE.sub(r"\1[REDACTED]", out)
+        out = _BASIC_AUTH_RE.sub(r"\1[REDACTED]", out)
+        out = _API_KEY_HEADER_RE.sub(r"\1[REDACTED]", out)
         return out
 
     def redact(self, value: Any) -> Any:
+        """Iteratively scrub secrets from strings, lists, tuples, and dict keys + values (T16 / T18)."""
         if isinstance(value, str):
             return self.redact_str(value)
-        if isinstance(value, list):
-            return [self.redact(item) for item in value]
-        if isinstance(value, tuple):
-            return [self.redact(item) for item in value]
-        if isinstance(value, dict):
-            return {k: self.redact(v) for k, v in value.items()}
-        return value
+        if not isinstance(value, (dict, list, tuple)):
+            return value
+
+        redact_str = self.redact_str
+        matcher = self._matcher
+        root_holder: list[Any] = [None]
+        stack: list[tuple[Any, Any, Any]] = [(root_holder, 0, value)]
+        content_lists: list[list[Any]] = []
+
+        while stack:
+            parent, slot, node = stack.pop()
+            if isinstance(node, dict):
+                out_dict: dict[Any, Any] = {}
+                parent[slot] = out_dict
+                pending: list[tuple[Any, Any, Any]] = []
+                for k, v in node.items():
+                    red_k = redact_str(k) if isinstance(k, str) else k
+                    if isinstance(v, str):
+                        out_dict[red_k] = redact_str(v)
+                    elif isinstance(v, (dict, list, tuple)):
+                        out_dict[red_k] = None
+                        pending.append((out_dict, red_k, v))
+                    else:
+                        out_dict[red_k] = v
+                if pending:
+                    stack.extend(reversed(pending))
+            elif isinstance(node, (list, tuple)):
+                out_list: list[Any] = [None] * len(node)
+                parent[slot] = out_list
+                if matcher is not None and slot == "content" and len(node) >= 2:
+                    content_lists.append(out_list)
+                for idx, item in enumerate(node):
+                    if isinstance(item, str):
+                        out_list[idx] = redact_str(item)
+                    elif isinstance(item, (dict, list, tuple)):
+                        stack.append((out_list, idx, item))
+                    else:
+                        out_list[idx] = item
+            elif isinstance(node, str):
+                parent[slot] = redact_str(node)
+            else:
+                parent[slot] = node
+
+        if matcher is not None and content_lists:
+            for clist in content_lists:
+                _scrub_split_content_items(clist, matcher)
+
+        return root_holder[0]
+
+
+def _scrub_split_content_items(items: list[Any], matcher: _MultiPatternMatcher) -> None:
+    """Scrub known secrets split across adjacent MCP `content` text items (T18)."""
+    segments: list[tuple[dict[str, Any], int, int]] = []
+    parts: list[str] = []
+    cursor = 0
+    for item in items:
+        if isinstance(item, dict):
+            txt = item.get("text")
+            if isinstance(txt, str) and txt:
+                end = cursor + len(txt)
+                segments.append((item, cursor, end))
+                parts.append(txt)
+                cursor = end
+    if len(segments) < 2:
+        return
+    joined = "".join(parts)
+    spans = matcher.find_spans(joined)
+    if not spans:
+        return
+    for item, istart, iend in segments:
+        local = [
+            (max(s, istart) - istart, min(e, iend) - istart)
+            for s, e in spans
+            if s < iend and e > istart
+        ]
+        if local:
+            item["text"] = _replace_spans(item["text"], _merge_spans(local), "[REDACTED]")
 
 
 @lru_cache(maxsize=64)
