@@ -781,9 +781,10 @@ class BrokerUiAndModesTestCase(unittest.TestCase):
 
         html_text = raw_html.decode("utf-8")
         # Dedicated HTTP favicon routes (/favicon.svg, /favicon.ico, /favicon.png) & zero innerHTML
-        self.assertIn('rel="icon" href="/favicon.svg" type="image/svg+xml"', html_text)
-        self.assertIn('rel="icon" href="/favicon.ico" sizes="any"', html_text)
-        self.assertIn('rel="apple-touch-icon" href="/favicon.png"', html_text)
+        self.assertIn('rel="icon" type="image/png" sizes="64x64" href="/favicon.png?v=2"', html_text)
+        self.assertIn('rel="shortcut icon" href="/favicon.ico?v=2"', html_text)
+        self.assertIn('rel="icon" href="/favicon.svg?v=2" type="image/svg+xml"', html_text)
+        self.assertIn('rel="apple-touch-icon" sizes="64x64" href="/favicon.png?v=2"', html_text)
         self.assertNotIn("innerHTML", html_text)
 
         for fav_path, expected_ctype in (
