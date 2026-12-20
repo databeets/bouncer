@@ -23,7 +23,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from bouncer.mock_upstream import PROVIDERS, MockUpstreamServer
-from bouncer.protocol import ERR_NEEDS_AUTH, ERR_TOOL_DENIED, http_json_request
+from bouncer.protocol import http_json_request
 from bouncer.server import BouncerServer, ProviderConfig
 
 # Explicit per-provider write_tools policy (no global hardcoded demo names in server.py).
@@ -233,7 +233,7 @@ def run_demo() -> None:
         assert "slack__slack_read_channel" in visible_tools
         assert "drive__drive_get_doc" in visible_tools
 
-        # 3. Prompt-injection denial
+        # 3. Prompt-injection denial (P3/D5: MCP tool result with isError=True)
         st, deny_body = _mcp_call(
             f"{gateway.base_url}/mcp",
             cap_token,
@@ -247,10 +247,11 @@ def run_demo() -> None:
                 },
             },
         )
-        assert st == 200 and deny_body is not None and deny_body["error"]["code"] == ERR_TOOL_DENIED
-        print(f"[2] Prompt-injection blocked: code={deny_body['error']['code']} msg={deny_body['error']['message']!r}")
+        assert st == 200 and deny_body is not None and deny_body["result"]["isError"] is True
+        deny_text = deny_body["result"]["content"][0]["text"]
+        print(f"[2] Prompt-injection blocked: isError=True msg={deny_text!r}")
 
-        # 4. Shadow mode read-through + write interception
+        # 4. Shadow mode read-through + write interception (P2: plain-language text content, no structuredContent)
         upstream.state.clear_executed_calls()
         st, read_body = _mcp_call(
             f"{gateway.base_url}/mcp",
@@ -277,10 +278,13 @@ def run_demo() -> None:
             },
         )
         assert st == 200 and shadow_body is not None
-        receipt = shadow_body["result"]["structuredContent"]
+        shadow_res = shadow_body["result"]
+        assert shadow_res["isError"] is False
+        assert "structuredContent" not in shadow_res
+        shadow_text = shadow_res["content"][0]["text"]
         executed_names = [c["tool"] for c in upstream.state.get_executed_calls()]
-        assert receipt["shadow"] is True and executed_names == ["slack_read_channel"]
-        print(f"[3] Shadow mode verified: read hit upstream ({executed_names}); write intercepted -> {receipt}")
+        assert "SHADOW MODE" in shadow_text and executed_names == ["slack_read_channel"]
+        print(f"[3] Shadow mode verified: read hit upstream ({executed_names}); write intercepted -> {shadow_text}")
 
         # 5. Latency benchmark (before expiring Slack)
         bench = _benchmark_latency(upstream, gateway, cap_token, owner, iterations=100)
@@ -321,7 +325,7 @@ def run_demo() -> None:
             f"10/10 succeeded, /oauth/token attempts={stats['attempts']}, reuse_detected={stats['reuse_detected']}"
         )
 
-        # 7. Unrecoverable 401 -> -32004 needs-auth + /admin/health warning
+        # 7. Unrecoverable 401 -> needs-auth tool result (isError=True) + /admin/health warning
         upstream.state.revoke_provider("slack")
         upstream.state.expire_access_token("slack")
         st, needs_auth_body = _mcp_call(
@@ -334,15 +338,16 @@ def run_demo() -> None:
                 "params": {"name": "slack__slack_read_channel", "arguments": {"channel": "#ops-alerts"}},
             },
         )
-        assert st == 200 and needs_auth_body is not None and needs_auth_body["error"]["code"] == ERR_NEEDS_AUTH
+        assert st == 200 and needs_auth_body is not None and needs_auth_body["result"]["isError"] is True
+        needs_auth_text = needs_auth_body["result"]["content"][0]["text"]
+        assert "needs-auth" in needs_auth_text
         st, _, health, _ = http_json_request("GET", f"{gateway.base_url}/admin/health?owner={owner}", headers=admin_hdr)
         assert st == 200 and health is not None
         slack_health = next(p for p in health["providers"] if p["provider"] == "slack")
         assert slack_health["status"] == "revoked" and slack_health["needs_auth"] is True
         print(
-            f"[5] Unrecoverable 401 -> code={needs_auth_body['error']['code']} "
-            f"data={needs_auth_body['error']['data']} | /admin/health={health['status']} "
-            f"(slack={slack_health['status']})"
+            f"[5] Unrecoverable 401 -> isError=True msg={needs_auth_text!r} "
+            f"| /admin/health={health['status']} (slack={slack_health['status']})"
         )
 
         # 8. Immediate revocation + zero secret leakage audit check

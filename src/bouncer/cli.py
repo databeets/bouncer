@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import http.client
 import json
 import math
+import os
 import re
 import secrets
 import signal
+import socket
 import sys
 import threading
 import time
@@ -17,12 +20,17 @@ import webbrowser
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlencode, urlsplit
 
+from .audit_store import AuditStore
 from .config import (
     DEFAULT_CONFIG_PATH,
+    BouncerConfig,
     ProviderEntry,
+    default_audit_dir,
     default_grants_path,
+    default_refresh_lock_path,
+    default_socket_path,
     load_config,
     resolve_config_path,
     save_config,
@@ -36,18 +44,22 @@ from .oauth import (
     DEFAULT_KEYCHAIN_SERVICE,
     DEFAULT_TOKEN_FILE,
     OAuthError,
+    OAuthStoreError,
+    OAuthStoreSaveError,
     OAuthTokenRecord,
     OAuthTokenStore,
     build_token_store,
+    cross_process_lock,
     login_provider,
-    refresh_token,
+    refresh_token_ex,
     sanitize_secret_text,
 )
-from .policy import VALID_GRANT_MODES
+from .policy import VALID_GRANT_MODES, PolicyRule
 from .server import BouncerServer, ProviderConfig
 
 _GRANT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _MAX_ADMIN_RESPONSE_BYTES = 2 * 1024 * 1024
+_LOOPBACK_UI_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
 def _add_store_args(parser: argparse.ArgumentParser) -> None:
@@ -77,17 +89,11 @@ def _add_sub_config_arg(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def _add_server_target_args(parser: argparse.ArgumentParser) -> None:
+def _add_socket_arg(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
-        "--host",
-        default=None,
-        help="Running bouncer server host (default from bouncer.toml or 127.0.0.1).",
-    )
-    parser.add_argument(
-        "--port",
-        type=int,
-        default=None,
-        help="Running bouncer server port (default from bouncer.toml or 8090).",
+        "--socket-path",
+        default=argparse.SUPPRESS,
+        help=f"Unix domain socket path for local IPC (default: $BOUNCER_SOCKET, bouncer.toml, or {default_socket_path()}).",
     )
 
 
@@ -175,6 +181,36 @@ def _parse_allow_providers(values: Sequence[str] | None, fallback: list[str] | N
     return providers
 
 
+def _parse_policy_rules(values: Sequence[str] | None) -> list[dict[str, str]]:
+    """Parse repeatable `--policy-rule "GLOB=MODE"` entries into `[{"match": ..., "mode": ...}]` (A4)."""
+    if not values:
+        return []
+    rules: list[dict[str, str]] = []
+    for raw in values:
+        if not isinstance(raw, str) or "=" not in raw:
+            raise ValueError(f"Invalid --policy-rule {raw!r}: expected GLOB=MODE (e.g. linear__*=live)")
+        pattern, mode = raw.rsplit("=", 1)
+        rule = PolicyRule(match=pattern, mode=mode)
+        rules.append(rule.to_dict())
+    return rules
+
+
+def _parse_env_pairs(values: Sequence[str] | None) -> dict[str, str]:
+    """Parse repeatable `--env KEY=VAL` entries for stdio providers (L1)."""
+    if not values:
+        return {}
+    env: dict[str, str] = {}
+    for raw in values:
+        if not isinstance(raw, str) or "=" not in raw:
+            raise ValueError(f"Invalid --env {raw!r}: expected KEY=VALUE")
+        key, val = raw.split("=", 1)
+        cleaned_key = key.strip()
+        if not cleaned_key:
+            raise ValueError(f"Invalid --env {raw!r}: environment variable name must be non-empty")
+        env[cleaned_key] = val
+    return env
+
+
 def _resolve_grants_path(args: argparse.Namespace) -> Path:
     explicit = getattr(args, "grants_file", None)
     if explicit is not None and str(explicit).strip():
@@ -182,60 +218,105 @@ def _resolve_grants_path(args: argparse.Namespace) -> Path:
     return default_grants_path()
 
 
-def _resolve_server_target(args: argparse.Namespace) -> tuple[str, int, str]:
-    """Return `(connect_host, port, display_base_url)` from CLI flags or bouncer.toml."""
-    explicit_host = getattr(args, "host", None)
-    explicit_port = getattr(args, "port", None)
-    if explicit_host is not None and explicit_port is not None:
-        host = str(explicit_host).strip()
-        port = int(explicit_port)
-    else:
+def _resolve_socket_path(
+    args: argparse.Namespace,
+    *,
+    cfg: BouncerConfig | None = None,
+) -> Path:
+    """Resolve Unix domain socket path: `--socket-path` > `BOUNCER_SOCKET` > `bouncer.toml` > default."""
+    explicit = getattr(args, "socket_path", None)
+    if explicit is not None and str(explicit).strip():
+        return Path(str(explicit)).expanduser()
+    env_sock = os.environ.get("BOUNCER_SOCKET", "").strip()
+    if env_sock:
+        return Path(env_sock).expanduser()
+    loaded_cfg = cfg
+    if loaded_cfg is None:
         cfg_path = resolve_config_path(getattr(args, "config", None))
-        cfg = load_config(cfg_path)
-        host = str(explicit_host).strip() if explicit_host is not None else cfg.server.host
-        port = int(explicit_port) if explicit_port is not None else cfg.server.port
+        loaded_cfg = load_config(cfg_path)
+    if loaded_cfg.server.socket_path:
+        return Path(loaded_cfg.server.socket_path).expanduser()
+    return default_socket_path()
 
+
+def _resolve_audit_dir(
+    args: argparse.Namespace,
+    *,
+    cfg: BouncerConfig | None = None,
+) -> Path:
+    explicit = getattr(args, "audit_dir", None)
+    if explicit is not None and str(explicit).strip():
+        return Path(str(explicit)).expanduser()
+    loaded_cfg = cfg
+    if loaded_cfg is None:
+        cfg_path = resolve_config_path(getattr(args, "config", None))
+        loaded_cfg = load_config(cfg_path)
+    if loaded_cfg.server.audit_dir:
+        return Path(loaded_cfg.server.audit_dir).expanduser()
+    return default_audit_dir()
+
+
+def _resolve_display_base_url(
+    args: argparse.Namespace,
+    *,
+    cfg: BouncerConfig | None = None,
+) -> str:
+    """Return display base URL (`http(s)://<host>:<port>`) from `bouncer.toml` defaults."""
+    loaded_cfg = cfg
+    if loaded_cfg is None:
+        cfg_path = resolve_config_path(getattr(args, "config", None))
+        loaded_cfg = load_config(cfg_path)
+    host = loaded_cfg.server.host
+    port = loaded_cfg.server.port
+    scheme = "https" if (loaded_cfg.server.tls_cert and loaded_cfg.server.tls_key) else "http"
     stripped = host.strip("[]")
     connect_host = "127.0.0.1" if stripped in ("0.0.0.0", "::", "") else stripped
     display_host = f"[{connect_host}]" if ":" in connect_host else connect_host
-    return connect_host, port, f"http://{display_host}:{port}"
+    return f"{scheme}://{display_host}:{port}"
 
 
-def _load_admin_secret(store: OAuthTokenStore) -> str | None:
-    try:
-        loaded = store.load_raw_secret("_admin")
-    except OAuthError:
-        return None
-    if isinstance(loaded, str) and len(loaded) >= 16:
-        return loaded
-    return None
+def _base_url_from_grant_response(
+    data: dict[str, Any],
+    *,
+    fallback_base_url: str,
+) -> str:
+    masked_url = data.get("mcp_url_masked")
+    if isinstance(masked_url, str) and "/mcp/" in masked_url:
+        prefix = masked_url.split("/mcp/", 1)[0]
+        if prefix.startswith(("http://", "https://")):
+            return prefix.rstrip("/")
+    return fallback_base_url.rstrip("/")
 
 
-def _load_or_create_admin_secret(store: OAuthTokenStore) -> str:
-    """Load the persisted local admin secret from `store`, creating one if absent."""
-    loaded = store.load_raw_secret("_admin")
-    if isinstance(loaded, str) and len(loaded) >= 16:
-        return loaded
-    generated = f"adm_{secrets.token_urlsafe(32)}"
-    store.save_raw_secret("_admin", generated)
-    return generated
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    """Pure-stdlib HTTPConnection over an `AF_UNIX` stream socket (E2 / R5)."""
+
+    def __init__(self, socket_path: Path | str, *, timeout: float = 15.0) -> None:
+        super().__init__("localhost", timeout=timeout)
+        self._socket_path = str(Path(socket_path).expanduser())
+
+    def connect(self) -> None:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(self.timeout)
+            sock.connect(self._socket_path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                sock.close()
+            raise
+        self.sock = sock
 
 
-def _admin_api_request(
-    host: str,
-    port: int,
+def _unix_api_request(
+    socket_path: Path | str,
     method: str,
     path: str,
     body: dict[str, Any] | None = None,
     *,
-    admin_secret: str,
-    timeout: float = 3.0,
+    timeout: float = 15.0,
 ) -> tuple[int, dict[str, Any]]:
-    """Send a single loopback admin request without following redirects."""
-    stripped = host.strip("[]")
-    connect_host = "127.0.0.1" if stripped in ("0.0.0.0", "::", "") else stripped
+    """Send a single admin HTTP request over the local Unix domain socket (never TCP)."""
     headers: dict[str, str] = {
-        "Authorization": f"Bearer {admin_secret}",
         "Accept": "application/json",
     }
     payload: bytes | None = None
@@ -246,13 +327,13 @@ def _admin_api_request(
     elif method.upper() in ("POST", "PATCH"):
         headers["Content-Length"] = "0"
 
-    conn = http.client.HTTPConnection(connect_host, port, timeout=timeout)
+    conn = _UnixHTTPConnection(socket_path, timeout=timeout)
     try:
         conn.request(method.upper(), path, body=payload, headers=headers)
         resp = conn.getresponse()
         raw = resp.read(_MAX_ADMIN_RESPONSE_BYTES + 1)
         if len(raw) > _MAX_ADMIN_RESPONSE_BYTES:
-            raise OSError("Admin response exceeded maximum allowed size.")
+            raise RuntimeError("Admin response exceeded maximum allowed size.")
         if not raw.strip():
             return resp.status, {}
         try:
@@ -265,30 +346,93 @@ def _admin_api_request(
 
 
 def _try_running_server_request(
-    host: str,
-    port: int,
+    socket_path: Path | str,
     method: str,
     path: str,
     body: dict[str, Any] | None = None,
-    admin_secret: str | None = None,
     *,
-    timeout: float = 3.0,
+    timeout: float = 15.0,
 ) -> tuple[int, dict[str, Any]] | None:
-    """Call the local running bouncer server if reachable and authenticated; else return None."""
-    if not admin_secret:
-        return None
+    """Call the local running bouncer server over its Unix socket (E2 / R6).
+
+    R6 strict fallback rule: returns `None` ONLY on `FileNotFoundError` or
+    `ConnectionRefusedError` (no server listening on `socket_path`). On any
+    timeout, broken pipe, HTTP error, permission error, or other `OSError`,
+    raises `RuntimeError` so the CLI never silently mutates disk state while
+    a server may be busy.
+    """
     try:
-        return _admin_api_request(
-            host,
-            port,
-            method,
-            path,
-            body,
-            admin_secret=admin_secret,
-            timeout=timeout,
-        )
-    except (ConnectionRefusedError, TimeoutError, OSError, http.client.HTTPException):
+        return _unix_api_request(socket_path, method, path, body, timeout=timeout)
+    except (FileNotFoundError, ConnectionRefusedError):
         return None
+    except (TimeoutError, http.client.HTTPException, OSError) as exc:
+        raise RuntimeError(
+            f"Error communicating with running bouncer server at {socket_path}: "
+            f"{type(exc).__name__}: {exc}"
+        ) from None
+
+
+def _validate_ui_login_url(url: str) -> str:
+    """Validate that a UI login URL targets loopback http(s) with an explicit port (R5)."""
+    if not isinstance(url, str):
+        raise RuntimeError("Server returned a non-string UI login URL.")
+    cleaned = url.strip()
+    if not cleaned or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise RuntimeError("Server returned an invalid UI login URL.")
+    try:
+        parts = urlsplit(cleaned)
+        port = parts.port
+    except ValueError:
+        raise RuntimeError("Server returned a malformed UI login URL.") from None
+    scheme = parts.scheme.lower()
+    hostname = (parts.hostname or "").lower()
+    if (
+        scheme not in ("http", "https")
+        or parts.username is not None
+        or parts.password is not None
+        or hostname not in _LOOPBACK_UI_HOSTS
+        or port is None
+    ):
+        raise RuntimeError(f"Refusing to open non-loopback UI login URL: {cleaned!r}")
+    return cleaned
+
+
+def _save_record_with_retry(
+    store: OAuthTokenStore,
+    account: str,
+    record: OAuthTokenRecord,
+) -> tuple[bool, str | None]:
+    """Save `record` to `store`, warning and retrying once on store failure (R2).
+
+    Returns `(saved, save_error)`.
+    """
+    try:
+        store.save(account, record)
+        return True, None
+    except Exception as exc:
+        first_err = sanitize_secret_text(
+            str(exc) or type(exc).__name__,
+            secrets_to_redact=(record.access_token, record.refresh_token, record.client_secret),
+            scrub_b64_slices=True,
+        )
+        print(
+            f"WARNING: failed to save credential for '{account}' ({first_err}); retrying once...",
+            file=sys.stderr,
+        )
+        try:
+            store.save(account, record)
+            return True, None
+        except Exception as exc2:
+            second_err = sanitize_secret_text(
+                str(exc2) or type(exc2).__name__,
+                secrets_to_redact=(record.access_token, record.refresh_token, record.client_secret),
+                scrub_b64_slices=True,
+            )
+            print(
+                f"WARNING: retry to save credential for '{account}' also failed ({second_err}).",
+                file=sys.stderr,
+            )
+            return False, second_err
 
 
 def _persistent_record_public_view(
@@ -310,6 +454,7 @@ def _persistent_record_public_view(
         "run_id": rec.run_id or rec.name or rec.grant_id,
         "allowed_tools": list(rec.allowed_tools),
         "allowed_providers": list(rec.allowed_providers),
+        "policy_rules": [dict(r) for r in rec.policy_rules],
         "mode": rec.mode,
         "created_at": rec.created_at,
         "expires_at": rec.expires_at,
@@ -338,42 +483,33 @@ def _find_grant_record(
 
 
 # ------------------------------------------------------------------
-# UI command (S1 / D1)
+# UI, Status, Reload, Audit commands (E2 / R5 / O2 / O3 / A5)
 # ------------------------------------------------------------------
 
 
 def _cmd_ui(args: argparse.Namespace) -> int:
-    store = _build_store(args)
-    admin_secret = _load_admin_secret(store)
-    if not admin_secret:
-        print("No admin secret found. Start 'bouncer serve' first.", file=sys.stderr)
-        return 1
-
-    connect_host, port, base_url = _resolve_server_target(args)
-    try:
-        status, data = _admin_api_request(
-            connect_host,
-            port,
-            "POST",
-            "/admin/ui/login-code",
-            {},
-            admin_secret=admin_secret,
-            timeout=3.0,
-        )
-    except (ConnectionRefusedError, TimeoutError, OSError, http.client.HTTPException):
+    socket_path = _resolve_socket_path(args)
+    resp = _try_running_server_request(
+        socket_path,
+        "POST",
+        "/admin/ui/login-code",
+        {},
+        timeout=5.0,
+    )
+    if resp is None:
         print(
-            f"Error: could not reach bouncer server at {base_url}. Start 'bouncer serve' first.",
+            f"Error: could not reach bouncer server at {socket_path}. Start 'bouncer serve' first.",
             file=sys.stderr,
         )
         return 1
 
+    status, data = resp
     if status != 200 or not isinstance(data.get("login_url"), str) or not data["login_url"]:
         raw_err = str(data.get("error") or f"unexpected response (HTTP {status})")
-        safe_err = sanitize_secret_text(raw_err, secrets_to_redact=(admin_secret,))
-        print(f"Error: failed to mint UI login link: {safe_err}", file=sys.stderr)
+        print(f"Error: failed to mint UI login link: {raw_err}", file=sys.stderr)
         return 1
 
-    login_url = data["login_url"]
+    login_url = _validate_ui_login_url(data["login_url"])
     if args.no_browser:
         print(login_url)
     else:
@@ -382,8 +518,111 @@ def _cmd_ui(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_status(args: argparse.Namespace) -> int:
+    socket_path = _resolve_socket_path(args)
+    resp = _try_running_server_request(
+        socket_path,
+        "GET",
+        "/health",
+        None,
+        timeout=5.0,
+    )
+    if resp is None:
+        print(json.dumps({"status": "offline"}, indent=2))
+        return 1
+
+    status, data = resp
+    if status != 200:
+        raw_err = str(data.get("error") or f"unexpected health response (HTTP {status})")
+        print(f"Error: {raw_err}", file=sys.stderr)
+        return 1
+
+    print(json.dumps(data, indent=2))
+    return 0
+
+
+def _cmd_reload(args: argparse.Namespace) -> int:
+    socket_path = _resolve_socket_path(args)
+    resp = _try_running_server_request(
+        socket_path,
+        "POST",
+        "/admin/reload",
+        {},
+        timeout=15.0,
+    )
+    if resp is None:
+        print(
+            f"Error: could not reach bouncer server at {socket_path}. Start 'bouncer serve' first.",
+            file=sys.stderr,
+        )
+        return 1
+
+    status, data = resp
+    if status != 200:
+        raw_err = str(data.get("error") or f"failed to reload config (HTTP {status})")
+        print(f"Error: {raw_err}", file=sys.stderr)
+        return 1
+
+    print(json.dumps(data, indent=2))
+    return 0
+
+
+def _cmd_audit(args: argparse.Namespace) -> int:
+    limit = args.limit
+    if limit is not None and limit <= 0:
+        raise ValueError("--limit must be a positive integer.")
+
+    params: dict[str, str] = {}
+    if args.grant:
+        params["grant"] = args.grant
+    if args.provider:
+        params["provider"] = args.provider
+    if args.tool:
+        params["tool"] = args.tool
+    if args.decision:
+        params["decision"] = args.decision
+    if limit is not None:
+        params["limit"] = str(limit)
+    qs = f"?{urlencode(params)}" if params else ""
+
+    cfg_path = resolve_config_path(getattr(args, "config", None))
+    cfg = load_config(cfg_path)
+    socket_path = _resolve_socket_path(args, cfg=cfg)
+    resp = _try_running_server_request(
+        socket_path,
+        "GET",
+        f"/admin/audit{qs}",
+        None,
+        timeout=15.0,
+    )
+    if resp is not None:
+        status, data = resp
+        if status == 200:
+            print(json.dumps(data, indent=2))
+            return 0
+        raw_err = str(data.get("error") or f"failed to query audit log (HTTP {status})")
+        print(f"Error: {raw_err}", file=sys.stderr)
+        return 1
+
+    # Offline fallback: query AuditStore directly from disk without creating missing dirs.
+    audit_dir = _resolve_audit_dir(args, cfg=cfg)
+    if not audit_dir.exists():
+        entries: list[dict[str, Any]] = []
+    else:
+        audit_store = AuditStore(audit_dir, max_memory_entries=max(2000, limit or 50))
+        entries = audit_store.query(
+            grant=args.grant,
+            provider=args.provider,
+            tool=args.tool,
+            decision=args.decision,
+            limit=limit,
+        )
+    print(json.dumps({"entries": entries, "audit_dir": str(audit_dir)}, indent=2))
+    return 0
+
+
 # ------------------------------------------------------------------
-# Grant commands (A3 / D4)
+# Grant commands (A3 / A4 / D4 / E3)
 # ------------------------------------------------------------------
 
 
@@ -401,6 +640,7 @@ def _cmd_grant_add(args: argparse.Namespace) -> int:
     owner = args.owner.strip() if isinstance(args.owner, str) and args.owner.strip() else cfg.server.owner
     allowed_tools = _parse_allow_patterns(args.allow, fallback=["*"])
     allowed_providers = _parse_allow_providers(args.allow_provider, fallback=["*"])
+    policy_rules = _parse_policy_rules(args.policy_rule)
 
     ttl_seconds: float | None = None
     if args.ttl is not None:
@@ -408,9 +648,8 @@ def _cmd_grant_add(args: argparse.Namespace) -> int:
             raise ValueError("--ttl must be a positive finite number of seconds")
         ttl_seconds = float(args.ttl)
 
-    store = _build_store(args)
-    admin_secret = _load_admin_secret(store)
-    connect_host, port, base_url = _resolve_server_target(args)
+    socket_path = _resolve_socket_path(args, cfg=cfg)
+    fallback_base_url = _resolve_display_base_url(args, cfg=cfg)
 
     req_body: dict[str, Any] = {
         "name": name,
@@ -418,30 +657,29 @@ def _cmd_grant_add(args: argparse.Namespace) -> int:
         "mode": mode,
         "allowed_tools": allowed_tools,
         "allowed_providers": allowed_providers,
+        "policy_rules": policy_rules,
         "ttl_seconds": ttl_seconds,
         "owner": owner,
     }
     resp = _try_running_server_request(
-        connect_host,
-        port,
+        socket_path,
         "POST",
         "/admin/grants",
         req_body,
-        admin_secret,
     )
     if resp is not None:
         status, data = resp
         if status in (200, 201) and isinstance(data.get("token"), str):
             out = dict(data)
+            base_url = _base_url_from_grant_response(data, fallback_base_url=fallback_base_url)
             out["mcp_url"] = f"{base_url}/mcp/{data['token']}"
             print(json.dumps(out, indent=2))
             return 0
         raw_err = str(data.get("error") or f"failed to create grant (HTTP {status})")
-        safe_err = sanitize_secret_text(raw_err, secrets_to_redact=(admin_secret,))
-        print(f"Error: {safe_err}", file=sys.stderr)
+        print(f"Error: {raw_err}", file=sys.stderr)
         return 1
 
-    # Offline fallback: create PersistentGrantRecord directly in GrantStore (SHA-256 hash only).
+    # Offline fallback (only when Unix socket is not listening): write directly to GrantStore.
     if "*" in allowed_providers:
         normalized_providers = ["*"]
     else:
@@ -476,6 +714,7 @@ def _cmd_grant_add(args: argparse.Namespace) -> int:
         mode=mode,
         allowed_tools=list(allowed_tools),
         allowed_providers=normalized_providers,
+        policy_rules=policy_rules,
         created_at=now,
         expires_at=expires_at,
         revoked=False,
@@ -484,25 +723,24 @@ def _cmd_grant_add(args: argparse.Namespace) -> int:
     )
     grant_store.upsert(record)
 
-    out = _persistent_record_public_view(record, now=now, base_url=base_url)
+    out = _persistent_record_public_view(record, now=now, base_url=fallback_base_url)
     out["token"] = raw_token
-    out["mcp_url"] = f"{base_url}/mcp/{raw_token}"
+    out["mcp_url"] = f"{fallback_base_url}/mcp/{raw_token}"
     print(json.dumps(out, indent=2))
     return 0
 
 
 def _cmd_grant_list(args: argparse.Namespace) -> int:
-    store = _build_store(args)
-    admin_secret = _load_admin_secret(store)
-    connect_host, port, base_url = _resolve_server_target(args)
+    cfg_path = resolve_config_path(getattr(args, "config", None))
+    cfg = load_config(cfg_path)
+    socket_path = _resolve_socket_path(args, cfg=cfg)
+    base_url = _resolve_display_base_url(args, cfg=cfg)
 
     resp = _try_running_server_request(
-        connect_host,
-        port,
+        socket_path,
         "GET",
         "/admin/grants",
         None,
-        admin_secret,
     )
     if resp is not None:
         status, data = resp
@@ -510,8 +748,7 @@ def _cmd_grant_list(args: argparse.Namespace) -> int:
             print(json.dumps(data, indent=2))
             return 0
         raw_err = str(data.get("error") or f"failed to list grants (HTTP {status})")
-        safe_err = sanitize_secret_text(raw_err, secrets_to_redact=(admin_secret,))
-        print(f"Error: {safe_err}", file=sys.stderr)
+        print(f"Error: {raw_err}", file=sys.stderr)
         return 1
 
     now = time.time()
@@ -523,33 +760,77 @@ def _cmd_grant_list(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_grant_mode(args: argparse.Namespace) -> int:
+    identifier = str(args.identifier).strip()
+    if not identifier or "/" in identifier:
+        raise ValueError("Invalid grant name or ID.")
+    mode = str(args.mode).strip()
+    if mode not in VALID_GRANT_MODES:
+        raise ValueError("mode must be 'readonly', 'shadow', or 'live'")
+
+    cfg_path = resolve_config_path(getattr(args, "config", None))
+    cfg = load_config(cfg_path)
+    socket_path = _resolve_socket_path(args, cfg=cfg)
+    base_url = _resolve_display_base_url(args, cfg=cfg)
+
+    resp = _try_running_server_request(
+        socket_path,
+        "PATCH",
+        f"/admin/grants/{quote(identifier, safe='')}",
+        {"mode": mode},
+    )
+    if resp is not None:
+        status, data = resp
+        if status == 200:
+            print(json.dumps(data, indent=2))
+            return 0
+        raw_err = str(data.get("error") or f"failed to update grant mode (HTTP {status})")
+        print(f"Error: {raw_err}", file=sys.stderr)
+        return 1
+
+    now = time.time()
+    grants_path = _resolve_grants_path(args)
+    grant_store = GrantStore(grants_path)
+    records = grant_store.load_all()
+    target = _find_grant_record(records, identifier)
+    if target is None:
+        print(f"Error: grant '{identifier}' not found.", file=sys.stderr)
+        return 1
+    if target.revoked:
+        raise ValueError("Cannot update mode of a revoked grant")
+
+    target.mode = mode
+    grant_store.upsert(target)
+    print(json.dumps(_persistent_record_public_view(target, now=now, base_url=base_url), indent=2))
+    return 0
+
+
 def _cmd_grant_rotate(args: argparse.Namespace) -> int:
     identifier = str(args.identifier).strip()
     if not identifier or "/" in identifier:
         raise ValueError("Invalid grant name or ID.")
 
-    store = _build_store(args)
-    admin_secret = _load_admin_secret(store)
-    connect_host, port, base_url = _resolve_server_target(args)
+    cfg_path = resolve_config_path(getattr(args, "config", None))
+    cfg = load_config(cfg_path)
+    socket_path = _resolve_socket_path(args, cfg=cfg)
+    fallback_base_url = _resolve_display_base_url(args, cfg=cfg)
 
     resp = _try_running_server_request(
-        connect_host,
-        port,
+        socket_path,
         "POST",
         f"/admin/grants/{quote(identifier, safe='')}/rotate",
         {},
-        admin_secret,
     )
     if resp is not None:
         status, data = resp
         if status == 200 and isinstance(data.get("token"), str):
             out = dict(data)
+            base_url = _base_url_from_grant_response(data, fallback_base_url=fallback_base_url)
             out["mcp_url"] = f"{base_url}/mcp/{data['token']}"
             print(json.dumps(out, indent=2))
             return 0
         raw_err = str(data.get("error") or f"failed to rotate grant (HTTP {status})")
-        safe_err = sanitize_secret_text(raw_err, secrets_to_redact=(admin_secret,))
-        print(f"Error: {safe_err}", file=sys.stderr)
+        print(f"Error: {raw_err}", file=sys.stderr)
         return 1
 
     now = time.time()
@@ -568,9 +849,9 @@ def _cmd_grant_rotate(args: argparse.Namespace) -> int:
     target.token_masked = _mask_token(new_token)
     grant_store.upsert(target)
 
-    out = _persistent_record_public_view(target, now=now, base_url=base_url)
+    out = _persistent_record_public_view(target, now=now, base_url=fallback_base_url)
     out["token"] = new_token
-    out["mcp_url"] = f"{base_url}/mcp/{new_token}"
+    out["mcp_url"] = f"{fallback_base_url}/mcp/{new_token}"
     print(json.dumps(out, indent=2))
     return 0
 
@@ -580,17 +861,12 @@ def _cmd_grant_revoke(args: argparse.Namespace) -> int:
     if not identifier or "/" in identifier:
         raise ValueError("Invalid grant name or ID.")
 
-    store = _build_store(args)
-    admin_secret = _load_admin_secret(store)
-    connect_host, port, _ = _resolve_server_target(args)
-
+    socket_path = _resolve_socket_path(args)
     resp = _try_running_server_request(
-        connect_host,
-        port,
+        socket_path,
         "DELETE",
         f"/admin/grants/{quote(identifier, safe='')}",
         None,
-        admin_secret,
     )
     if resp is not None:
         status, data = resp
@@ -598,8 +874,7 @@ def _cmd_grant_revoke(args: argparse.Namespace) -> int:
             print(json.dumps(data, indent=2))
             return 0
         raw_err = str(data.get("error") or f"failed to revoke grant (HTTP {status})")
-        safe_err = sanitize_secret_text(raw_err, secrets_to_redact=(admin_secret,))
-        print(f"Error: {safe_err}", file=sys.stderr)
+        print(f"Error: {raw_err}", file=sys.stderr)
         return 1
 
     grants_path = _resolve_grants_path(args)
@@ -626,18 +901,35 @@ def _cmd_grant_revoke(args: argparse.Namespace) -> int:
 
 
 # ------------------------------------------------------------------
-# Provider commands
+# Provider commands (L1 / R19 / R20 / E2)
 # ------------------------------------------------------------------
 
 
 def _cmd_provider_add(args: argparse.Namespace) -> int:
+    name = validate_provider_name(args.name)
     if args.token_stdin and args.client_secret_stdin:
         print("Error: --token-stdin and --client-secret-stdin cannot be used together.", file=sys.stderr)
         return 2
 
+    transport = str(args.transport).strip().lower()
+    if transport == "http":
+        if not args.url:
+            print("Error: --url is required when --transport is 'http'.", file=sys.stderr)
+            return 2
+    elif transport == "stdio":
+        if not args.command or not str(args.command).strip():
+            print("Error: --command is required when --transport is 'stdio'.", file=sys.stderr)
+            return 2
+        if args.login:
+            print("Error: --login is not supported for stdio providers.", file=sys.stderr)
+            return 2
+
     auth_mode = args.auth
     if auth_mode is None:
-        auth_mode = "static" if args.token_stdin else "oauth"
+        if transport == "stdio" or args.token_stdin:
+            auth_mode = "static"
+        else:
+            auth_mode = "oauth"
 
     if args.token_stdin and auth_mode != "static":
         print("Error: --token-stdin requires --auth static.", file=sys.stderr)
@@ -652,10 +944,12 @@ def _cmd_provider_add(args: argparse.Namespace) -> int:
         )
         return 2
 
-    cfg_path = resolve_config_path(getattr(args, "config", None))
+    env_map = _parse_env_pairs(args.env)
+    cmd_args = list(args.arg or [])
+
     entry = ProviderEntry(
-        name=args.name,
-        url=args.url,
+        name=name,
+        url=args.url or "",
         auth=auth_mode,
         client_id=args.client_id,
         scope=args.scope,
@@ -667,119 +961,74 @@ def _cmd_provider_add(args: argparse.Namespace) -> int:
         trust_annotations=not args.no_trust_annotations,
         name_heuristic=bool(args.name_heuristic),
         allow_unverified_pkce=bool(args.allow_unverified_pkce),
+        allow_missing_iss=bool(args.allow_missing_iss),
+        transport=transport,
+        command=args.command,
+        args=cmd_args,
+        env=env_map,
+        cwd=args.cwd,
     )
 
-    store = _build_store(args)
-
-    cfg = load_config(cfg_path)
-    cfg.providers[entry.name] = entry
-    save_config(cfg, cfg_path)
-
-    cred_status: dict[str, Any] | None = None
-    cred_updated = False
+    raw_token: str | None = None
+    client_secret: str | None = None
     if args.token_stdin:
         raw_token = sys.stdin.read().strip()
         if not raw_token:
             print("Error: empty token received on stdin.", file=sys.stderr)
             return 2
-        now = time.time()
-        record = OAuthTokenRecord(
-            mcp_url=entry.url,
-            access_token=raw_token,
-            token_type=entry.auth_scheme or "Static",
-            obtained_at=now,
-            updated_at=now,
-            auth_header=entry.auth_header,
-            auth_scheme=entry.auth_scheme,
-        )
-        store.save(entry.name, record)
-        cred_status = record.safe_status_dict(now=now)
-        cred_updated = True
-    elif args.login:
-        client_secret: str | None = None
-        if args.client_secret_stdin:
-            client_secret = sys.stdin.read().strip()
-            if not client_secret:
-                print("Error: empty client_secret received on stdin.", file=sys.stderr)
-                return 2
+    elif args.client_secret_stdin:
+        client_secret = sys.stdin.read().strip()
+        if not client_secret:
+            print("Error: empty client_secret received on stdin.", file=sys.stderr)
+            return 2
+
+    cfg_path = resolve_config_path(getattr(args, "config", None))
+    cfg = load_config(cfg_path)
+    store = _build_store(args)
+    socket_path = _resolve_socket_path(args, cfg=cfg)
+
+    cred_status: dict[str, Any] | None = None
+    save_pending = False
+    save_error: str | None = None
+    if args.login:
         print(
             f"Starting OAuth 2.1 login for '{entry.name}' ({entry.url}) using {store.backend_name} store...",
             file=sys.stderr,
             flush=True,
         )
-        record = login_provider(
-            entry.name,
-            entry.url,
-            store=store,
-            scope=entry.scope,
-            client_id=entry.client_id,
-            client_secret=client_secret,
-            auth_header=entry.auth_header,
-            auth_scheme=entry.auth_scheme,
-            callback_port=args.callback_port,
-            open_browser=not args.no_browser,
-            url_callback=lambda url: print(f"\nOpen this URL to authorize:\n  {url}\n", file=sys.stderr, flush=True),
-            explicit_resource=entry.resource,
-            allow_unverified_pkce=entry.allow_unverified_pkce,
-            timeout=args.http_timeout,
-            login_timeout=args.login_timeout,
-        )
-        cred_status = record.safe_status_dict()
-        cred_updated = True
-    else:
         try:
-            existing = store.load(entry.name)
-        except OAuthError:
-            existing = None
-        if existing is not None:
-            cred_status = existing.safe_status_dict()
+            record = login_provider(
+                entry.name,
+                entry.url,
+                store=store,
+                scope=entry.scope,
+                client_id=entry.client_id,
+                client_secret=client_secret,
+                auth_header=entry.auth_header,
+                auth_scheme=entry.auth_scheme,
+                callback_port=args.callback_port,
+                open_browser=not args.no_browser,
+                url_callback=lambda url: print(f"\nOpen this URL to authorize:\n  {url}\n", file=sys.stderr, flush=True),
+                explicit_resource=entry.resource,
+                allow_unverified_pkce=entry.allow_unverified_pkce,
+                allow_missing_iss=entry.allow_missing_iss,
+                timeout=args.http_timeout,
+                login_timeout=args.login_timeout,
+            )
+        except OAuthStoreSaveError as exc:
+            record = exc.record
+            saved, save_error = _save_record_with_retry(store, entry.name, record)
+            save_pending = not saved
+        cred_status = record.safe_status_dict()
 
-    server_synced = False
-    admin_secret = _load_admin_secret(store)
-    if admin_secret:
-        connect_host, port, _ = _resolve_server_target(args)
-        sync_body: dict[str, Any] = {
-            "name": entry.name,
-            "url": entry.url,
-            "auth": entry.auth,
-            "client_id": entry.client_id,
-            "scope": entry.scope,
-            "resource": entry.resource,
-            "auth_header": entry.auth_header,
-            "auth_scheme": entry.auth_scheme,
-            "read_tools": list(entry.read_tools),
-            "write_tools": list(entry.write_tools),
-            "trust_annotations": entry.trust_annotations,
-            "name_heuristic": entry.name_heuristic,
-            "allow_unverified_pkce": entry.allow_unverified_pkce,
-        }
-        resp = _try_running_server_request(
-            connect_host,
-            port,
-            "POST",
-            "/admin/providers",
-            sync_body,
-            admin_secret,
-        )
-        if resp is not None:
-            st, _ = resp
-            if st in (200, 201):
-                server_synced = True
-            if cred_updated and st in (200, 201, 403):
-                rel = _try_running_server_request(
-                    connect_host,
-                    port,
-                    "POST",
-                    f"/admin/providers/{quote(entry.name, safe='')}/reload",
-                    {},
-                    admin_secret,
-                )
-                if rel is not None and rel[0] == 200:
-                    server_synced = True
-
-    payload = {
-        "provider": entry.name,
+    sync_body: dict[str, Any] = {
+        "name": entry.name,
+        "transport": entry.transport,
         "url": entry.url,
+        "command": entry.command,
+        "args": list(entry.args),
+        "env": dict(entry.env),
+        "cwd": entry.cwd,
         "auth": entry.auth,
         "client_id": entry.client_id,
         "scope": entry.scope,
@@ -791,14 +1040,113 @@ def _cmd_provider_add(args: argparse.Namespace) -> int:
         "trust_annotations": entry.trust_annotations,
         "name_heuristic": entry.name_heuristic,
         "allow_unverified_pkce": entry.allow_unverified_pkce,
+        "allow_missing_iss": entry.allow_missing_iss,
+    }
+    if raw_token is not None:
+        sync_body["token"] = raw_token
+
+    server_synced = False
+    resp = _try_running_server_request(
+        socket_path,
+        "POST",
+        "/admin/providers",
+        sync_body,
+    )
+    if resp is not None:
+        st, data = resp
+        if st not in (200, 201):
+            raw_err = str(data.get("error") or f"failed to add provider on running server (HTTP {st})")
+            safe_err = sanitize_secret_text(raw_err, secrets_to_redact=(raw_token, client_secret))
+            print(f"Error: {safe_err}", file=sys.stderr)
+            return 1
+        server_synced = True
+        if args.login and not save_pending:
+            rel = _try_running_server_request(
+                socket_path,
+                "POST",
+                f"/admin/providers/{quote(entry.name, safe='')}/reload",
+                {},
+            )
+            if rel is not None and rel[0] != 200:
+                rel_err = str(rel[1].get("error") or f"failed to reload provider (HTTP {rel[0]})")
+                print(f"WARNING: {rel_err}", file=sys.stderr)
+        if cred_status is None and raw_token is not None:
+            now = time.time()
+            cred_status = OAuthTokenRecord(
+                mcp_url=entry.url,
+                access_token=raw_token,
+                token_type=entry.auth_scheme or "Static",
+                obtained_at=now,
+                updated_at=now,
+                auth_header=entry.auth_header,
+                auth_scheme=entry.auth_scheme,
+            ).safe_status_dict(now=now)
+        elif cred_status is None:
+            try:
+                existing = store.load(entry.name)
+            except OAuthError:
+                existing = None
+            if existing is not None:
+                cred_status = existing.safe_status_dict()
+    else:
+        # Offline: persist config & optional static token directly.
+        cfg.providers[entry.name] = entry
+        save_config(cfg, cfg_path)
+        if raw_token is not None:
+            now = time.time()
+            record = OAuthTokenRecord(
+                mcp_url=entry.url,
+                access_token=raw_token,
+                token_type=entry.auth_scheme or "Static",
+                obtained_at=now,
+                updated_at=now,
+                auth_header=entry.auth_header,
+                auth_scheme=entry.auth_scheme,
+            )
+            saved, save_error = _save_record_with_retry(store, entry.name, record)
+            save_pending = not saved
+            if not saved:
+                raise OAuthStoreError(save_error or "failed to persist static token")
+            cred_status = record.safe_status_dict(now=now)
+        elif cred_status is None:
+            try:
+                existing = store.load(entry.name)
+            except OAuthError:
+                existing = None
+            if existing is not None:
+                cred_status = existing.safe_status_dict()
+
+    payload: dict[str, Any] = {
+        "provider": entry.name,
+        "transport": entry.transport,
+        "url": entry.url,
+        "command": entry.command,
+        "args": list(entry.args),
+        "env": dict(entry.env),
+        "cwd": entry.cwd,
+        "auth": entry.auth,
+        "client_id": entry.client_id,
+        "scope": entry.scope,
+        "resource": entry.resource,
+        "auth_header": entry.auth_header,
+        "auth_scheme": entry.auth_scheme,
+        "read_tools": list(entry.read_tools),
+        "write_tools": list(entry.write_tools),
+        "trust_annotations": entry.trust_annotations,
+        "name_heuristic": entry.name_heuristic,
+        "allow_unverified_pkce": entry.allow_unverified_pkce,
+        "allow_missing_iss": entry.allow_missing_iss,
         "config_path": str(cfg_path),
         "token_store": store.backend_name,
         "authenticated": cred_status is not None,
         "credential": cred_status,
         "server_synced": server_synced,
     }
+    if save_pending:
+        payload["save_pending"] = True
+        payload["save_error"] = save_error
     print(json.dumps(payload, indent=2))
-    return 0
+    return 1 if save_pending else 0
 
 
 def _cmd_provider_list(args: argparse.Namespace) -> int:
@@ -817,7 +1165,12 @@ def _cmd_provider_list(args: argparse.Namespace) -> int:
             cred_err = sanitize_secret_text(str(exc), scrub_b64_slices=True)
         item: dict[str, Any] = {
             "name": entry.name,
+            "transport": entry.transport,
             "url": entry.url,
+            "command": entry.command,
+            "args": list(entry.args),
+            "env": dict(entry.env),
+            "cwd": entry.cwd,
             "auth": entry.auth,
             "client_id": entry.client_id,
             "scope": entry.scope,
@@ -829,6 +1182,7 @@ def _cmd_provider_list(args: argparse.Namespace) -> int:
             "trust_annotations": entry.trust_annotations,
             "name_heuristic": entry.name_heuristic,
             "allow_unverified_pkce": entry.allow_unverified_pkce,
+            "allow_missing_iss": entry.allow_missing_iss,
             "authenticated": rec is not None,
             "credential": rec.safe_status_dict() if rec is not None else None,
         }
@@ -853,53 +1207,81 @@ def _cmd_provider_remove(args: argparse.Namespace) -> int:
     name = validate_provider_name(args.name)
     cfg_path = resolve_config_path(getattr(args, "config", None))
     cfg = load_config(cfg_path)
+    store = _build_store(args)
+    socket_path = _resolve_socket_path(args, cfg=cfg)
+
+    qs = "?keep_credentials=1" if args.keep_credentials else ""
+    resp = _try_running_server_request(
+        socket_path,
+        "DELETE",
+        f"/admin/providers/{quote(name, safe='')}{qs}",
+        None,
+    )
+    if resp is not None:
+        st, data = resp
+        if st == 200:
+            print(
+                json.dumps(
+                    {
+                        "provider": name,
+                        "removed": bool(data.get("removed", True)),
+                        "credentials_deleted": bool(data.get("credentials_deleted", not args.keep_credentials)),
+                        "config_path": str(cfg_path),
+                        "token_store": store.backend_name,
+                        "server_synced": True,
+                    },
+                    indent=2,
+                )
+            )
+            return 0
+        if st == 404:
+            print(
+                json.dumps(
+                    {
+                        "provider": name,
+                        "removed": False,
+                        "credentials_deleted": False,
+                        "config_path": str(cfg_path),
+                        "token_store": store.backend_name,
+                        "server_synced": True,
+                    },
+                    indent=2,
+                )
+            )
+            return 1
+        raw_err = str(data.get("error") or f"failed to remove provider (HTTP {st})")
+        print(f"Error: {raw_err}", file=sys.stderr)
+        return 1
+
+    # Offline fallback
     existed = name in cfg.providers
     if existed:
         del cfg.providers[name]
         save_config(cfg, cfg_path)
 
-    store = _build_store(args)
     creds_deleted = False
     if not args.keep_credentials:
-        creds_deleted = store.delete(name)
+        with cross_process_lock(default_refresh_lock_path()):
+            creds_deleted = store.delete(name)
 
-    server_synced = False
-    server_removed = False
-    admin_secret = _load_admin_secret(store)
-    if admin_secret:
-        connect_host, port, _ = _resolve_server_target(args)
-        qs = "?keep_credentials=1" if args.keep_credentials else ""
-        resp = _try_running_server_request(
-            connect_host,
-            port,
-            "DELETE",
-            f"/admin/providers/{quote(name, safe='')}{qs}",
-            None,
-            admin_secret,
-        )
-        if resp is not None and resp[0] == 200:
-            server_synced = True
-            server_removed = bool(resp[1].get("removed", True))
-
-    removed_any = existed or server_removed
     print(
         json.dumps(
             {
                 "provider": name,
-                "removed": removed_any,
+                "removed": existed,
                 "credentials_deleted": creds_deleted,
                 "config_path": str(cfg_path),
                 "token_store": store.backend_name,
-                "server_synced": server_synced,
+                "server_synced": False,
             },
             indent=2,
         )
     )
-    return 0 if (removed_any or creds_deleted) else 1
+    return 0 if (existed or creds_deleted) else 1
 
 
 # ------------------------------------------------------------------
-# Auth commands (C4 coordination + S11 no secrets in argv)
+# Auth commands (C4 / R2 / R6 / R19 / R20 / R22)
 # ------------------------------------------------------------------
 
 
@@ -908,6 +1290,9 @@ def _cmd_auth_login(args: argparse.Namespace) -> int:
     cfg_path = resolve_config_path(getattr(args, "config", None))
     cfg = load_config(cfg_path)
     existing = cfg.providers.get(name)
+
+    if existing is not None and existing.transport == "stdio" and not args.url:
+        raise ValueError(f"Provider '{name}' uses stdio transport and does not support OAuth login.")
 
     raw_url = args.url or (existing.url if existing is not None else None)
     if not raw_url:
@@ -922,6 +1307,9 @@ def _cmd_auth_login(args: argparse.Namespace) -> int:
     auth_header = existing.auth_header if existing else "Authorization"
     auth_scheme = existing.auth_scheme if existing else "Bearer"
     allow_unverified_pkce = existing.allow_unverified_pkce if existing else False
+    allow_missing_iss = bool(getattr(args, "allow_missing_iss", False)) or (
+        existing.allow_missing_iss if existing else False
+    )
 
     client_secret: str | None = None
     if args.client_secret_stdin:
@@ -936,23 +1324,31 @@ def _cmd_auth_login(args: argparse.Namespace) -> int:
         file=sys.stderr,
         flush=True,
     )
-    record = login_provider(
-        name,
-        mcp_url,
-        store=store,
-        scope=scope,
-        client_id=client_id,
-        client_secret=client_secret,
-        auth_header=auth_header,
-        auth_scheme=auth_scheme,
-        callback_port=args.callback_port,
-        open_browser=not args.no_browser,
-        url_callback=lambda url: print(f"\nOpen this URL to authorize:\n  {url}\n", file=sys.stderr, flush=True),
-        explicit_resource=resource,
-        allow_unverified_pkce=allow_unverified_pkce,
-        timeout=args.http_timeout,
-        login_timeout=args.login_timeout,
-    )
+    save_pending = False
+    save_error: str | None = None
+    try:
+        record = login_provider(
+            name,
+            mcp_url,
+            store=store,
+            scope=scope,
+            client_id=client_id,
+            client_secret=client_secret,
+            auth_header=auth_header,
+            auth_scheme=auth_scheme,
+            callback_port=args.callback_port,
+            open_browser=not args.no_browser,
+            url_callback=lambda url: print(f"\nOpen this URL to authorize:\n  {url}\n", file=sys.stderr, flush=True),
+            explicit_resource=resource,
+            allow_unverified_pkce=allow_unverified_pkce,
+            allow_missing_iss=allow_missing_iss,
+            timeout=args.http_timeout,
+            login_timeout=args.login_timeout,
+        )
+    except OAuthStoreSaveError as exc:
+        record = exc.record
+        saved, save_error = _save_record_with_retry(store, name, record)
+        save_pending = not saved
 
     # Save non-secret provider metadata in bouncer.toml if --url was passed and not yet configured.
     if args.url and existing is None:
@@ -965,111 +1361,150 @@ def _cmd_auth_login(args: argparse.Namespace) -> int:
             resource=resource,
             auth_header=auth_header,
             auth_scheme=auth_scheme,
+            allow_missing_iss=allow_missing_iss,
         )
         save_config(cfg, cfg_path)
 
     server_reloaded = False
-    admin_secret = _load_admin_secret(store)
-    if admin_secret:
-        connect_host, port, _ = _resolve_server_target(args)
+    if not save_pending:
+        socket_path = _resolve_socket_path(args, cfg=cfg)
         resp = _try_running_server_request(
-            connect_host,
-            port,
+            socket_path,
             "POST",
             f"/admin/providers/{quote(name, safe='')}/reload",
             {},
-            admin_secret,
         )
-        if resp is not None and resp[0] == 200:
-            server_reloaded = True
+        if resp is not None:
+            st, data = resp
+            if st == 200:
+                server_reloaded = True
+            elif st != 404:
+                raw_err = str(data.get("error") or f"Server reload failed (HTTP {st})")
+                print(f"WARNING: {raw_err}", file=sys.stderr)
 
-    payload = {
+    payload: dict[str, Any] = {
         "provider": name,
         "token_store": store.backend_name,
         "authenticated": True,
         "server_reloaded": server_reloaded,
         **record.safe_status_dict(),
     }
+    if save_pending:
+        payload["save_pending"] = True
+        payload["save_error"] = save_error
     print(json.dumps(payload, indent=2))
-    return 0
+    return 1 if save_pending else 0
 
 
 def _cmd_auth_refresh(args: argparse.Namespace) -> int:
     name = validate_provider_name(args.provider)
     store = _build_store(args)
+    socket_path = _resolve_socket_path(args)
 
-    # C4: If a local bouncer server is running, delegate refresh through its single-flight lock.
-    admin_secret = _load_admin_secret(store)
-    if admin_secret:
-        connect_host, port, _ = _resolve_server_target(args)
-        resp = _try_running_server_request(
-            connect_host,
-            port,
-            "POST",
-            f"/admin/providers/{quote(name, safe='')}/refresh",
-            {},
-            admin_secret,
-            timeout=max(3.0, float(args.http_timeout)),
-        )
-        if resp is not None:
-            status, data = resp
-            if status == 200:
-                payload: dict[str, Any] = {
-                    "provider": name,
-                    "token_store": store.backend_name,
-                    "refreshed": bool(data.get("refreshed", True)),
-                    "authenticated": True,
-                    "via_server": True,
-                }
-                for key in (
-                    "owner",
-                    "status",
-                    "expires_in_seconds",
-                    "refresh_count",
-                    "has_refresh_token",
-                    "can_refresh",
-                    "last_refreshed_at",
-                    "save_pending",
-                    "save_error",
-                ):
-                    if key in data:
-                        payload[key] = data[key]
-                print(json.dumps(payload, indent=2))
-                return 0
-            if status != 404:
-                raw_err = str(data.get("error") or f"Server refresh failed (HTTP {status})")
-                safe_err = sanitize_secret_text(raw_err, secrets_to_redact=(admin_secret,))
-                raise OAuthError(safe_err)
-
-    record = store.load(name)
-    if record is None:
-        raise OAuthError(f"No stored credentials for '{name}'; run: bouncer auth login {name}")
-    rotated = refresh_token(
-        record,
-        store=store,
-        account=name,
-        timeout=args.http_timeout,
+    # C4 / E2 / R6: Delegate refresh through running server's single-flight lock via Unix socket.
+    resp = _try_running_server_request(
+        socket_path,
+        "POST",
+        f"/admin/providers/{quote(name, safe='')}/refresh",
+        {},
+        timeout=max(15.0, float(args.http_timeout)),
     )
+    if resp is not None:
+        status, data = resp
+        if status == 200:
+            payload: dict[str, Any] = {
+                "provider": name,
+                "token_store": store.backend_name,
+                "refreshed": bool(data.get("refreshed", True)),
+                "authenticated": True,
+                "via_server": True,
+            }
+            for key in (
+                "owner",
+                "status",
+                "expires_in_seconds",
+                "refresh_count",
+                "has_refresh_token",
+                "can_refresh",
+                "last_refreshed_at",
+                "save_pending",
+                "save_error",
+            ):
+                if key in data:
+                    payload[key] = data[key]
+            if payload.get("save_pending"):
+                print(
+                    f"WARNING: rotated token for '{name}' is held in server memory; "
+                    f"store save pending ({payload.get('save_error') or 'unknown error'}).",
+                    file=sys.stderr,
+                )
+            print(json.dumps(payload, indent=2))
+            return 0
+        if status != 404:
+            raw_err = str(data.get("error") or f"Server refresh failed (HTTP {status})")
+            raise OAuthError(raw_err)
+
+    # Offline (or provider not managed by running server): coordinate via cross-process lock (R6) + R2 retry.
+    with cross_process_lock(default_refresh_lock_path()):
+        record = store.load(name)
+        if record is None:
+            raise OAuthError(f"No stored credentials for '{name}'; run: bouncer auth login {name}")
+        rotated, save_error = refresh_token_ex(
+            record,
+            store=store,
+            account=name,
+            persist=True,
+            timeout=args.http_timeout,
+        )
+        save_pending = False
+        if save_error is not None:
+            print(
+                f"WARNING: failed to persist rotated token for '{name}' ({save_error}); retrying once...",
+                file=sys.stderr,
+            )
+            try:
+                store.save(name, rotated)
+                save_error = None
+            except Exception as exc:
+                save_pending = True
+                save_error = sanitize_secret_text(
+                    str(exc) or type(exc).__name__,
+                    secrets_to_redact=(
+                        rotated.access_token,
+                        rotated.refresh_token,
+                        rotated.client_secret,
+                    ),
+                    scrub_b64_slices=True,
+                )
+                print(
+                    f"WARNING: retry to persist rotated token for '{name}' also failed ({save_error}). "
+                    "Tokens were rotated upstream but could not be saved to the credential store.",
+                    file=sys.stderr,
+                )
+
     payload = {
         "provider": name,
         "token_store": store.backend_name,
         "refreshed": True,
         "authenticated": True,
         "via_server": False,
+        "save_pending": save_pending,
+        "save_error": save_error,
         **rotated.safe_status_dict(),
     }
     print(json.dumps(payload, indent=2))
-    return 0
+    return 1 if save_pending else 0
 
 
 def _cmd_auth_status(args: argparse.Namespace) -> int:
+    name = validate_provider_name(args.provider)
     store = _build_store(args)
-    record = store.load(args.provider)
+    record = store.load(name)
     if record is None:
         print(
             json.dumps(
                 {
-                    "provider": args.provider,
+                    "provider": name,
                     "token_store": store.backend_name,
                     "authenticated": False,
                 },
@@ -1078,7 +1513,7 @@ def _cmd_auth_status(args: argparse.Namespace) -> int:
         )
         return 1
     payload = {
-        "provider": args.provider,
+        "provider": name,
         "token_store": store.backend_name,
         "authenticated": True,
         **record.safe_status_dict(),
@@ -1088,31 +1523,49 @@ def _cmd_auth_status(args: argparse.Namespace) -> int:
 
 
 def _cmd_auth_logout(args: argparse.Namespace) -> int:
+    name = validate_provider_name(args.provider)
     store = _build_store(args)
-    deleted = store.delete(args.provider)
+    socket_path = _resolve_socket_path(args)
 
-    server_logged_out = False
-    admin_secret = _load_admin_secret(store)
-    if admin_secret:
-        connect_host, port, _ = _resolve_server_target(args)
-        resp = _try_running_server_request(
-            connect_host,
-            port,
-            "POST",
-            f"/admin/providers/{quote(args.provider, safe='')}/credentials",
-            {"logout": True},
-            admin_secret,
-        )
-        if resp is not None and resp[0] == 200:
-            server_logged_out = True
+    # R22: Notify running server FIRST over Unix socket so it revokes & deletes atomically under lock.
+    resp = _try_running_server_request(
+        socket_path,
+        "POST",
+        f"/admin/providers/{quote(name, safe='')}/credentials",
+        {"logout": True},
+    )
+    if resp is not None:
+        status, data = resp
+        if status == 200:
+            print(
+                json.dumps(
+                    {
+                        "provider": name,
+                        "token_store": store.backend_name,
+                        "deleted": bool(data.get("deleted_from_store", False)),
+                        "revoked_upstream": bool(data.get("revoked_upstream", False)),
+                        "server_logged_out": True,
+                    },
+                    indent=2,
+                )
+            )
+            return 0
+        if status != 404:
+            raw_err = str(data.get("error") or f"Server logout failed (HTTP {status})")
+            print(f"Error: {raw_err}", file=sys.stderr)
+            return 1
+
+    # Offline (or provider not registered in running server): delete from store under lock.
+    with cross_process_lock(default_refresh_lock_path()):
+        deleted = store.delete(name)
 
     print(
         json.dumps(
             {
-                "provider": args.provider,
+                "provider": name,
                 "token_store": store.backend_name,
                 "deleted": deleted,
-                "server_logged_out": server_logged_out,
+                "server_logged_out": False,
             },
             indent=2,
         )
@@ -1121,6 +1574,7 @@ def _cmd_auth_logout(args: argparse.Namespace) -> int:
 
 
 def _cmd_auth_set(args: argparse.Namespace) -> int:
+    name = validate_provider_name(args.provider)
     if not args.token_stdin:
         print("Error: --token-stdin is required (never pass secrets via argv).", file=sys.stderr)
         return 2
@@ -1131,7 +1585,7 @@ def _cmd_auth_set(args: argparse.Namespace) -> int:
 
     cfg_path = resolve_config_path(getattr(args, "config", None))
     cfg = load_config(cfg_path)
-    existing = cfg.providers.get(args.provider)
+    existing = cfg.providers.get(name)
 
     raw_url = args.url if args.url is not None else (existing.url if existing else None)
     mcp_url = validate_mcp_url(raw_url) if raw_url else ""
@@ -1153,25 +1607,28 @@ def _cmd_auth_set(args: argparse.Namespace) -> int:
         auth_header=auth_header,
         auth_scheme=auth_scheme,
     )
-    store.save(args.provider, record)
+    saved, save_error = _save_record_with_retry(store, name, record)
+    if not saved:
+        raise OAuthStoreError(save_error or "failed to persist static token")
 
     server_reloaded = False
-    admin_secret = _load_admin_secret(store)
-    if admin_secret:
-        connect_host, port, _ = _resolve_server_target(args)
-        resp = _try_running_server_request(
-            connect_host,
-            port,
-            "POST",
-            f"/admin/providers/{quote(args.provider, safe='')}/reload",
-            {},
-            admin_secret,
-        )
-        if resp is not None and resp[0] == 200:
+    socket_path = _resolve_socket_path(args, cfg=cfg)
+    resp = _try_running_server_request(
+        socket_path,
+        "POST",
+        f"/admin/providers/{quote(name, safe='')}/reload",
+        {},
+    )
+    if resp is not None:
+        st, data = resp
+        if st == 200:
             server_reloaded = True
+        elif st != 404:
+            raw_err = str(data.get("error") or f"Server reload failed (HTTP {st})")
+            print(f"WARNING: {raw_err}", file=sys.stderr)
 
     payload = {
-        "provider": args.provider,
+        "provider": name,
         "token_store": store.backend_name,
         "authenticated": True,
         "server_reloaded": server_reloaded,
@@ -1182,8 +1639,29 @@ def _cmd_auth_set(args: argparse.Namespace) -> int:
 
 
 # ------------------------------------------------------------------
-# Serve command (S1, S11, C2, A3, D2)
+# Serve command (E2 / R14 / R19 / O3 / A5 / L1 / TLS)
 # ------------------------------------------------------------------
+
+
+def _resolve_serve_admin_secret(store: OAuthTokenStore, *, no_config: bool) -> str:
+    """Resolve admin secret for `bouncer serve` without crashing if store `_admin` is unreadable (R19)."""
+    if no_config:
+        return f"adm_{secrets.token_urlsafe(32)}"
+    try:
+        loaded = store.load_raw_secret("_admin")
+        if isinstance(loaded, str) and len(loaded) >= 16:
+            return loaded
+        generated = f"adm_{secrets.token_urlsafe(32)}"
+        store.save_raw_secret("_admin", generated)
+        return generated
+    except OAuthError as exc:
+        safe_err = sanitize_secret_text(str(exc), scrub_b64_slices=True)
+        print(
+            f"WARNING: could not access stored admin secret ({safe_err}); "
+            "using ephemeral admin secret (local CLI uses Unix socket).",
+            file=sys.stderr,
+        )
+        return f"adm_{secrets.token_urlsafe(32)}"
 
 
 def _cmd_serve(args: argparse.Namespace) -> int:
@@ -1203,14 +1681,34 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         grants_path = default_grants_path()
     grants_store = GrantStore(grants_path) if grants_path is not None else None
 
+    explicit_socket = getattr(args, "socket_path", None)
+    socket_path: Path | None = None
+    if explicit_socket is not None and str(explicit_socket).strip():
+        socket_path = Path(str(explicit_socket)).expanduser()
+    elif not args.no_config:
+        socket_path = _resolve_socket_path(args, cfg=cfg)
+
+    explicit_audit_dir = getattr(args, "audit_dir", None)
+    audit_dir: Path | None = None
+    if explicit_audit_dir is not None and str(explicit_audit_dir).strip():
+        audit_dir = Path(str(explicit_audit_dir)).expanduser()
+    elif not args.no_config:
+        audit_dir = _resolve_audit_dir(args, cfg=cfg)
+
+    audit_retention_days = (
+        args.audit_retention_days
+        if args.audit_retention_days is not None
+        else cfg.server.audit_retention_days
+    )
+    if audit_retention_days < 0:
+        raise ValueError("--audit-retention-days must be >= 0")
+
     host = args.host if args.host is not None else cfg.server.host
     port = args.port if args.port is not None else cfg.server.port
     owner = args.owner if args.owner is not None else cfg.server.owner
-    mode = args.mode if args.mode is not None else cfg.server.mode
-    ttl = args.ttl if args.ttl is not None else cfg.server.ttl
-    allowed_tools = _parse_allow_patterns(args.allow, fallback=cfg.server.allow)
-    allowed_providers = _parse_allow_providers(args.allow_provider, fallback=cfg.server.allow_providers)
     allow_dynamic = False if args.no_dynamic_providers else cfg.server.allow_dynamic_providers
+    tls_cert = args.tls_cert if args.tls_cert is not None else cfg.server.tls_cert
+    tls_key = args.tls_key if args.tls_key is not None else cfg.server.tls_key
 
     # Start with providers from bouncer.toml, then apply CLI --provider overrides.
     merged_entries: dict[str, ProviderEntry] = dict(cfg.providers)
@@ -1236,6 +1734,8 @@ def _cmd_serve(args: argparse.Namespace) -> int:
                 trust_annotations=existing.trust_annotations,
                 name_heuristic=existing.name_heuristic,
                 allow_unverified_pkce=existing.allow_unverified_pkce,
+                allow_missing_iss=existing.allow_missing_iss,
+                transport="http",
             )
         else:
             merged_entries[name] = ProviderEntry(name=name, url=url)
@@ -1257,16 +1757,17 @@ def _cmd_serve(args: argparse.Namespace) -> int:
             trust_annotations=entry.trust_annotations,
             name_heuristic=entry.name_heuristic,
             allow_unverified_pkce=entry.allow_unverified_pkce,
+            allow_missing_iss=entry.allow_missing_iss,
+            transport=entry.transport,
+            command=entry.command,
+            args=tuple(entry.args),
+            env=dict(entry.env),
+            cwd=entry.cwd,
         )
         for entry in merged_entries.values()
     ]
 
-    # S1: Persist `_admin` secret in the credential store unless --no-config is set.
-    admin_secret = (
-        f"adm_{secrets.token_urlsafe(32)}"
-        if args.no_config
-        else _load_or_create_admin_secret(store)
-    )
+    admin_secret = _resolve_serve_admin_secret(store, no_config=bool(args.no_config))
     server = BouncerServer(
         host,
         port,
@@ -1281,6 +1782,11 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         allow_dynamic_providers=allow_dynamic,
         default_owner=owner,
         allow_remote_bind=bool(args.allow_remote_bind),
+        socket_path=socket_path,
+        tls_cert=tls_cert,
+        tls_key=tls_key,
+        audit_dir=audit_dir,
+        audit_retention_days=audit_retention_days,
     )
 
     # C2: Resilient credential loading — never abort startup on one corrupt/locked store entry.
@@ -1295,68 +1801,53 @@ def _cmd_serve(args: argparse.Namespace) -> int:
                 f"{safe_err} — mark as needs sign-in",
                 file=sys.stderr,
             )
-            missing_auth.append((entry.name, entry.url))
+            if entry.transport != "stdio":
+                missing_auth.append((entry.name, entry.url))
             continue
         if rec is None:
-            missing_auth.append((entry.name, entry.url))
+            if entry.transport != "stdio":
+                missing_auth.append((entry.name, entry.url))
         else:
             server.core.register_oauth_record(owner, entry.name, rec)
 
-    # A3: Skip minting an anonymous grant when persistent named grants already exist
-    # (unless --grant-token was explicitly requested).
-    existing_persistent = [
-        g
-        for g in server.core.list_grants(base_url=server.display_base_url)
-        if g.get("persistent") and not g.get("revoked")
-    ]
-    initial_grant: dict[str, Any] | None = None
-    if args.grant_token is not None or not existing_persistent:
-        run_id = f"serve-{int(time.time())}"
-        try:
-            initial_grant = server.core.mint_grant(
-                owner=owner,
-                workflow=args.workflow,
-                lane=args.lane,
-                run_id=run_id,
-                allowed_tools=allowed_tools,
-                allowed_providers=allowed_providers,
-                mode=mode,
-                ttl_seconds=ttl,
-                token=args.grant_token,
-                base_url=server.display_base_url,
-            )
-        except Exception:
-            server.server_close()
-            raise
-
+    # R14: Never mint an anonymous fallback grant; only load persistent named grants.
+    now = time.time()
     base_url = server.display_base_url
+    active_grants = [
+        g
+        for g in server.core.list_grants(base_url=base_url)
+        if not g.get("revoked") and (g.get("expires_at") is None or float(g["expires_at"]) > now)
+    ]
+
     server.start_background()
 
     # S11: Never print admin_secret or raw /mcp/<grant_token> URLs in startup logs.
     print("=== bouncer — MCP Gateway ===")
     print(f"Web UI:     {base_url}/ (run `bouncer ui` to sign in)")
     print(
-        f"Listening:  {base_url} (store={store.backend_name}, mode={mode}, ttl={int(ttl)}s, "
+        f"Listening:  {base_url} (store={store.backend_name}, "
         f"dynamic_providers={'on' if allow_dynamic else 'off'})"
     )
+    print(f"Socket:     {socket_path if socket_path is not None else '(disabled)'}")
     print(f"Config:     {cfg_path if cfg_path is not None else '(disabled via --no-config)'}")
     print(f"Grants DB:  {grants_path if grants_path is not None else '(in-memory only)'}")
+    print(f"Audit Dir:  {audit_dir if audit_dir is not None else '(in-memory only)'}")
     if merged_entries:
-        print(f"Providers:  {', '.join(f'{e.name}={e.url}' for e in merged_entries.values())}")
+        prov_desc = ", ".join(
+            f"{e.name}=stdio:{e.command}" if e.transport == "stdio" else f"{e.name}={e.url}"
+            for e in merged_entries.values()
+        )
+        print(f"Providers:  {prov_desc}")
     else:
         print("Providers:  (none configured yet — add providers via `bouncer ui` or `bouncer provider add`)")
 
-    if existing_persistent and initial_grant is None:
-        loaded_names = ", ".join(str(g.get("name") or g["grant_id"]) for g in existing_persistent)
-        print(f"Grants:     {len(existing_persistent)} persistent grant(s) loaded ({loaded_names})")
-    elif initial_grant is not None:
-        print(f"Allowlist:  {', '.join(allowed_tools)}")
-        if initial_grant["allowed_providers"] != ["*"]:
-            print(f"Grant providers: {', '.join(initial_grant['allowed_providers'])}")
-        print(
-            f"Grant ID:   {initial_grant['grant_id']} "
-            f"(owner={owner}, wf={args.workflow}, lane={args.lane}, url={initial_grant['mcp_url_masked']})"
-        )
+    if active_grants:
+        loaded_names = ", ".join(str(g.get("name") or g["grant_id"]) for g in active_grants)
+        print(f"Grants:     {len(active_grants)} named grant(s) loaded ({loaded_names})")
+    else:
+        print("Grants:     0 active grants")
+        print("No active grants. Create one with: bouncer grant add <name> --mode shadow")
+        print("Open the Web UI with: bouncer ui")
 
     if missing_auth:
         print("\nWARNING — missing stored credentials for:", file=sys.stderr)
@@ -1365,25 +1856,52 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 
     print("\nManage gateway (tokens and admin secrets are never printed in startup logs):")
     print("  Open Web UI:      bouncer ui")
-    print("  Create MCP grant: bouncer grant add <name> --mode readonly")
+    print("  Create MCP grant: bouncer grant add <name> --mode shadow")
     print("  List MCP grants:  bouncer grant list")
+    print("  Gateway status:   bouncer status")
     print("\nPress Ctrl-C to stop.", flush=True)
 
     stop_event = threading.Event()
+    reload_event = threading.Event()
+    wake_event = threading.Event()
 
     def _handle_stop(_signum: int, _frame: Any) -> None:
         stop_event.set()
+        wake_event.set()
+
+    def _handle_sighup(_signum: int, _frame: Any) -> None:
+        reload_event.set()
+        wake_event.set()
 
     prev_sigterm = signal.signal(signal.SIGTERM, _handle_stop)
     prev_sigint = signal.signal(signal.SIGINT, _handle_stop)
+    has_sighup = hasattr(signal, "SIGHUP")
+    prev_sighup = signal.signal(signal.SIGHUP, _handle_sighup) if has_sighup else None
     try:
         while not stop_event.is_set():
-            stop_event.wait(timeout=0.5)
+            wake_event.wait(timeout=0.5)
+            wake_event.clear()
+            if reload_event.is_set() and not stop_event.is_set():
+                reload_event.clear()
+                try:
+                    summary = server.core.reload_config(auth_method="sighup")
+                    print(
+                        f"[bouncer] reloaded config via SIGHUP "
+                        f"(added={len(summary['added'])}, updated={len(summary['updated'])}, "
+                        f"removed={len(summary['removed'])})",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                except Exception as exc:
+                    safe_err = sanitize_secret_text(str(exc), scrub_b64_slices=True)
+                    print(f"[bouncer] SIGHUP reload failed: {safe_err}", file=sys.stderr, flush=True)
     except KeyboardInterrupt:
         pass
     finally:
         signal.signal(signal.SIGTERM, prev_sigterm)
         signal.signal(signal.SIGINT, prev_sigint)
+        if has_sighup and prev_sighup is not None:
+            signal.signal(signal.SIGHUP, prev_sighup)
         server.shutdown()
         server.server_close()
         print("\nbouncer stopped.", file=sys.stderr, flush=True)
@@ -1408,19 +1926,51 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=f"Path to bouncer.toml (default: $BOUNCER_CONFIG or {DEFAULT_CONFIG_PATH}).",
     )
+    parser.add_argument(
+        "--socket-path",
+        default=None,
+        help=f"Unix domain socket path for local IPC (default: $BOUNCER_SOCKET, bouncer.toml, or {default_socket_path()}).",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     # ui
     ui_p = sub.add_parser("ui", help="Open an authenticated Web UI session via a single-use login link.")
-    _add_server_target_args(ui_p)
     ui_p.add_argument(
         "--no-browser",
         action="store_true",
         help="Print the single-use login URL instead of opening the system browser.",
     )
+    _add_socket_arg(ui_p)
     _add_sub_config_arg(ui_p)
-    _add_store_args(ui_p)
     ui_p.set_defaults(func=_cmd_ui)
+
+    # status (O2)
+    status_p = sub.add_parser("status", help="Query running bouncer server health over the local Unix socket.")
+    _add_socket_arg(status_p)
+    _add_sub_config_arg(status_p)
+    status_p.set_defaults(func=_cmd_status)
+
+    # reload (O3)
+    reload_p = sub.add_parser("reload", help="Live-reload bouncer.toml on the running server without dropping credentials.")
+    _add_socket_arg(reload_p)
+    _add_sub_config_arg(reload_p)
+    reload_p.set_defaults(func=_cmd_reload)
+
+    # audit (A5)
+    audit_p = sub.add_parser("audit", help="Query recent audit log entries from the running server or on-disk JSONL store.")
+    audit_p.add_argument("--grant", default=None, help="Filter by grant name or grant_id.")
+    audit_p.add_argument("--provider", default=None, help="Filter by provider name.")
+    audit_p.add_argument("--tool", default=None, help="Filter by exposed tool name or glob pattern.")
+    audit_p.add_argument("--decision", default=None, help="Filter by decision (allowed, shadowed, denied, needs_auth, error).")
+    audit_p.add_argument("--limit", type=int, default=50, help="Maximum number of entries to return (default: 50).")
+    audit_p.add_argument(
+        "--audit-dir",
+        default=None,
+        help=f"Audit log directory for offline queries (default from bouncer.toml or {default_audit_dir()}).",
+    )
+    _add_socket_arg(audit_p)
+    _add_sub_config_arg(audit_p)
+    audit_p.set_defaults(func=_cmd_audit)
 
     # grant
     grant_parser = sub.add_parser("grant", help="Manage named persistent MCP capability grants.")
@@ -1447,6 +1997,13 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="PROVIDER",
         help='Comma-separated allowed provider names (repeatable), e.g. "linear" or "linear,github" (default: "*").',
     )
+    g_add.add_argument(
+        "--policy-rule",
+        action="append",
+        default=None,
+        metavar="GLOB=MODE",
+        help='Per-tool policy rule override (repeatable, first-match-wins), e.g. "linear__*=live" or "slack__*=readonly".',
+    )
     g_add.add_argument("--ttl", type=float, default=None, help="Optional grant TTL in seconds (default: no expiry).")
     g_add.add_argument(
         "--no-expiry",
@@ -1454,33 +2011,37 @@ def build_parser() -> argparse.ArgumentParser:
         help="Explicitly create a non-expiring named grant (default behavior for `grant add`).",
     )
     g_add.add_argument("--owner", default=None, help="Owner label bound to the grant (default from bouncer.toml or local).")
-    _add_server_target_args(g_add)
+    _add_socket_arg(g_add)
     _add_grants_file_arg(g_add)
     _add_sub_config_arg(g_add)
-    _add_store_args(g_add)
     g_add.set_defaults(func=_cmd_grant_add)
 
     g_list = grant_sub.add_parser("list", help="List grants without revealing raw capability tokens.")
-    _add_server_target_args(g_list)
+    _add_socket_arg(g_list)
     _add_grants_file_arg(g_list)
     _add_sub_config_arg(g_list)
-    _add_store_args(g_list)
     g_list.set_defaults(func=_cmd_grant_list)
+
+    g_mode = grant_sub.add_parser("mode", help="Switch a grant's enforcement mode (readonly, shadow, or live).")
+    g_mode.add_argument("identifier", metavar="NAME_OR_ID", help="Grant name or grant_id to update.")
+    g_mode.add_argument("mode", choices=("readonly", "shadow", "live"), help="New enforcement mode.")
+    _add_socket_arg(g_mode)
+    _add_grants_file_arg(g_mode)
+    _add_sub_config_arg(g_mode)
+    g_mode.set_defaults(func=_cmd_grant_mode)
 
     g_rotate = grant_sub.add_parser("rotate", help="Rotate a grant's capability token (shows new token once).")
     g_rotate.add_argument("identifier", metavar="NAME_OR_ID", help="Grant name or grant_id to rotate.")
-    _add_server_target_args(g_rotate)
+    _add_socket_arg(g_rotate)
     _add_grants_file_arg(g_rotate)
     _add_sub_config_arg(g_rotate)
-    _add_store_args(g_rotate)
     g_rotate.set_defaults(func=_cmd_grant_rotate)
 
     g_revoke = grant_sub.add_parser("revoke", help="Revoke a grant by name or grant_id.")
     g_revoke.add_argument("identifier", metavar="NAME_OR_ID", help="Grant name or grant_id to revoke.")
-    _add_server_target_args(g_revoke)
+    _add_socket_arg(g_revoke)
     _add_grants_file_arg(g_revoke)
     _add_sub_config_arg(g_revoke)
-    _add_store_args(g_revoke)
     g_revoke.set_defaults(func=_cmd_grant_revoke)
 
     # provider
@@ -1489,12 +2050,46 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_add = prov_sub.add_parser("add", help="Add or update an upstream MCP provider.", allow_abbrev=False)
     p_add.add_argument("name", help="Provider identifier (e.g. linear, github, slack).")
-    p_add.add_argument("--url", required=True, help="Upstream MCP server URL (https://..., or http://127.0.0.1:... for local).")
+    p_add.add_argument(
+        "--transport",
+        choices=("http", "stdio"),
+        default="http",
+        help="Upstream MCP transport: http (default) or stdio (local subprocess).",
+    )
+    p_add.add_argument(
+        "--url",
+        default=None,
+        help="Upstream MCP server URL (required for --transport http; https://..., or http://127.0.0.1:... for local).",
+    )
+    p_add.add_argument(
+        "--command",
+        default=None,
+        help="Subprocess executable for --transport stdio (required for stdio).",
+    )
+    p_add.add_argument(
+        "--arg",
+        action="append",
+        default=None,
+        metavar="ARG",
+        help="Command argument for --transport stdio (repeatable).",
+    )
+    p_add.add_argument(
+        "--env",
+        action="append",
+        default=None,
+        metavar="KEY=VAL",
+        help="Non-secret environment variable for --transport stdio (repeatable).",
+    )
+    p_add.add_argument(
+        "--cwd",
+        default=None,
+        help="Working directory for --transport stdio.",
+    )
     p_add.add_argument(
         "--auth",
         choices=("oauth", "static"),
         default=None,
-        help="Authentication mode: oauth (default) or static (auto-selected when --token-stdin is set).",
+        help="Authentication mode: oauth (default for http) or static (default for stdio / --token-stdin).",
     )
     p_add.add_argument("--client-id", default=None, help="Pre-registered OAuth client ID (skip RFC 7591 DCR).")
     p_add.add_argument("--client-secret-stdin", action="store_true", help="Read OAuth client secret from stdin (requires --login).")
@@ -1529,13 +2124,18 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Allow OAuth login even if server metadata omits code_challenge_methods_supported.",
     )
+    p_add.add_argument(
+        "--allow-missing-iss",
+        action="store_true",
+        help="Allow OAuth callbacks omitting RFC 9207 'iss' even when AS metadata advertises it.",
+    )
     p_add.add_argument("--login", action="store_true", help="Immediately run interactive OAuth 2.1 browser login.")
     p_add.add_argument("--token-stdin", action="store_true", help="Read static bearer token / API key from stdin into Keychain/file store.")
     p_add.add_argument("--no-browser", action="store_true", help="Do not auto-open the system browser during --login.")
     p_add.add_argument("--callback-port", type=int, default=0, help="Loopback callback port for --login (0 = ephemeral).")
     p_add.add_argument("--http-timeout", type=float, default=15.0, help="HTTP timeout in seconds.")
     p_add.add_argument("--login-timeout", type=float, default=180.0, help="Browser callback timeout in seconds.")
-    _add_server_target_args(p_add)
+    _add_socket_arg(p_add)
     _add_sub_config_arg(p_add)
     _add_store_args(p_add)
     p_add.set_defaults(func=_cmd_provider_add)
@@ -1552,7 +2152,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Keep stored credentials in Keychain / file token store.",
     )
-    _add_server_target_args(p_rm)
+    _add_socket_arg(p_rm)
     _add_sub_config_arg(p_rm)
     _add_store_args(p_rm)
     p_rm.set_defaults(func=_cmd_provider_remove)
@@ -1576,11 +2176,16 @@ def build_parser() -> argparse.ArgumentParser:
     login_p.add_argument("--client-id", default=None, help="Pre-registered OAuth client ID (skip DCR).")
     login_p.add_argument("--client-secret-stdin", action="store_true", help="Read OAuth client secret from stdin (never pass secrets via argv).")
     login_p.add_argument("--resource", default=None, help="Explicit RFC 8707 resource parameter override.")
+    login_p.add_argument(
+        "--allow-missing-iss",
+        action="store_true",
+        help="Allow OAuth callbacks omitting RFC 9207 'iss' even when AS metadata advertises it.",
+    )
     login_p.add_argument("--callback-port", type=int, default=0, help="Loopback callback port (0 = ephemeral).")
     login_p.add_argument("--no-browser", action="store_true", help="Do not auto-open the system browser.")
     login_p.add_argument("--http-timeout", type=float, default=15.0, help="HTTP timeout in seconds.")
     login_p.add_argument("--login-timeout", type=float, default=180.0, help="Browser callback timeout in seconds.")
-    _add_server_target_args(login_p)
+    _add_socket_arg(login_p)
     _add_sub_config_arg(login_p)
     _add_store_args(login_p)
     login_p.set_defaults(func=_cmd_auth_login)
@@ -1588,7 +2193,7 @@ def build_parser() -> argparse.ArgumentParser:
     refresh_p = auth_sub.add_parser("refresh", help="Refresh a stored OAuth 2.1 token and persist rotation.")
     refresh_p.add_argument("provider", help="Provider account label.")
     refresh_p.add_argument("--http-timeout", type=float, default=15.0, help="HTTP timeout in seconds.")
-    _add_server_target_args(refresh_p)
+    _add_socket_arg(refresh_p)
     _add_sub_config_arg(refresh_p)
     _add_store_args(refresh_p)
     refresh_p.set_defaults(func=_cmd_auth_refresh)
@@ -1599,9 +2204,9 @@ def build_parser() -> argparse.ArgumentParser:
     _add_store_args(status_p)
     status_p.set_defaults(func=_cmd_auth_status)
 
-    logout_p = auth_sub.add_parser("logout", help="Delete stored credentials for a provider.")
+    logout_p = auth_sub.add_parser("logout", help="Revoke (best-effort) and delete stored credentials for a provider.")
     logout_p.add_argument("provider", help="Provider account label.")
-    _add_server_target_args(logout_p)
+    _add_socket_arg(logout_p)
     _add_sub_config_arg(logout_p)
     _add_store_args(logout_p)
     logout_p.set_defaults(func=_cmd_auth_logout)
@@ -1612,7 +2217,7 @@ def build_parser() -> argparse.ArgumentParser:
     set_p.add_argument("--url", default=None, help="Optional MCP server URL associated with this token.")
     set_p.add_argument("--auth-header", default=None, help="HTTP header name (default: Authorization or provider config).")
     set_p.add_argument("--auth-scheme", default=None, help="Header scheme prefix (default: Bearer; use '' for raw API key).")
-    _add_server_target_args(set_p)
+    _add_socket_arg(set_p)
     _add_sub_config_arg(set_p)
     _add_store_args(set_p)
     set_p.set_defaults(func=_cmd_auth_set)
@@ -1628,37 +2233,27 @@ def build_parser() -> argparse.ArgumentParser:
     )
     serve_p.add_argument("--host", default=None, help="Listen host (default from bouncer.toml or 127.0.0.1).")
     serve_p.add_argument("--port", type=int, default=None, help="Listen port (default from bouncer.toml or 8090).")
+    serve_p.add_argument("--tls-cert", default=None, help="Path to TLS certificate PEM file (requires --tls-key).")
+    serve_p.add_argument("--tls-key", default=None, help="Path to TLS private key PEM file (requires --tls-cert).")
     serve_p.add_argument(
-        "--mode",
-        choices=("readonly", "shadow", "live"),
+        "--audit-dir",
         default=None,
-        help="Grant mode: readonly blocks writes; shadow intercepts writes; live forwards writes (default: shadow).",
+        help=f"Directory for rotating JSONL audit logs (default from bouncer.toml or {default_audit_dir()}; disabled with --no-config).",
     )
     serve_p.add_argument(
-        "--grant-token",
+        "--audit-retention-days",
+        type=int,
         default=None,
-        help="Reuse an existing capability token for the initial grant (keeps the same /mcp/<token> URL across restarts).",
+        help="Number of days to retain daily JSONL audit files (default from bouncer.toml or 30; 0 disables pruning).",
     )
-    serve_p.add_argument(
-        "--allow",
-        action="append",
-        default=None,
-        help='Comma-separated allowed tool patterns (repeatable), e.g. "linear__list_*,linear__get_*".',
-    )
-    serve_p.add_argument(
-        "--allow-provider",
-        action="append",
-        default=None,
-        metavar="PROVIDER",
-        help='Comma-separated allowed provider names (repeatable), e.g. "linear" or "linear,github" (default: "*").',
-    )
-    serve_p.add_argument("--ttl", type=float, default=None, help="Initial ephemeral grant TTL in seconds (default: 3600).")
-    serve_p.add_argument("--owner", default=None, help="Owner label bound to grants (default: local).")
-    serve_p.add_argument("--workflow", default="interactive", help="Workflow label for audit logs.")
-    serve_p.add_argument("--lane", default="proxy", help="Lane label for audit logs.")
+    serve_p.add_argument("--owner", default=None, help="Owner label bound to grants (default from bouncer.toml or local).")
     serve_p.add_argument("--upstream-timeout", type=float, default=30.0, help="Upstream HTTP timeout in seconds.")
     serve_p.add_argument("--quiet", action="store_true", help="Disable per-request stderr log lines.")
-    serve_p.add_argument("--no-config", action="store_true", help="Do not load or save bouncer.toml (uses ephemeral admin secret and in-memory grants unless --grants-file is set).")
+    serve_p.add_argument(
+        "--no-config",
+        action="store_true",
+        help="Do not load/save bouncer.toml (uses ephemeral admin secret and disables default socket/grants/audit paths unless explicitly set).",
+    )
     serve_p.add_argument(
         "--no-dynamic-providers",
         action="store_true",
@@ -1669,6 +2264,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Allow binding to a non-loopback address (loopback is enforced by default).",
     )
+    _add_socket_arg(serve_p)
     _add_grants_file_arg(serve_p)
     _add_sub_config_arg(serve_p)
     _add_store_args(serve_p)
@@ -1682,9 +2278,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
-    except (OAuthError, GrantStoreError, ValueError) as exc:
+    except (OAuthError, GrantStoreError, ValueError, RuntimeError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
 
-__all__ = ["build_parser", "main"]
+__all__ = [
+    "_UnixHTTPConnection",
+    "_try_running_server_request",
+    "_validate_ui_login_url",
+    "build_parser",
+    "main",
+]

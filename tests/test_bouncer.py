@@ -143,11 +143,12 @@ class BrokerTestCase(unittest.TestCase):
         )
         self.assertEqual(status, 401)
 
-        # Short TTL grant expires cleanly.
-        short = self._mint_grant(run_id="run-short", ttl_seconds=0.15)
+        # Short TTL grant expires cleanly (deterministic clock manipulation, no fragile sleep).
+        short = self._mint_grant(run_id="run-short", ttl_seconds=60.0)
         st_ok, _ = self._mcp(short["token"], "ping")
         self.assertEqual(st_ok, 200)
-        time.sleep(0.2)
+        with self.broker.core._state_lock:
+            self.broker.core._grants_by_id[short["grant_id"]].expires_at = time.time() - 1.0
         st_exp, exp_body = self._mcp(short["token"], "ping")
         self.assertEqual(st_exp, 401)
         assert exp_body is not None
@@ -208,10 +209,10 @@ class BrokerTestCase(unittest.TestCase):
         )
         self.assertEqual(st_notif, 202)
 
-        # GET /mcp returns 405, DELETE /mcp returns 204.
+        # Unauthenticated GET /mcp returns 401 (P1 SSE requires valid grant); DELETE /mcp returns 204.
         st_get, hdrs, _, _ = http_json_request("GET", f"{self.broker.base_url}/mcp")
-        self.assertEqual(st_get, 405)
-        self.assertIn("POST", hdrs.get("allow", ""))
+        self.assertEqual(st_get, 401)
+        self.assertIn("bearer", hdrs.get("www-authenticate", "").lower())
         st_del, _, _, _ = http_json_request("DELETE", f"{self.broker.base_url}/mcp")
         self.assertEqual(st_del, 204)
 
@@ -267,8 +268,11 @@ class BrokerTestCase(unittest.TestCase):
             )
             self.assertEqual(st, 200)
             assert body is not None
-            self.assertEqual(body["error"]["code"], ERR_TOOL_DENIED)
-            self.assertIn(f"Tool '{forbidden}' not allowed for workflow 'support-triage' lane 'shadow'", body["error"]["message"])
+            self.assertNotIn("error", body)
+            self.assertTrue(body["result"]["isError"])
+            err_text = body["result"]["content"][0]["text"]
+            self.assertIn("Denied:", err_text)
+            self.assertIn(f"Tool '{forbidden}' not allowed for workflow 'support-triage' lane 'shadow'", err_text)
 
         # Zero calls reached upstream.
         self.assertEqual(self.upstream.state.get_executed_calls(), [])
@@ -318,10 +322,15 @@ class BrokerTestCase(unittest.TestCase):
             st, body = self._mcp(shadow_grant["token"], "tools/call", {"name": tool_name, "arguments": args})
             self.assertEqual(st, 200)
             assert body is not None
-            receipt = body["result"]["structuredContent"]
-            self.assertEqual(receipt["shadow"], True)
-            self.assertEqual(receipt["would_have_called"], tool_name)
-            self.assertEqual(receipt["arguments"], args)
+            res = body["result"]
+            self.assertFalse(res["isError"])
+            self.assertNotIn("structuredContent", res)
+            receipt_text = res["content"][0]["text"]
+            self.assertIn("[SHADOW MODE]", receipt_text)
+            self.assertIn(tool_name, receipt_text)
+            for k, v in args.items():
+                self.assertIn(k, receipt_text)
+                self.assertIn(str(v), receipt_text)
 
         self.assertEqual([c["tool"] for c in self.upstream.state.get_executed_calls()], ["slack_read_channel"])
         shadowed = self._get_audit("run_id=run-shadow&decision=shadowed")
@@ -412,11 +421,12 @@ class BrokerTestCase(unittest.TestCase):
         )
         self.assertEqual(st, 200)
         assert body is not None
-        self.assertEqual(body["error"]["code"], ERR_NEEDS_AUTH)
-        data = body["error"]["data"]
-        self.assertEqual(data["code"], "needs-auth")
-        self.assertEqual(data["provider"], "pagerduty")
-        self.assertIn("reauth/pagerduty", data["relogin_url"])
+        self.assertNotIn("error", body)
+        self.assertTrue(body["result"]["isError"])
+        na_text = body["result"]["content"][0]["text"]
+        self.assertIn("needs-auth", na_text)
+        self.assertIn("pagerduty", na_text)
+        self.assertIn("reauth/pagerduty", na_text)
 
         # Healthy provider (drive) keeps working seamlessly.
         st, ok_body = self._mcp(grant["token"], "tools/call", {"name": "drive__drive_list_docs", "arguments": {}})
@@ -470,7 +480,7 @@ class BrokerTestCase(unittest.TestCase):
         )
         self.assertEqual(st_err, 200)
         assert err_body is not None
-        self.assertIn("error", err_body)
+        self.assertTrue(err_body["result"]["isError"])
         self.assertIn("[REDACTED]", json.dumps(err_body))
 
         _, _, health_body, _ = http_json_request("GET", f"{self.broker.base_url}/admin/health", headers=self.admin_hdr)

@@ -161,7 +161,7 @@ class BrokerUiAndModesTestCase(unittest.TestCase):
         )
         return st, body
 
-    def _ui_session_cookie(self) -> str:
+    def _ui_session_token(self) -> str:
         st_code, _, code_body, _ = http_json_request(
             "POST",
             f"{self.broker.base_url}/admin/ui/login-code",
@@ -173,11 +173,20 @@ class BrokerUiAndModesTestCase(unittest.TestCase):
         code = code_body["code"]
         st_login, login_hdrs, _ = _raw_http_request("GET", f"{self.broker.base_url}/login?code={code}")
         self.assertEqual(st_login, 302)
-        self.assertEqual(login_hdrs.get("location"), "/")
-        set_cookie = login_hdrs.get("set-cookie", "")
-        self.assertIn("HttpOnly", set_cookie)
-        self.assertIn("SameSite=Strict", set_cookie)
-        return set_cookie.split(";", 1)[0].strip()
+        self.assertEqual(login_hdrs.get("location"), f"/#code={code}")
+        self.assertNotIn("set-cookie", login_hdrs)
+        port = self.broker.server_address[1]
+        st_ex, _, ex_raw = _raw_http_request(
+            "POST",
+            f"{self.broker.base_url}/admin/session/exchange",
+            body={"code": code},
+            headers={"Origin": f"http://127.0.0.1:{port}"},
+        )
+        self.assertEqual(st_ex, 200)
+        ex_body = json.loads(ex_raw.decode("utf-8"))
+        token = ex_body["session_token"]
+        self.assertTrue(token)
+        return token
 
     def test_01_readonly_mode_filters_list_and_blocks_writes(self) -> None:
         grant = self._mint_grant(run_id="run-ro", mode="readonly", allowed_tools=["*"])
@@ -222,10 +231,10 @@ class BrokerUiAndModesTestCase(unittest.TestCase):
             )
             self.assertEqual(st_w, 200)
             assert w_body is not None
-            self.assertEqual(w_body["error"]["code"], ERR_TOOL_DENIED)
-            self.assertEqual(
-                w_body["error"]["message"],
+            self.assertTrue(w_body["result"]["isError"])
+            self.assertIn(
                 f"Write tool '{write_tool}' blocked in readonly mode",
+                w_body["result"]["content"][0]["text"],
             )
 
         self.assertEqual([c["tool"] for c in self.upstream.state.get_executed_calls()], ["slack_read_channel"])
@@ -263,7 +272,9 @@ class BrokerUiAndModesTestCase(unittest.TestCase):
             {"name": "slack__slack_add_reaction", "arguments": {"channel": "#ops", "timestamp": "1.0", "name": "eyes"}},
         )
         assert call_s is not None
-        self.assertTrue(call_s["result"]["structuredContent"]["shadow"])
+        self.assertFalse(call_s["result"]["isError"])
+        self.assertNotIn("structuredContent", call_s["result"])
+        self.assertIn("[SHADOW MODE]", call_s["result"]["content"][0]["text"])
         self.assertEqual(self.upstream.state.get_executed_calls(), [])
 
         # PATCH shadow -> readonly immediately.
@@ -283,8 +294,11 @@ class BrokerUiAndModesTestCase(unittest.TestCase):
             {"name": "slack__slack_add_reaction", "arguments": {"channel": "#ops", "timestamp": "1.0", "name": "eyes"}},
         )
         assert call_r is not None
-        self.assertEqual(call_r["error"]["code"], ERR_TOOL_DENIED)
-        self.assertEqual(call_r["error"]["message"], "Write tool 'slack__slack_add_reaction' blocked in readonly mode")
+        self.assertTrue(call_r["result"]["isError"])
+        self.assertIn(
+            "Write tool 'slack__slack_add_reaction' blocked in readonly mode",
+            call_r["result"]["content"][0]["text"],
+        )
         self.assertEqual(self.upstream.state.get_executed_calls(), [])
 
         # PATCH readonly -> live immediately.
@@ -316,7 +330,8 @@ class BrokerUiAndModesTestCase(unittest.TestCase):
             {"name": "slack__slack_read_channel", "arguments": {"channel": "#ops"}},
         )
         assert call_blocked is not None
-        self.assertEqual(call_blocked["error"]["code"], ERR_TOOL_DENIED)
+        self.assertTrue(call_blocked["result"]["isError"])
+        self.assertIn("slack__slack_read_channel", call_blocked["result"]["content"][0]["text"])
 
         # Validation error cases.
         st_bad_mode, _ = self._patch_grant(gid, {"mode": "yolo"})
@@ -344,23 +359,10 @@ class BrokerUiAndModesTestCase(unittest.TestCase):
             {"name": "slack__slack_post_message", "arguments": {"channel": "#ops", "text": "blocked"}},
         )
 
-        # Unauthenticated GET / returns the login gate with security headers and ZERO admin secret (S1/D1).
-        st_gate, gate_hdrs, raw_gate = _raw_http_request("GET", f"{self.broker.base_url}/")
-        self.assertEqual(st_gate, 200)
-        self.assertIn("text/html", gate_hdrs.get("content-type", ""))
-        self.assertEqual(gate_hdrs.get("x-frame-options"), "DENY")
-        self.assertEqual(gate_hdrs.get("x-content-type-options"), "nosniff")
-        self.assertEqual(gate_hdrs.get("cache-control"), "no-store")
-        self.assertIn("script-src 'nonce-", gate_hdrs.get("content-security-policy", ""))
-        gate_text = raw_gate.decode("utf-8")
-        self.assertIn("Sign in to bouncer", gate_text)
-        self.assertIn("bouncer ui", gate_text)
-        self.assertNotIn(self.admin_secret, gate_text)
-        self.assertNotIn("innerHTML", gate_text)
-
-        # Authenticated cookie session GET / returns 200 full dashboard HTML with ZERO embedded admin secret.
-        cookie = self._ui_session_cookie()
-        st_ui, hdrs, raw_html = _raw_http_request("GET", f"{self.broker.base_url}/", headers={"Cookie": cookie})
+        # E1/R1: GET / serves the SPA shell with security headers and ZERO admin secret;
+        # exchanging a login code returns a Bearer session token (never a cookie).
+        session_token = self._ui_session_token()
+        st_ui, hdrs, raw_html = _raw_http_request("GET", f"{self.broker.base_url}/")
         self.assertEqual(st_ui, 200)
         self.assertIn("text/html", hdrs.get("content-type", ""))
         self.assertEqual(hdrs.get("x-frame-options"), "DENY")
@@ -376,12 +378,21 @@ class BrokerUiAndModesTestCase(unittest.TestCase):
         self.assertIn("class=\"brand-icon\"", html_text)
         self.assertIn("<dialog", html_text)
         self.assertIn("color-scheme: light dark", html_text)
+        self.assertIn("/admin/session/exchange", html_text)
         self.assertNotIn("innerHTML", html_text)
 
-        # Zero admin secret, upstream OAuth secrets, or raw grant tokens in either HTML page.
+        # Bearer session token works on /admin/overview.
+        st_sess_ov, _, sess_ov, _ = http_json_request(
+            "GET",
+            f"{self.broker.base_url}/admin/overview",
+            headers={"Authorization": f"Bearer {session_token}"},
+        )
+        self.assertEqual(st_sess_ov, 200)
+        assert sess_ov is not None
+
+        # Zero admin secret, session token, upstream OAuth secrets, or raw grant tokens in HTML page.
         upstream_secrets = self.upstream.state.get_all_secrets()
-        for sec in upstream_secrets | {self.admin_secret, grant["token"]}:
-            self.assertNotIn(sec, gate_text)
+        for sec in upstream_secrets | {self.admin_secret, session_token, grant["token"]}:
             self.assertNotIn(sec, html_text)
 
         # GET /admin/grants returns required fields with masked token only.
@@ -557,19 +568,37 @@ class BrokerUiAndModesTestCase(unittest.TestCase):
 
     def test_05_cli_flags_and_custom_grant_token(self) -> None:
         parser = build_parser()
-        args = parser.parse_args(
+        # R14: serve accepts --provider and rejects removed fallback-grant flags (--grant-token, --mode).
+        serve_args = parser.parse_args(
             [
                 "serve",
                 "--provider",
                 "linear=https://mcp.linear.app/mcp",
-                "--mode",
-                "readonly",
-                "--grant-token",
-                "cap_preserved_token_123456",
             ]
         )
-        self.assertEqual(args.mode, "readonly")
-        self.assertEqual(args.grant_token, "cap_preserved_token_123456")
+        self.assertEqual(serve_args.provider, ["linear=https://mcp.linear.app/mcp"])
+        for removed_flag in (["serve", "--grant-token", "cap_123"], ["serve", "--mode", "readonly"]):
+            with self.assertRaises(SystemExit) as ctx:
+                import io, sys
+                old_err = sys.stderr
+                try:
+                    sys.stderr = io.StringIO()
+                    parser.parse_args(removed_flag)
+                finally:
+                    sys.stderr = old_err
+            self.assertNotEqual(ctx.exception.code, 0)
+
+        # Grant mode & provider flags live on `grant add`.
+        g_args = parser.parse_args(
+            [
+                "grant",
+                "add",
+                "readonly-agent",
+                "--mode",
+                "readonly",
+            ]
+        )
+        self.assertEqual(g_args.mode, "readonly")
 
         reused = self.broker.core.mint_grant(
             owner=self.owner,
@@ -617,11 +646,11 @@ class BrokerUiAndModesTestCase(unittest.TestCase):
         self.assertTrue(hl_by_provider["slack"]["can_refresh"])
         self.assertIsNone(hl_by_provider["slack"]["last_refreshed_at"])
 
-        cookie = self._ui_session_cookie()
-        st_ui, _, raw_html = _raw_http_request("GET", f"{self.broker.base_url}/", headers={"Cookie": cookie})
+        self._ui_session_token()
+        st_ui, _, raw_html = _raw_http_request("GET", f"{self.broker.base_url}/")
         self.assertEqual(st_ui, 200)
         html_text = raw_html.decode("utf-8")
-        self.assertIn("Refresh now", html_text)
+        self.assertIn('id="btn-refresh"', html_text)
         self.assertIn("Auto-refresh: ON", html_text)
         self.assertIn("/admin/providers/", html_text)
         self.assertIn("/refresh", html_text)
@@ -744,8 +773,8 @@ class BrokerUiAndModesTestCase(unittest.TestCase):
         self.assertFalse(drive_post["can_refresh"])
 
     def test_07_add_provider_ui_favicon_oauth_banner_and_overview_meta(self) -> None:
-        cookie = self._ui_session_cookie()
-        st_ui, hdrs, raw_html = _raw_http_request("GET", f"{self.broker.base_url}/", headers={"Cookie": cookie})
+        self._ui_session_token()
+        st_ui, hdrs, raw_html = _raw_http_request("GET", f"{self.broker.base_url}/")
         self.assertEqual(st_ui, 200)
         csp = hdrs.get("content-security-policy", "")
         self.assertIn("script-src 'nonce-", csp)
@@ -785,7 +814,7 @@ class BrokerUiAndModesTestCase(unittest.TestCase):
         self.assertIn('params.get("oauth_flash")', html_text)
         self.assertIn("/admin/oauth-flash/", html_text)
         self.assertIn("window.history.replaceState", html_text)
-        self.assertIn("Confirm remove?", html_text)
+        self.assertIn("Confirm remove provider", html_text)
         self.assertIn("clearProviderSecretInputs", html_text)
 
         # Default broker overview exposes allow_dynamic_providers=True and config_path=None
@@ -876,8 +905,8 @@ class BrokerUiAndModesTestCase(unittest.TestCase):
             )
             self.assertEqual(st_deny1, 200)
             assert deny1 is not None
-            self.assertEqual(deny1["error"]["code"], ERR_TOOL_DENIED)
-            self.assertIn("provider 'drive' not allowed by grant", deny1["error"]["message"])
+            self.assertTrue(deny1["result"]["isError"])
+            self.assertIn("provider 'drive' not allowed by grant", deny1["result"]["content"][0]["text"])
             self.assertNotIn("drive", {p for p, _ in upstream_calls})
 
             # 3. Restore healthy drive credential; discover via drive-scoped grant and verify NO cache clobbering.
@@ -932,8 +961,8 @@ class BrokerUiAndModesTestCase(unittest.TestCase):
             )
             self.assertEqual(st_deny2, 200)
             assert deny2 is not None
-            self.assertEqual(deny2["error"]["code"], ERR_TOOL_DENIED)
-            self.assertEqual(deny2["error"]["message"], "provider 'drive' not allowed by grant")
+            self.assertTrue(deny2["result"]["isError"])
+            self.assertIn("provider 'drive' not allowed by grant", deny2["result"]["content"][0]["text"])
             self.assertEqual(upstream_calls, [])
 
             st_a, _, audit_body, _ = http_json_request(
@@ -995,10 +1024,11 @@ class BrokerUiAndModesTestCase(unittest.TestCase):
         )
         gid = grant["grant_id"]
 
-        # Initially drive is denied.
+        # Initially drive is denied (P3: MCP tool result with isError=True).
         _, deny_pre = self._mcp(grant["token"], "tools/call", {"name": "drive__drive_get_doc", "arguments": {"doc_id": "d1"}})
         assert deny_pre is not None
-        self.assertEqual(deny_pre["error"]["code"], ERR_TOOL_DENIED)
+        self.assertTrue(deny_pre["result"]["isError"])
+        self.assertIn("provider 'drive' not allowed by grant", deny_pre["result"]["content"][0]["text"])
 
         # Live PATCH adding drive takes effect immediately.
         st_p1, p1 = self._patch_grant(gid, {"allowed_providers": ["slack", "drive"]})
@@ -1071,12 +1101,8 @@ class BrokerUiAndModesTestCase(unittest.TestCase):
             self.assertEqual(st_post_bad, 400, f"Expected 400 for POST allowed_providers={bad_post!r}")
 
         # Web UI HTML includes grant-providers-fieldset & allowed_providers wiring, zero innerHTML, valid JS.
-        st_gate, _, raw_gate = _raw_http_request("GET", f"{self.broker.base_url}/")
-        self.assertEqual(st_gate, 200)
-        gate_text = raw_gate.decode("utf-8")
-
-        cookie = self._ui_session_cookie()
-        st_ui, _, raw_html = _raw_http_request("GET", f"{self.broker.base_url}/", headers={"Cookie": cookie})
+        self._ui_session_token()
+        st_ui, _, raw_html = _raw_http_request("GET", f"{self.broker.base_url}/")
         self.assertEqual(st_ui, 200)
         html_text = raw_html.decode("utf-8")
         self.assertIn('id="grant-providers-fieldset"', html_text)
@@ -1085,23 +1111,21 @@ class BrokerUiAndModesTestCase(unittest.TestCase):
         self.assertIn("provider-pills", html_text)
         self.assertIn("updateGrantProviders", html_text)
         self.assertNotIn("innerHTML", html_text)
-        self.assertNotIn("innerHTML", gate_text)
 
         node_bin = shutil.which("node")
         if node_bin:
-            for page_label, doc_text in (("login_gate", gate_text), ("dashboard", html_text)):
-                scripts = re.findall(r"<script[^>]*>(.*?)</script>", doc_text, flags=re.S)
-                self.assertGreaterEqual(len(scripts), 2, f"{page_label} missing script blocks")
-                for idx, src in enumerate(scripts):
-                    with tempfile.NamedTemporaryFile("w", suffix=".js", delete=True) as js_file:
-                        js_file.write(src)
-                        js_file.flush()
-                        proc = subprocess.run([node_bin, "--check", js_file.name], capture_output=True, text=True)
-                        self.assertEqual(
-                            proc.returncode,
-                            0,
-                            f"{page_label} script block #{idx} failed node --check: {proc.stderr}",
-                        )
+            scripts = re.findall(r"<script[^>]*>(.*?)</script>", html_text, flags=re.S)
+            self.assertGreaterEqual(len(scripts), 2, "dashboard missing script blocks")
+            for idx, src in enumerate(scripts):
+                with tempfile.NamedTemporaryFile("w", suffix=".js", delete=True) as js_file:
+                    js_file.write(src)
+                    js_file.flush()
+                    proc = subprocess.run([node_bin, "--check", js_file.name], capture_output=True, text=True)
+                    self.assertEqual(
+                        proc.returncode,
+                        0,
+                        f"dashboard script block #{idx} failed node --check: {proc.stderr}",
+                    )
 
 
 if __name__ == "__main__":

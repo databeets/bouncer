@@ -23,7 +23,10 @@ from urllib.parse import urlsplit, urlunsplit
 
 DEFAULT_CONFIG_PATH = Path.home() / ".config" / "databeets" / "bouncer.toml"
 
-_PROVIDER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+_PROVIDER_NAME_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
+_CAMEL_BOUNDARY_1_RE = re.compile(r"([a-z0-9])([A-Z])")
+_CAMEL_BOUNDARY_2_RE = re.compile(r"([A-Z]+)([A-Z][a-z])")
+_KEY_SEP_RE = re.compile(r"[-\s_]+")
 _HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,128}$")
 _AUTH_SCHEME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]{0,64}$")
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -59,6 +62,7 @@ _FORBIDDEN_SECRET_KEYS = frozenset(
     }
 )
 VALID_PROVIDER_AUTH_MODES = ("oauth", "static")
+VALID_PROVIDER_TRANSPORTS = ("http", "stdio")
 VALID_SERVER_MODES = ("readonly", "shadow", "live")
 
 
@@ -89,6 +93,24 @@ def default_audit_dir() -> Path:
     return Path.home() / ".config" / "databeets" / "audit"
 
 
+def default_state_dir() -> Path:
+    """Resolve the default runtime state directory honoring XDG_STATE_HOME."""
+    xdg = os.environ.get("XDG_STATE_HOME", "").strip()
+    if xdg:
+        return Path(xdg).expanduser() / "databeets"
+    return Path.home() / ".local" / "state" / "databeets"
+
+
+def default_socket_path() -> Path:
+    """Resolve the default Unix domain socket path for CLI-to-server IPC."""
+    return default_state_dir() / "bouncer.sock"
+
+
+def default_refresh_lock_path() -> Path:
+    """Resolve the default cross-process OAuth refresh lock file path."""
+    return default_state_dir() / "bouncer-refresh.lock"
+
+
 def resolve_config_path(explicit: Path | str | None = None) -> Path:
     """Return explicit config path if provided, else `default_config_path()`."""
     if explicit is not None and str(explicit).strip():
@@ -96,18 +118,29 @@ def resolve_config_path(explicit: Path | str | None = None) -> Path:
     return default_config_path()
 
 
+def _normalize_secret_key(key: Any) -> str:
+    """Normalize a config or identifier key (camelCase, hyphens, spaces) to snake_case."""
+    text = str(key).strip()
+    text = _CAMEL_BOUNDARY_2_RE.sub(r"\1_\2", text)
+    text = _CAMEL_BOUNDARY_1_RE.sub(r"\1_\2", text)
+    text = _KEY_SEP_RE.sub("_", text)
+    return text.strip("_").lower()
+
+
 def validate_provider_name(name: str) -> str:
-    """Validate and return a provider identifier (`^[a-z0-9][a-z0-9_-]{0,63}$`, no `__`)."""
+    """Validate and return a provider identifier (`^[a-z0-9]+(-[a-z0-9]+)*$`, length 1..64)."""
     if not isinstance(name, str):
         raise ValueError("Provider name must be a string.")
     cleaned = name.strip()
-    if _PROVIDER_NAME_RE.fullmatch(cleaned) is None:
+    if cleaned == "_admin":
+        raise ValueError("Invalid provider name '_admin': reserved for internal use.")
+    if not cleaned or len(cleaned) > 64 or _PROVIDER_NAME_RE.fullmatch(cleaned) is None:
         raise ValueError(
-            f"Invalid provider name {name!r}: must match ^[a-z0-9][a-z0-9_-]{{0,63}}$"
+            f"Invalid provider name {name!r}: must be 1..64 chars matching ^[a-z0-9]+(-[a-z0-9]+)*$"
         )
-    if "__" in cleaned:
+    if _normalize_secret_key(cleaned) in _FORBIDDEN_SECRET_KEYS:
         raise ValueError(
-            f"Invalid provider name {name!r}: must not contain '__' (reserved for <provider>__<tool> separator)."
+            f"Invalid provider name {name!r}: reserved secret/credential keyword."
         )
     return cleaned
 
@@ -189,10 +222,23 @@ def _validate_ip_address(
         )
 
 
+def is_loopback_url(url: str) -> bool:
+    """Return True if `url` targets an explicit loopback host (`127.0.0.1`, `localhost`, `::1`)."""
+    if not isinstance(url, str):
+        return False
+    try:
+        parts = urlsplit(url.strip())
+    except ValueError:
+        return False
+    hostname = (parts.hostname or "").lower().rstrip(".")
+    return hostname in _LOOPBACK_HOSTS
+
+
 def _parse_and_validate_url(
     url: str,
     *,
     allow_private_https: bool,
+    allow_loopback: bool = True,
     normalize_path: bool,
     url_label: str,
 ) -> tuple[str, str, int | None, bool, ipaddress.IPv4Address | ipaddress.IPv6Address | None, str]:
@@ -228,10 +274,18 @@ def _parse_and_validate_url(
         raise ValueError(f"{url_label} host {hostname!r} is blocked (metadata host).")
 
     is_loopback = hostname in _LOOPBACK_HOSTS
-    if scheme == "http" and not is_loopback:
+    if is_loopback and not allow_loopback:
         raise ValueError(
-            f"Insecure http:// {url_label} {url!r} is only allowed for loopback "
-            "(127.0.0.1, localhost, ::1); use https:// for remote servers."
+            f"{url_label} host {hostname!r} is blocked (loopback host is not permitted for remote servers)."
+        )
+    if scheme == "http" and not (is_loopback and allow_loopback):
+        if allow_loopback:
+            raise ValueError(
+                f"Insecure http:// {url_label} {url!r} is only allowed for loopback "
+                "(127.0.0.1, localhost, ::1); use https:// for remote servers."
+            )
+        raise ValueError(
+            f"Insecure http:// {url_label} {url!r} is not allowed; use https://."
         )
 
     ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None
@@ -245,7 +299,7 @@ def _parse_and_validate_url(
             ip_obj,
             host_label=hostname,
             allow_private=allow_private_https,
-            allow_loopback=is_loopback,
+            allow_loopback=(allow_loopback and is_loopback),
             url_label=url_label,
         )
 
@@ -271,40 +325,52 @@ def validate_mcp_url(url: str, *, allow_private_https: bool = True) -> str:
     _, _, _, _, _, normalized = _parse_and_validate_url(
         url,
         allow_private_https=allow_private_https,
+        allow_loopback=True,
         normalize_path=True,
         url_label="MCP URL",
     )
     return normalized
 
 
-def validate_discovered_url(url: str) -> str:
+def validate_discovered_url(url: str, *, allow_loopback: bool = False) -> str:
     """Strictly validate an upstream-learned OAuth URL (endpoints & metadata URLs).
 
-    - Requires `https://` (except explicit loopback `127.0.0.1`, `localhost`, `::1`).
-    - Rejects private RFC1918/ULA, CGNAT, link-local, unspecified, multicast,
-      reserved IPs, cloud metadata hostnames, embedded userinfo, and control chars.
+    - Requires `https://` unless `allow_loopback=True` AND host is explicit loopback
+      (`127.0.0.1`, `localhost`, `::1`).
+    - When `allow_loopback=False` (default for remote MCP servers), rejects all loopback
+      hosts and `http://` URLs as well as private RFC1918/ULA, CGNAT, link-local,
+      unspecified, multicast, reserved IPs, cloud metadata hostnames, userinfo, and control chars.
     """
     _, _, _, _, _, normalized = _parse_and_validate_url(
         url,
         allow_private_https=False,
+        allow_loopback=allow_loopback,
         normalize_path=False,
         url_label="OAuth URL",
     )
     return normalized
 
 
-def resolve_and_validate_host(url: str, *, allow_private: bool = False) -> list[str]:
+def resolve_and_validate_host(
+    url: str,
+    *,
+    allow_private: bool = False,
+    allow_loopback: bool = True,
+) -> list[str]:
     """Resolve `url`'s host via DNS and validate every resolved IP against SSRF ranges.
 
     - `allow_private=False` (discovered/upstream-learned URLs): blocks private RFC1918/ULA,
       CGNAT, link-local, unspecified, multicast, reserved, and non-explicit loopback IPs.
     - `allow_private=True` (admin-entered HTTPS per D7): allows RFC1918/ULA private LAN IPs
       while still blocking link-local/metadata, unspecified, multicast, and reserved IPs.
+    - `allow_loopback=False`: also blocks explicit loopback hosts and any DNS result resolving
+      to `127.0.0.0/8` or `::1`.
     Returns a deduplicated list of validated IP strings.
     """
     scheme, hostname, port, is_loopback, ip_obj, _ = _parse_and_validate_url(
         url,
         allow_private_https=allow_private,
+        allow_loopback=allow_loopback,
         normalize_path=False,
         url_label="URL",
     )
@@ -333,7 +399,7 @@ def resolve_and_validate_host(url: str, *, allow_private: bool = False) -> list[
             resolved_ip,
             host_label=hostname,
             allow_private=allow_private,
-            allow_loopback=is_loopback,
+            allow_loopback=(allow_loopback and is_loopback),
             url_label="URL",
         )
         ip_text = str(resolved_ip)
@@ -354,6 +420,11 @@ class ServerConfig:
     allow: list[str] = field(default_factory=lambda: ["*"])
     allow_providers: list[str] = field(default_factory=lambda: ["*"])
     allow_dynamic_providers: bool = True
+    tls_cert: str | None = None
+    tls_key: str | None = None
+    socket_path: str | None = None
+    audit_dir: str | None = None
+    audit_retention_days: int = 30
 
     def __post_init__(self) -> None:
         if not isinstance(self.host, str) or not self.host.strip():
@@ -393,12 +464,26 @@ class ServerConfig:
         self.allow_providers = ["*"] if has_star else cleaned_providers
         if not isinstance(self.allow_dynamic_providers, bool):
             raise ValueError("server.allow_dynamic_providers must be a boolean.")
+        for attr in ("tls_cert", "tls_key", "socket_path", "audit_dir"):
+            raw_val = getattr(self, attr)
+            if raw_val is None:
+                continue
+            if not isinstance(raw_val, str):
+                raise ValueError(f"server.{attr} must be a string.")
+            cleaned = raw_val.strip()
+            setattr(self, attr, cleaned or None)
+        if (
+            isinstance(self.audit_retention_days, bool)
+            or not isinstance(self.audit_retention_days, int)
+            or self.audit_retention_days < 0
+        ):
+            raise ValueError("server.audit_retention_days must be a non-negative integer.")
 
 
 @dataclass
 class ProviderEntry:
     name: str
-    url: str
+    url: str = ""
     auth: str = "oauth"
     client_id: str | None = None
     scope: str | None = None
@@ -410,10 +495,47 @@ class ProviderEntry:
     trust_annotations: bool = True
     name_heuristic: bool = False
     allow_unverified_pkce: bool = False
+    allow_missing_iss: bool = False
+    transport: str = "http"
+    command: str | None = None
+    args: list[str] = field(default_factory=list)
+    env: dict[str, str] = field(default_factory=dict)
+    cwd: str | None = None
 
     def __post_init__(self) -> None:
         self.name = validate_provider_name(self.name)
-        self.url = validate_mcp_url(self.url)
+        if not isinstance(self.transport, str):
+            raise ValueError("provider.transport must be a string.")
+        self.transport = self.transport.strip().lower()
+        if self.transport not in VALID_PROVIDER_TRANSPORTS:
+            raise ValueError(
+                f"provider.transport must be one of {VALID_PROVIDER_TRANSPORTS}, got {self.transport!r}."
+            )
+        if self.transport == "stdio":
+            if not isinstance(self.url, str):
+                raise ValueError("provider.url must be a string.")
+            self.url = self.url.strip()
+            if not isinstance(self.command, str) or not self.command.strip():
+                raise ValueError("provider.command must be a non-empty string when transport is 'stdio'.")
+            self.command = self.command.strip()
+        else:
+            self.url = validate_mcp_url(self.url)
+            if self.command is not None:
+                if not isinstance(self.command, str):
+                    raise ValueError("provider.command must be a string.")
+                self.command = self.command.strip() or None
+        if not isinstance(self.args, list) or not all(isinstance(a, str) for a in self.args):
+            raise ValueError("provider.args must be a list of strings.")
+        self.args = list(self.args)
+        if not isinstance(self.env, dict) or not all(
+            isinstance(k, str) and k.strip() and isinstance(v, str) for k, v in self.env.items()
+        ):
+            raise ValueError("provider.env must be a table of string keys to string values.")
+        self.env = {k.strip(): v for k, v in self.env.items()}
+        if self.cwd is not None:
+            if not isinstance(self.cwd, str):
+                raise ValueError("provider.cwd must be a string.")
+            self.cwd = self.cwd.strip() or None
         if self.auth not in VALID_PROVIDER_AUTH_MODES:
             raise ValueError(f"provider.auth must be one of {VALID_PROVIDER_AUTH_MODES}, got {self.auth!r}.")
         self.client_id = self.client_id.strip() if isinstance(self.client_id, str) and self.client_id.strip() else None
@@ -437,6 +559,8 @@ class ProviderEntry:
             raise ValueError("provider.name_heuristic must be a boolean.")
         if not isinstance(self.allow_unverified_pkce, bool):
             raise ValueError("provider.allow_unverified_pkce must be a boolean.")
+        if not isinstance(self.allow_missing_iss, bool):
+            raise ValueError("provider.allow_missing_iss must be a boolean.")
 
 
 @dataclass
@@ -446,18 +570,23 @@ class BouncerConfig:
 
 
 def _normalize_config_key(key: Any) -> str:
-    return str(key).strip().lower().replace("-", "_")
+    return _normalize_secret_key(key)
 
 
 def _check_no_secret_keys_recursive(obj: Any, section: str = "root") -> None:
     if isinstance(obj, dict):
         for key, value in obj.items():
-            if _normalize_config_key(key) in _FORBIDDEN_SECRET_KEYS:
+            child_section = str(key) if section == "root" else f"{section}.{key}"
+            # Direct table keys under [providers] are provider names, validated by
+            # validate_provider_name() rather than treated as secret config fields.
+            if section == "providers" and isinstance(value, dict):
+                _check_no_secret_keys_recursive(value, child_section)
+                continue
+            if _normalize_secret_key(key) in _FORBIDDEN_SECRET_KEYS:
                 raise ValueError(
                     f"Secret key {key!r} is forbidden in [{section}] of bouncer.toml; "
                     "store credentials in macOS Keychain or the 0600 token file store."
                 )
-            child_section = str(key) if section == "root" else f"{section}.{key}"
             _check_no_secret_keys_recursive(value, child_section)
     elif isinstance(obj, list):
         for idx, item in enumerate(obj):
@@ -504,6 +633,11 @@ def load_config(path: Path | None) -> BouncerConfig:
         allow=list(server_raw.get("allow", ["*"])) if isinstance(server_raw.get("allow"), list) else server_raw.get("allow", ["*"]),
         allow_providers=list(raw_allow_providers) if isinstance(raw_allow_providers, list) else raw_allow_providers,
         allow_dynamic_providers=server_raw.get("allow_dynamic_providers", True),
+        tls_cert=server_raw.get("tls_cert"),
+        tls_key=server_raw.get("tls_key"),
+        socket_path=server_raw.get("socket_path"),
+        audit_dir=server_raw.get("audit_dir"),
+        audit_retention_days=server_raw.get("audit_retention_days", 30),
     )
 
     providers_raw = parsed.get("providers") or {}
@@ -515,13 +649,27 @@ def load_config(path: Path | None) -> BouncerConfig:
         if not isinstance(entry_data, dict):
             raise ValueError(f"[providers.{raw_name}] in bouncer.toml must be a table.")
         name = validate_provider_name(str(raw_name))
-        if "url" not in entry_data or not isinstance(entry_data["url"], str):
-            raise ValueError(f"[providers.{name}] is missing required string 'url'.")
+        raw_transport = entry_data.get("transport", "http")
+        if not isinstance(raw_transport, str):
+            raise ValueError(f"[providers.{name}] 'transport' must be a string.")
+        transport = raw_transport.strip().lower()
+        if transport == "stdio":
+            raw_url = entry_data.get("url", "")
+            if not isinstance(raw_url, str):
+                raise ValueError(f"[providers.{name}] 'url' must be a string.")
+            if "command" not in entry_data or not isinstance(entry_data["command"], str):
+                raise ValueError(f"[providers.{name}] is missing required string 'command' for stdio transport.")
+        else:
+            if "url" not in entry_data or not isinstance(entry_data["url"], str):
+                raise ValueError(f"[providers.{name}] is missing required string 'url'.")
+            raw_url = entry_data["url"]
         raw_read_tools = entry_data.get("read_tools", [])
         raw_write_tools = entry_data.get("write_tools", [])
+        raw_args = entry_data.get("args", [])
+        raw_env = entry_data.get("env", {})
         entry = ProviderEntry(
             name=name,
-            url=entry_data["url"],
+            url=raw_url,
             auth=str(entry_data.get("auth", "oauth")),
             client_id=entry_data.get("client_id"),
             scope=entry_data.get("scope"),
@@ -533,6 +681,12 @@ def load_config(path: Path | None) -> BouncerConfig:
             trust_annotations=entry_data.get("trust_annotations", True),
             name_heuristic=entry_data.get("name_heuristic", False),
             allow_unverified_pkce=entry_data.get("allow_unverified_pkce", False),
+            allow_missing_iss=entry_data.get("allow_missing_iss", False),
+            transport=transport,
+            command=entry_data.get("command"),
+            args=list(raw_args) if isinstance(raw_args, list) else raw_args,
+            env=dict(raw_env) if isinstance(raw_env, dict) else raw_env,
+            cwd=entry_data.get("cwd"),
         )
         providers[name] = entry
 
@@ -571,6 +725,16 @@ def _render_toml(config: BouncerConfig) -> str:
     if srv.allow_providers != ["*"]:
         lines.append(f"allow_providers = [{', '.join(_toml_str(p) for p in srv.allow_providers)}]")
     lines.append(f"allow_dynamic_providers = {_toml_bool(srv.allow_dynamic_providers)}")
+    if srv.tls_cert is not None:
+        lines.append(f"tls_cert = {_toml_str(srv.tls_cert)}")
+    if srv.tls_key is not None:
+        lines.append(f"tls_key = {_toml_str(srv.tls_key)}")
+    if srv.socket_path is not None:
+        lines.append(f"socket_path = {_toml_str(srv.socket_path)}")
+    if srv.audit_dir is not None:
+        lines.append(f"audit_dir = {_toml_str(srv.audit_dir)}")
+    if srv.audit_retention_days != 30:
+        lines.append(f"audit_retention_days = {srv.audit_retention_days}")
 
     for name in sorted(config.providers):
         raw_entry = config.providers[name]
@@ -589,10 +753,30 @@ def _render_toml(config: BouncerConfig) -> str:
             trust_annotations=raw_entry.trust_annotations,
             name_heuristic=raw_entry.name_heuristic,
             allow_unverified_pkce=raw_entry.allow_unverified_pkce,
+            allow_missing_iss=raw_entry.allow_missing_iss,
+            transport=raw_entry.transport,
+            command=raw_entry.command,
+            args=list(raw_entry.args),
+            env=dict(raw_entry.env),
+            cwd=raw_entry.cwd,
         )
         lines.append("")
         lines.append(f"[providers.{entry.name}]")
-        lines.append(f"url = {_toml_str(entry.url)}")
+        if entry.transport != "http":
+            lines.append(f"transport = {_toml_str(entry.transport)}")
+        if entry.url or entry.transport == "http":
+            lines.append(f"url = {_toml_str(entry.url)}")
+        if entry.command is not None:
+            lines.append(f"command = {_toml_str(entry.command)}")
+        if entry.args:
+            lines.append(f"args = [{', '.join(_toml_str(a) for a in entry.args)}]")
+        if entry.cwd is not None:
+            lines.append(f"cwd = {_toml_str(entry.cwd)}")
+        if entry.env:
+            env_pairs = ", ".join(
+                f"{_toml_str(k)} = {_toml_str(entry.env[k])}" for k in sorted(entry.env)
+            )
+            lines.append(f"env = {{ {env_pairs} }}")
         lines.append(f"auth = {_toml_str(entry.auth)}")
         if entry.client_id is not None:
             lines.append(f"client_id = {_toml_str(entry.client_id)}")
@@ -614,6 +798,8 @@ def _render_toml(config: BouncerConfig) -> str:
             lines.append("name_heuristic = true")
         if entry.allow_unverified_pkce:
             lines.append("allow_unverified_pkce = true")
+        if entry.allow_missing_iss:
+            lines.append("allow_missing_iss = true")
 
     return "\n".join(lines) + "\n"
 
@@ -654,10 +840,15 @@ __all__ = [
     "ProviderEntry",
     "ServerConfig",
     "VALID_PROVIDER_AUTH_MODES",
+    "VALID_PROVIDER_TRANSPORTS",
     "VALID_SERVER_MODES",
     "default_audit_dir",
     "default_config_path",
     "default_grants_path",
+    "default_refresh_lock_path",
+    "default_socket_path",
+    "default_state_dir",
+    "is_loopback_url",
     "load_config",
     "resolve_and_validate_host",
     "resolve_config_path",

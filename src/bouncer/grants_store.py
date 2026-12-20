@@ -15,6 +15,8 @@ import contextlib
 import json
 import math
 import os
+import re
+import sys
 import tempfile
 import threading
 from collections.abc import Mapping, Sequence
@@ -27,9 +29,23 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
 
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_VALID_POLICY_RULE_MODES = frozenset({"readonly", "shadow", "live", "deny"})
+_MAX_CLIENT_LABEL_LEN = 128
+
 
 class GrantStoreError(RuntimeError):
     """Raised when loading or saving persistent grants fails."""
+
+
+def sanitize_client_label(value: Any, *, max_len: int = _MAX_CLIENT_LABEL_LEN) -> str | None:
+    """Strip ASCII control chars `[\\x00-\\x1f\\x7f]` and cap client label at 128 chars (R4)."""
+    if not isinstance(value, str):
+        return None
+    cleaned = _CONTROL_CHAR_RE.sub("", value).strip()
+    if not cleaned:
+        return None
+    return cleaned[: max(1, int(max_len))]
 
 
 def _opt_str(value: Any) -> str | None:
@@ -68,6 +84,25 @@ def _str_list(value: Any, field_name: str, *, default: list[str] | None = None) 
     return [v.strip() for v in value]
 
 
+def _parse_policy_rules(value: Any) -> list[dict[str, str]]:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise GrantStoreError("grant record field 'policy_rules' must be a list")
+    parsed: list[dict[str, str]] = []
+    for item in value:
+        if not isinstance(item, Mapping):
+            raise GrantStoreError("grant record policy rule must be a JSON object")
+        match = _req_str(item.get("match"), "policy_rules[].match")
+        mode = _req_str(item.get("mode"), "policy_rules[].mode")
+        if mode not in _VALID_POLICY_RULE_MODES:
+            raise GrantStoreError(
+                f"grant record invalid policy_rules[].mode {mode!r}"
+            )
+        parsed.append({"match": match, "mode": mode})
+    return parsed
+
+
 @dataclass
 class PersistentGrantRecord:
     """Serialized metadata for a persistent (named/lasting) capability grant."""
@@ -81,6 +116,7 @@ class PersistentGrantRecord:
     mode: str
     allowed_tools: list[str] = field(default_factory=lambda: ["*"])
     allowed_providers: list[str] = field(default_factory=lambda: ["*"])
+    policy_rules: list[dict[str, str]] = field(default_factory=list)
     created_at: float = 0.0
     expires_at: float | None = None
     revoked: bool = False
@@ -100,11 +136,12 @@ class PersistentGrantRecord:
             "mode": self.mode,
             "allowed_tools": list(self.allowed_tools),
             "allowed_providers": list(self.allowed_providers),
+            "policy_rules": [dict(r) for r in self.policy_rules],
             "created_at": self.created_at,
             "expires_at": self.expires_at,
             "revoked": bool(self.revoked),
             "last_seen_at": self.last_seen_at,
-            "last_seen_client": self.last_seen_client,
+            "last_seen_client": sanitize_client_label(self.last_seen_client),
             "run_id": self.run_id,
             "token_masked": self.token_masked,
         }
@@ -121,18 +158,20 @@ class PersistentGrantRecord:
         lane = _req_str(data.get("lane"), "lane")
         mode = _req_str(data.get("mode"), "mode")
         allowed_tools = _str_list(data.get("allowed_tools"), "allowed_tools")
-        allowed_providers = _str_list(
-            data.get("allowed_providers"),
-            "allowed_providers",
-            default=["*"],
-        )
+        # R21: Distinguish explicit empty list `[]` (allows ZERO providers, fail-closed)
+        # from omitted/None (defaults to `["*"]`).
+        if "allowed_providers" not in data or data.get("allowed_providers") is None:
+            allowed_providers = ["*"]
+        else:
+            allowed_providers = _str_list(data.get("allowed_providers"), "allowed_providers")
+        policy_rules = _parse_policy_rules(data.get("policy_rules"))
         created_at = _req_finite_float(data.get("created_at"), "created_at")
         expires_at = _opt_finite_float(data.get("expires_at"), "expires_at")
         revoked = data.get("revoked", False)
         if not isinstance(revoked, bool):
             raise GrantStoreError("grant record field 'revoked' must be a boolean")
         last_seen_at = _opt_finite_float(data.get("last_seen_at"), "last_seen_at")
-        last_seen_client = _opt_str(data.get("last_seen_client"))
+        last_seen_client = sanitize_client_label(data.get("last_seen_client"))
         run_id = _opt_str(data.get("run_id")) or name or grant_id
         token_masked = _opt_str(data.get("token_masked")) or ""
         return cls(
@@ -145,6 +184,7 @@ class PersistentGrantRecord:
             mode=mode,
             allowed_tools=allowed_tools,
             allowed_providers=allowed_providers,
+            policy_rules=policy_rules,
             created_at=created_at,
             expires_at=expires_at,
             revoked=revoked,
@@ -162,6 +202,7 @@ class GrantStore:
         self.path = Path(path).expanduser()
         self._lock = threading.Lock()
         self._lock_path = Path(f"{self.path}.lock")
+        self.load_error: str | None = None
 
     def _ensure_private_parent_locked(self) -> None:
         parent = self.path.parent
@@ -216,38 +257,84 @@ class GrantStore:
                 with contextlib.suppress(OSError):
                     os.close(fd)
 
-    def _read_records_locked(self) -> list[PersistentGrantRecord]:
+    @staticmethod
+    def _warn(message: str) -> None:
+        with contextlib.suppress(OSError):
+            sys.stderr.write(f"[bouncer] warning: {message}\n")
+            sys.stderr.flush()
+
+    def _read_records_locked(self, *, resilient: bool = False) -> list[PersistentGrantRecord]:
         if not self.path.exists():
+            if resilient:
+                self.load_error = None
             return []
         try:
             raw = self.path.read_text(encoding="utf-8")
         except OSError as exc:
-            raise GrantStoreError(
-                f"failed to read grants file {self.path}: {exc.strerror or type(exc).__name__}"
-            ) from None
+            msg = f"failed to read grants file {self.path}: {exc.strerror or type(exc).__name__}"
+            if resilient:
+                self.load_error = msg
+                self._warn(msg)
+                return []
+            raise GrantStoreError(msg) from None
         if not raw.strip():
+            if resilient:
+                self.load_error = None
             return []
         try:
             parsed = json.loads(raw)
         except ValueError as exc:
-            raise GrantStoreError(
-                f"grants file {self.path} contains invalid JSON ({type(exc).__name__})"
-            ) from None
+            msg = f"grants file {self.path} contains invalid JSON ({type(exc).__name__})"
+            if resilient:
+                self.load_error = msg
+                self._warn(msg)
+                return []
+            raise GrantStoreError(msg) from None
         if isinstance(parsed, Mapping):
             raw_list = parsed.get("grants", [])
         elif isinstance(parsed, list):
             raw_list = parsed
         else:
-            raise GrantStoreError(f"grants file {self.path} must contain a JSON object or list")
+            msg = f"grants file {self.path} must contain a JSON object or list"
+            if resilient:
+                self.load_error = msg
+                self._warn(msg)
+                return []
+            raise GrantStoreError(msg)
         if not isinstance(raw_list, list):
-            raise GrantStoreError(f"grants file {self.path} 'grants' field must be a list")
-        return [PersistentGrantRecord.from_dict(item) for item in raw_list]
+            msg = f"grants file {self.path} 'grants' field must be a list"
+            if resilient:
+                self.load_error = msg
+                self._warn(msg)
+                return []
+            raise GrantStoreError(msg)
 
-    def _write_records_locked(self, records: Sequence[PersistentGrantRecord]) -> None:
+        records: list[PersistentGrantRecord] = []
+        skipped_errors: list[str] = []
+        for idx, item in enumerate(raw_list):
+            try:
+                records.append(PersistentGrantRecord.from_dict(item))
+            except (GrantStoreError, ValueError, TypeError) as exc:
+                if not resilient:
+                    raise GrantStoreError(str(exc)) from None
+                detail = f"record #{idx}: {exc}"
+                skipped_errors.append(detail)
+                self._warn(f"skipping malformed grant in {self.path} ({detail})")
+
+        if resilient:
+            if skipped_errors:
+                self.load_error = (
+                    f"skipped {len(skipped_errors)} malformed grant record(s): {skipped_errors[0]}"
+                )
+            else:
+                self.load_error = None
+        return records
+
+    def _write_raw_dicts_locked(self, raw_dicts: Sequence[Any]) -> None:
         self._ensure_private_parent_locked()
         payload = {
             "version": 1,
-            "grants": [rec.to_dict() for rec in records],
+            "grants": list(raw_dicts),
         }
         serialized = json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=True) + "\n"
         tmp_path: Path | None = None
@@ -277,20 +364,28 @@ class GrantStore:
                 with contextlib.suppress(OSError):
                     tmp_path.unlink()
 
+    def _write_records_locked(self, records: Sequence[PersistentGrantRecord]) -> None:
+        self._write_raw_dicts_locked([rec.to_dict() for rec in records])
+
     def load_all(self) -> list[PersistentGrantRecord]:
-        """Load all persistent grant records (returns `[]` if file does not exist)."""
+        """Resiliently load all valid persistent grant records (R21).
+
+        Malformed individual records are logged to stderr and skipped; an unreadable
+        or corrupt JSON file logs a warning, sets `self.load_error`, and returns `[]`.
+        """
         with self._file_lock(exclusive=False, create_parent=False):
-            return self._read_records_locked()
+            return self._read_records_locked(resilient=True)
 
     def save_all(self, records: Sequence[PersistentGrantRecord]) -> None:
         """Atomically overwrite the grants file with `records`."""
         with self._file_lock(exclusive=True, create_parent=True):
             self._write_records_locked(records)
+            self.load_error = None
 
     def upsert(self, record: PersistentGrantRecord) -> None:
         """Insert or replace the grant record matching `record.grant_id`."""
         with self._file_lock(exclusive=True, create_parent=True):
-            records = self._read_records_locked()
+            records = self._read_records_locked(resilient=False)
             replaced = False
             for idx, existing in enumerate(records):
                 if existing.grant_id == record.grant_id:
@@ -301,12 +396,71 @@ class GrantStore:
                 records.append(record)
             self._write_records_locked(records)
 
+    def update_last_seen(
+        self,
+        grant_id: str,
+        last_seen_at: float,
+        last_seen_client: str | None = None,
+    ) -> bool:
+        """Atomically update ONLY `last_seen_at`/`last_seen_client` on an active grant (R4/E3).
+
+        Reloads the current file under the exclusive file lock and skips revoked or
+        missing grants so concurrent `rotate` or `revoke` writes are never clobbered.
+        """
+        validated_ts = _req_finite_float(last_seen_at, "last_seen_at")
+        sanitized_client = sanitize_client_label(last_seen_client)
+        with self._file_lock(exclusive=True, create_parent=False):
+            if not self.path.exists():
+                return False
+            try:
+                raw = self.path.read_text(encoding="utf-8")
+            except OSError as exc:
+                raise GrantStoreError(
+                    f"failed to read grants file {self.path}: {exc.strerror or type(exc).__name__}"
+                ) from None
+            if not raw.strip():
+                return False
+            try:
+                parsed = json.loads(raw)
+            except ValueError as exc:
+                raise GrantStoreError(
+                    f"grants file {self.path} contains invalid JSON ({type(exc).__name__})"
+                ) from None
+            if isinstance(parsed, Mapping):
+                raw_list = parsed.get("grants", [])
+            elif isinstance(parsed, list):
+                raw_list = parsed
+            else:
+                raise GrantStoreError(f"grants file {self.path} must contain a JSON object or list")
+            if not isinstance(raw_list, list):
+                raise GrantStoreError(f"grants file {self.path} 'grants' field must be a list")
+
+            updated = False
+            new_list: list[Any] = []
+            for item in raw_list:
+                if isinstance(item, Mapping) and item.get("grant_id") == grant_id:
+                    if item.get("revoked", False) is True:
+                        return False
+                    patched = dict(item)
+                    patched["last_seen_at"] = validated_ts
+                    if sanitized_client is not None:
+                        patched["last_seen_client"] = sanitized_client
+                    new_list.append(patched)
+                    updated = True
+                else:
+                    new_list.append(item)
+
+            if not updated:
+                return False
+            self._write_raw_dicts_locked(new_list)
+            return True
+
     def delete(self, grant_id: str) -> bool:
         """Delete the grant record matching `grant_id`. Returns True if removed."""
         with self._file_lock(exclusive=True, create_parent=False):
             if not self.path.exists():
                 return False
-            records = self._read_records_locked()
+            records = self._read_records_locked(resilient=False)
             kept = [r for r in records if r.grant_id != grant_id]
             if len(kept) == len(records):
                 return False
@@ -318,4 +472,5 @@ __all__ = [
     "GrantStore",
     "GrantStoreError",
     "PersistentGrantRecord",
+    "sanitize_client_label",
 ]

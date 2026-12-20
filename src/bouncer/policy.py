@@ -18,6 +18,47 @@ from typing import Any
 from .upstream import classify_tool_with_reason
 
 VALID_GRANT_MODES = ("readonly", "shadow", "live")
+VALID_POLICY_RULE_MODES = ("readonly", "shadow", "live", "deny")
+
+
+@dataclass(frozen=True)
+class PolicyRule:
+    """Ordered glob policy override rule (`match` -> `mode`) evaluated first-match-wins (A4)."""
+
+    match: str
+    mode: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.match, str) or not self.match.strip():
+            raise ValueError("PolicyRule.match must be a non-empty string")
+        object.__setattr__(self, "match", self.match.strip())
+        if not isinstance(self.mode, str) or self.mode.strip() not in VALID_POLICY_RULE_MODES:
+            raise ValueError(
+                f"PolicyRule.mode must be one of {VALID_POLICY_RULE_MODES}, got {self.mode!r}"
+            )
+        object.__setattr__(self, "mode", self.mode.strip())
+
+    def to_dict(self) -> dict[str, str]:
+        return {"match": self.match, "mode": self.mode}
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> PolicyRule:
+        if not isinstance(data, Mapping):
+            raise ValueError("policy rule must be an object with 'match' and 'mode'")
+        return cls(match=data.get("match"), mode=data.get("mode"))  # type: ignore[arg-type]
+
+
+def resolve_effective_mode(
+    *,
+    default_mode: str,
+    exposed_name: str,
+    policy_rules: Sequence[PolicyRule] = (),
+) -> str:
+    """Resolve effective mode for `exposed_name` (first matching `fnmatchcase` rule wins)."""
+    for rule in policy_rules:
+        if fnmatchcase(exposed_name, rule.match):
+            return rule.mode
+    return default_mode
 
 
 @dataclass(frozen=True)
@@ -75,8 +116,9 @@ def evaluate_tool_policy(
     provider: str,
     allowed_tools: Sequence[str],
     allowed_providers: Sequence[str],
+    policy_rules: Sequence[PolicyRule] = (),
 ) -> tuple[str, str]:
-    """Evaluate a tool call against grant scope and mode.
+    """Evaluate a tool call against grant scope, per-tool policy rules, and mode.
 
     Returns `(decision, reason)` where `decision` is `"allow"`, `"shadow"`, or `"deny"`.
     """
@@ -86,28 +128,40 @@ def evaluate_tool_policy(
     if not tool_matches_allowlist(exposed_name, allowed_tools):
         return "deny", f"tool '{exposed_name}' not allowed by grant"
 
-    if mode == "readonly":
+    effective_mode = resolve_effective_mode(
+        default_mode=mode,
+        exposed_name=exposed_name,
+        policy_rules=policy_rules,
+    )
+
+    if effective_mode == "deny":
+        return "deny", f"Tool '{exposed_name}' denied by grant policy rule"
+
+    if effective_mode == "readonly":
         if not is_read_only:
             return "deny", f"Write tool '{exposed_name}' blocked in readonly mode"
         return "allow", "readonly read-through"
 
-    if mode == "shadow":
+    if effective_mode == "shadow":
         if not is_read_only:
             return "shadow", "shadow mode intercepted write tool"
         return "allow", "shadow read-through"
 
-    if mode == "live":
+    if effective_mode == "live":
         return "allow", "live call"
 
-    return "deny", f"invalid grant mode '{mode}'"
+    return "deny", f"invalid grant mode '{effective_mode}'"
 
 
 __all__ = [
+    "PolicyRule",
     "ProviderPolicy",
     "VALID_GRANT_MODES",
+    "VALID_POLICY_RULE_MODES",
     "classify_tool",
     "evaluate_tool_policy",
     "make_exposed_name",
+    "resolve_effective_mode",
     "split_exposed_name",
     "tool_matches_allowlist",
 ]

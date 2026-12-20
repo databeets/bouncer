@@ -29,7 +29,7 @@ ERR_TOOL_DENIED = -32003
 ERR_NEEDS_AUTH = -32004
 ERR_UPSTREAM = -32005
 
-_MIN_SECRET_LEN = 4
+_MIN_SECRET_LEN = 8
 
 _BEARER_HEADER_RE = re.compile(r"(?i)(authorization['\"]?\s*[:=]\s*['\"]?bearer\s+)([^\s'\",}]+)")
 _BEARER_VALUE_RE = re.compile(
@@ -77,7 +77,7 @@ def is_loopback_ip(addr: str) -> bool:
 
 
 def _expand_secret_variants(secret: str) -> set[str]:
-    """Expand a registered secret into literal, URL-encoded, and base64-encoded variants."""
+    """Expand a registered secret (>=8 chars) into literal, URL-encoded, and canonical base64 variants."""
     variants: set[str] = {secret}
 
     # URL-encoded variants
@@ -89,7 +89,7 @@ def _expand_secret_variants(secret: str) -> set[str]:
         if url_plus:
             variants.add(url_plus)
 
-    # Base64 variants (standard & URL-safe)
+    # Canonical base64 variants (standard & URL-safe, padded & unpadded)
     raw = secret.encode("utf-8")
     b64_std = base64.b64encode(raw).decode("ascii")
     variants.add(b64_std)
@@ -97,41 +97,119 @@ def _expand_secret_variants(secret: str) -> set[str]:
     if b64_url != b64_std:
         variants.add(b64_url)
 
-    if len(secret) >= 8:
-        # Unpadded base64 forms
-        b64_std_unpadded = b64_std.rstrip("=")
-        if len(b64_std_unpadded) >= 8:
-            variants.add(b64_std_unpadded)
-        b64_url_unpadded = b64_url.rstrip("=")
-        if len(b64_url_unpadded) >= 8 and b64_url_unpadded != b64_std_unpadded:
-            variants.add(b64_url_unpadded)
-
-        # Aligned unpadded prefix (exact 3-byte quantum boundary survives suffix concatenation)
-        aligned_chars = (len(raw) // 3) * 4
-        if aligned_chars >= 8:
-            variants.add(b64_std[:aligned_chars])
-            if b64_url[:aligned_chars] != b64_std[:aligned_chars]:
-                variants.add(b64_url[:aligned_chars])
-
-        # Unaligned interior base64 slices for secrets >= 12 bytes (catches embedded JSON/base64 leaks)
-        if len(raw) >= 12:
-            for offset in (1, 2):
-                sub = raw[offset:]
-                sub_bytes = (len(sub) // 3) * 3
-                if sub_bytes >= 9:  # >= 12 base64 chars
-                    sub_std = base64.b64encode(sub[:sub_bytes]).decode("ascii")
-                    variants.add(sub_std)
-                    sub_url = base64.urlsafe_b64encode(sub[:sub_bytes]).decode("ascii")
-                    if sub_url != sub_std:
-                        variants.add(sub_url)
+    b64_std_unpadded = b64_std.rstrip("=")
+    if len(b64_std_unpadded) >= _MIN_SECRET_LEN and b64_std_unpadded != b64_std:
+        variants.add(b64_std_unpadded)
+    b64_url_unpadded = b64_url.rstrip("=")
+    if (
+        len(b64_url_unpadded) >= _MIN_SECRET_LEN
+        and b64_url_unpadded != b64_url
+        and b64_url_unpadded != b64_std_unpadded
+    ):
+        variants.add(b64_url_unpadded)
 
     return variants
+
+
+class _MultiPatternMatcher:
+    """Fast single-pass Wu-Manber multi-pattern replacer (pure Python stdlib, R13).
+
+    Uses 4-character shift blocks over the minimum pattern prefix and length-grouped
+    hash buckets so both random secret sets and shared-prefix tokens (e.g. JWTs)
+    scan 1 MB payloads in milliseconds with longest-match-first semantics.
+    """
+
+    __slots__ = ("_block_len", "_min_len", "_offset", "_default_shift", "_shift", "_buckets")
+
+    def __init__(self, patterns: Iterable[str]) -> None:
+        pats = [p for p in patterns if p]
+        if not pats:
+            raise ValueError("patterns must be non-empty")
+        min_len = min(len(p) for p in pats)
+        block_len = min(4, min_len)
+        offset = min_len - block_len
+
+        shift: dict[str, int] = {}
+        raw_buckets: dict[str, list[str]] = {}
+        for p in pats:
+            for j in range(offset + 1):
+                blk = p[j : j + block_len]
+                s_val = offset - j
+                if s_val == 0:
+                    raw_buckets.setdefault(blk, []).append(p)
+                prev = shift.get(blk)
+                if prev is None or s_val < prev:
+                    shift[blk] = s_val
+
+        buckets: dict[str, str | list[tuple[int, set[str]]]] = {}
+        for blk, plist in raw_buckets.items():
+            if len(plist) == 1:
+                buckets[blk] = plist[0]
+            else:
+                by_len: dict[int, set[str]] = {}
+                for p in plist:
+                    by_len.setdefault(len(p), set()).add(p)
+                buckets[blk] = sorted(by_len.items(), key=lambda kv: kv[0], reverse=True)
+
+        self._block_len = block_len
+        self._min_len = min_len
+        self._offset = offset
+        self._default_shift = offset + 1
+        self._shift = shift
+        self._buckets = buckets
+
+    def sub(self, text: str, repl: str = "[REDACTED]") -> str:
+        n = len(text)
+        if n < self._min_len:
+            return text
+        block_len = self._block_len
+        offset = self._offset
+        default_shift = self._default_shift
+        shift_get = self._shift.get
+        buckets_get = self._buckets.get
+        limit = n - block_len
+        i = offset
+        parts: list[str] | None = None
+        last = 0
+
+        while i <= limit:
+            blk = text[i : i + block_len]
+            s_val = shift_get(blk, default_shift)
+            if s_val:
+                i += s_val
+                continue
+            start = i - offset
+            entry = buckets_get(blk)
+            matched_len = 0
+            if isinstance(entry, str):
+                if text.startswith(entry, start):
+                    matched_len = len(entry)
+            elif entry is not None:
+                for plen, pset in entry:
+                    end = start + plen
+                    if end <= n and text[start:end] in pset:
+                        matched_len = plen
+                        break
+            if matched_len:
+                if parts is None:
+                    parts = []
+                parts.append(text[last:start])
+                parts.append(repl)
+                last = start + matched_len
+                i = last + offset
+            else:
+                i += 1
+
+        if parts is None:
+            return text
+        parts.append(text[last:])
+        return "".join(parts)
 
 
 class SecretRedactor:
     """Compiled secret redactor that scrubs literal, URL-encoded, base64, and bearer shapes."""
 
-    __slots__ = ("_pattern", "_secret_count")
+    __slots__ = ("_matcher", "_secret_count")
 
     def __init__(self, known_secrets: Iterable[str] = ()) -> None:
         expanded: set[str] = set()
@@ -141,18 +219,14 @@ class SecretRedactor:
                 count += 1
                 expanded.update(_expand_secret_variants(sec))
         self._secret_count = count
-        if expanded:
-            ordered = sorted(expanded, key=len, reverse=True)
-            self._pattern: re.Pattern[str] | None = re.compile(
-                "|".join(re.escape(v) for v in ordered)
-            )
-        else:
-            self._pattern = None
+        self._matcher: _MultiPatternMatcher | None = (
+            _MultiPatternMatcher(expanded) if expanded else None
+        )
 
     def redact_str(self, text: str) -> str:
-        out = text
-        if self._pattern is not None:
-            out = self._pattern.sub("[REDACTED]", out)
+        if not text:
+            return text
+        out = self._matcher.sub(text, "[REDACTED]") if self._matcher is not None else text
         out = _BEARER_HEADER_RE.sub(r"\1[REDACTED]", out)
         out = _BEARER_VALUE_RE.sub(r"\1[REDACTED]", out)
         return out
@@ -165,10 +239,7 @@ class SecretRedactor:
         if isinstance(value, tuple):
             return [self.redact(item) for item in value]
         if isinstance(value, dict):
-            return {
-                (self.redact_str(k) if isinstance(k, str) else k): self.redact(v)
-                for k, v in value.items()
-            }
+            return {k: self.redact(v) for k, v in value.items()}
         return value
 
 

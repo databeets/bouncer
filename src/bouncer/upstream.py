@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import contextlib
+import errno
+import http.client
+import io
 import ipaddress
 import json
 import re
 import socket
 import ssl
+import sys
 import threading
 import time
 import urllib.error
@@ -106,6 +110,40 @@ _HEURISTIC_WRITE_VERBS = frozenset({
     "push",
     "call",
     "invoke",
+    "destroy",
+    "kill",
+    "terminate",
+    "overwrite",
+    "upsert",
+    "replace",
+    "wipe",
+    "truncate",
+    "erase",
+    "nuke",
+    "shutdown",
+    "reboot",
+    "evict",
+    "ban",
+    "kick",
+    "block",
+    "unblock",
+    "mute",
+    "unmute",
+    "lock",
+    "unlock",
+    "rename",
+    "fork",
+    "clone",
+    "promote",
+    "demote",
+    "rollback",
+    "scale",
+    "migrate",
+    "restore",
+    "rotate",
+    "sign",
+    "encrypt",
+    "decrypt",
 })
 
 
@@ -465,6 +503,8 @@ def classify_tool_with_reason(
 
     # 5. Opt-in word-boundary name heuristic.
     if name_heuristic and name:
+        if not name.isascii():
+            return False, "heuristic:non_ascii"
         tokens = _tokenize_tool_name(name)
         if any(tok in _HEURISTIC_WRITE_VERBS for tok in tokens):
             return False, "heuristic:write_name"
@@ -582,6 +622,231 @@ def _is_session_expired_error(body: dict[str, Any] | None) -> bool:
     return "session" in msg and ("expired" in msg or "not found" in msg or "invalid" in msg)
 
 
+_PINNED_TLS = threading.local()
+
+
+@contextlib.contextmanager
+def _pinned_request_context(
+    hostname: str,
+    pinned_ips: tuple[str, ...],
+    deadline: float,
+) -> Any:
+    """Bind validated connect IPs and a total call deadline to the current thread (R9 / R16)."""
+    prev_map = getattr(_PINNED_TLS, "pinned_ips", None)
+    prev_deadline = getattr(_PINNED_TLS, "deadline", None)
+    new_map = dict(prev_map) if prev_map else {}
+    if hostname and pinned_ips:
+        new_map[hostname.lower().rstrip(".")] = pinned_ips
+    _PINNED_TLS.pinned_ips = new_map
+    _PINNED_TLS.deadline = deadline
+    try:
+        yield
+    finally:
+        _PINNED_TLS.pinned_ips = prev_map
+        _PINNED_TLS.deadline = prev_deadline
+
+
+class _DeadlineSocket:
+    """Socket wrapper enforcing a monotonic deadline across headers, writes, and body reads (R9)."""
+
+    __slots__ = ("_sock", "_deadline")
+
+    def __init__(self, sock: socket.socket, deadline: float) -> None:
+        self._sock = sock
+        self._deadline = deadline
+
+    def _apply_deadline(self) -> float:
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Upstream request exceeded total call deadline.")
+        self._sock.settimeout(max(0.001, remaining))
+        return remaining
+
+    def recv(self, bufsize: int, flags: int = 0) -> bytes:
+        self._apply_deadline()
+        if flags == 0:
+            return self._sock.recv(bufsize)
+        return self._sock.recv(bufsize, flags)
+
+    def recv_into(self, buffer: Any, nbytes: int | None = None, flags: int = 0) -> int:
+        self._apply_deadline()
+        if nbytes is None and flags == 0:
+            return self._sock.recv_into(buffer)
+        if flags == 0:
+            return self._sock.recv_into(buffer, nbytes)
+        return self._sock.recv_into(buffer, 0 if nbytes is None else nbytes, flags)
+
+    def send(self, data: Any, flags: int = 0) -> int:
+        self._apply_deadline()
+        if flags == 0:
+            return self._sock.send(data)
+        return self._sock.send(data, flags)
+
+    def sendall(self, data: Any, flags: int = 0) -> None:
+        view = memoryview(data).cast("B")
+        total = len(view)
+        sent = 0
+        while sent < total:
+            self._apply_deadline()
+            n = self._sock.send(view[sent:]) if flags == 0 else self._sock.send(view[sent:], flags)
+            if n <= 0:
+                raise OSError("Socket connection broken during sendall")
+            sent += n
+
+    def makefile(
+        self,
+        mode: str = "r",
+        buffering: int | None = None,
+        *,
+        encoding: str | None = None,
+        errors: str | None = None,
+        newline: str | None = None,
+    ) -> Any:
+        if not set(mode) <= {"r", "w", "b"}:
+            raise ValueError(f"invalid mode {mode!r} (only r, w, b allowed)")
+        writing = "w" in mode
+        reading = "r" in mode or not writing
+        binary = "b" in mode
+        rawmode = ("r" if reading else "") + ("w" if writing else "")
+        raw = socket.SocketIO(self, rawmode)
+        self._sock._io_refs += 1  # type: ignore[attr-defined]
+        if buffering is None or buffering < 0:
+            buffering = io.DEFAULT_BUFFER_SIZE
+        if buffering == 0:
+            if not binary:
+                raise ValueError("unbuffered streams must be binary")
+            return raw
+        if reading and writing:
+            buf: Any = io.BufferedRWPair(raw, raw, buffering)
+        elif reading:
+            buf = io.BufferedReader(raw, buffering)
+        else:
+            buf = io.BufferedWriter(raw, buffering)
+        if binary:
+            return buf
+        encoding = io.text_encoding(encoding)
+        text = io.TextIOWrapper(buf, encoding, errors, newline)
+        text.mode = mode
+        return text
+
+    def settimeout(self, value: float | None) -> None:
+        if value is None:
+            self._sock.settimeout(None)
+            return
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            self._sock.settimeout(0.001)
+        else:
+            self._sock.settimeout(max(0.001, min(float(value), remaining)))
+
+    def close(self) -> None:
+        self._sock.close()
+
+    def _decref_socketios(self) -> None:
+        self._sock._decref_socketios()  # type: ignore[attr-defined]
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._sock, name)
+
+
+def _connect_pinned_socket(
+    host: str,
+    port: int,
+    timeout: Any,
+    source_address: Any,
+) -> tuple[socket.socket, float | None]:
+    """Connect directly to a thread-local validated IP while leaving HTTPConnection.host intact (R16)."""
+    deadline: float | None = getattr(_PINNED_TLS, "deadline", None)
+    pinned_map: dict[str, tuple[str, ...]] | None = getattr(_PINNED_TLS, "pinned_ips", None)
+    host_key = (host or "").lower().rstrip(".")
+    targets = pinned_map.get(host_key) if pinned_map else None
+    connect_hosts: tuple[str, ...] = targets if targets else (host,)
+
+    last_exc: OSError | None = None
+    for target in connect_hosts:
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Upstream request exceeded total call deadline.")
+            conn_timeout: Any = max(0.001, remaining)
+        else:
+            conn_timeout = timeout
+        try:
+            raw_sock = socket.create_connection(
+                (target, port),
+                timeout=conn_timeout,
+                source_address=source_address,
+            )
+            try:
+                raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError as opt_exc:
+                if opt_exc.errno != errno.ENOPROTOOPT:
+                    raw_sock.close()
+                    raise
+            return raw_sock, deadline
+        except OSError as exc:
+            last_exc = exc
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("Upstream request exceeded total call deadline.") from exc
+
+    assert last_exc is not None
+    raise last_exc
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    """HTTPConnection connecting to the validated IP while preserving Host header and total deadline."""
+
+    def connect(self) -> None:
+        sys.audit("http.client.connect", self, self.host, self.port)
+        raw_sock, deadline = _connect_pinned_socket(
+            self.host,
+            self.port,
+            self.timeout,
+            self.source_address,
+        )
+        self.sock = _DeadlineSocket(raw_sock, deadline) if deadline is not None else raw_sock
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection connecting to the validated IP while preserving Host, TLS SNI, and deadline."""
+
+    def connect(self) -> None:
+        sys.audit("http.client.connect", self, self.host, self.port)
+        raw_sock, deadline = _connect_pinned_socket(
+            self.host,
+            self.port,
+            self.timeout,
+            self.source_address,
+        )
+        server_hostname = self._tunnel_host if self._tunnel_host else self.host
+        try:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Upstream request exceeded total call deadline.")
+                raw_sock.settimeout(max(0.001, remaining))
+            tls_sock = self._context.wrap_socket(raw_sock, server_hostname=server_hostname)
+        except Exception:
+            with contextlib.suppress(OSError):
+                raw_sock.close()
+            raise
+        if deadline is not None and time.monotonic() >= deadline:
+            with contextlib.suppress(OSError):
+                tls_sock.close()
+            raise TimeoutError("Upstream request exceeded total call deadline.")
+        self.sock = _DeadlineSocket(tls_sock, deadline) if deadline is not None else tls_sock
+
+
+class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req: urllib.request.Request) -> Any:
+        return self.do_open(_PinnedHTTPConnection, req)
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req: urllib.request.Request) -> Any:
+        return self.do_open(_PinnedHTTPSConnection, req, context=self._context)
+
+
 @dataclass
 class _UpstreamSession:
     session_id: str | None = None
@@ -606,7 +871,7 @@ class UpstreamMcpClient:
         max_response_bytes: int = MAX_RESPONSE_BYTES,
     ) -> None:
         self._timeout_s = timeout_s
-        self._ssl_context = ssl_context
+        self._ssl_context = ssl_context if ssl_context is not None else default_ssl_context()
         self._client_name = client_name
         self._client_version = client_version
         self._max_response_bytes = max_response_bytes
@@ -614,6 +879,7 @@ class UpstreamMcpClient:
         self._validate_connect_host: Callable[[str], Any] = (
             chosen_validator if chosen_validator is not None else globals()["validate_connect_host"]
         )
+        self._opener = self._build_opener()
         self._sessions_lock = threading.Lock()
         self._sessions: dict[tuple[str, str], _UpstreamSession] = {}
         self._session_locks: dict[tuple[str, str], threading.Lock] = {}
@@ -635,13 +901,14 @@ class UpstreamMcpClient:
             sess.initialized = False
             sess.generation += 1
 
-    def _build_opener(self, mcp_url: str) -> urllib.request.OpenerDirector:
-        handlers: list[urllib.request.BaseHandler] = [_NoRedirectHandler()]
-        if mcp_url.lower().startswith("https://"):
-            if self._ssl_context is None:
-                self._ssl_context = default_ssl_context()
-            handlers.append(urllib.request.HTTPSHandler(context=self._ssl_context))
-        return urllib.request.build_opener(*handlers)
+    def _build_opener(self, mcp_url: str | None = None) -> urllib.request.OpenerDirector:
+        """Build the reusable OpenerDirector once per client (R15 / R16)."""
+        return urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            _NoRedirectHandler(),
+            _PinnedHTTPHandler(),
+            _PinnedHTTPSHandler(context=self._ssl_context),
+        )
 
     def _post_raw(
         self,
@@ -655,12 +922,18 @@ class UpstreamMcpClient:
         auth_scheme: str = "Bearer",
         extra_headers: Mapping[str, str] | None = None,
     ) -> tuple[int, dict[str, str], bytes]:
+        deadline = time.monotonic() + self._timeout_s
         try:
-            self._validate_connect_host(mcp_url)
+            validated = self._validate_connect_host(mcp_url)
         except UpstreamTransportError:
             raise
         except ValueError as exc:
             raise UpstreamTransportError(None, str(exc)) from exc
+
+        pinned_ips: tuple[str, ...] = ()
+        if isinstance(validated, (list, tuple)):
+            pinned_ips = tuple(ip for ip in validated if isinstance(ip, str) and ip)
+        req_host = (urllib.parse.urlsplit(mcp_url).hostname or "").lower().rstrip(".")
 
         headers = {
             "Accept": "application/json, text/event-stream",
@@ -680,26 +953,31 @@ class UpstreamMcpClient:
 
         body_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         req = urllib.request.Request(mcp_url, data=body_bytes, headers=headers, method="POST")
-        opener = self._build_opener(mcp_url)
-        deadline = time.monotonic() + self._timeout_s
+
+        remaining_before_open = deadline - time.monotonic()
+        if remaining_before_open <= 0:
+            raise UpstreamTransportError(None, "Upstream request exceeded total call deadline.")
+        open_timeout = max(0.05, remaining_before_open)
+
         try:
-            with opener.open(req, timeout=self._timeout_s) as resp:
-                status = int(getattr(resp, "status", 200))
-                resp_headers = {k.lower(): v for k, v in resp.headers.items()}
-                if 300 <= status < 400:
-                    target_host = _extract_redirect_host(mcp_url, resp_headers.get("location"))
-                    raise UpstreamTransportError(
-                        status,
-                        f"Upstream redirected to {target_host!r}; redirects are disabled",
+            with _pinned_request_context(req_host, pinned_ips, deadline):
+                with self._opener.open(req, timeout=open_timeout) as resp:
+                    status = int(getattr(resp, "status", 200))
+                    resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+                    if 300 <= status < 400:
+                        target_host = _extract_redirect_host(mcp_url, resp_headers.get("location"))
+                        raise UpstreamTransportError(
+                            status,
+                            f"Upstream redirected to {target_host!r}; redirects are disabled",
+                        )
+                    raw = _read_bounded_response(
+                        resp,
+                        status=status,
+                        resp_headers=resp_headers,
+                        deadline=deadline,
+                        max_bytes=self._max_response_bytes,
                     )
-                raw = _read_bounded_response(
-                    resp,
-                    status=status,
-                    resp_headers=resp_headers,
-                    deadline=deadline,
-                    max_bytes=self._max_response_bytes,
-                )
-                return status, resp_headers, raw
+                    return status, resp_headers, raw
         except UpstreamTransportError:
             raise
         except urllib.error.HTTPError as exc:

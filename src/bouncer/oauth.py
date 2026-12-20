@@ -15,9 +15,12 @@ from __future__ import annotations
 import base64
 import binascii
 import contextlib
+import errno
 import hashlib
 import hmac
 import html
+import http.client
+import ipaddress
 import json
 import math
 import os
@@ -45,7 +48,14 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
 
-from .config import resolve_and_validate_host, validate_discovered_url, validate_mcp_url
+from .config import (
+    is_loopback_url,
+    resolve_and_validate_host,
+    validate_discovered_url,
+    validate_mcp_url,
+)
+
+_is_loopback_url = is_loopback_url
 
 DEFAULT_KEYCHAIN_SERVICE = "databeets.bouncer"
 DEFAULT_USER_AGENT = "databeets-bouncer/0.1"
@@ -63,8 +73,13 @@ DEFAULT_TOKEN_FILE = default_token_file()
 
 _MAX_HTTP_BYTES = 2 * 1024 * 1024
 _KEYCHAIN_SAFE_RE = re.compile(r"^[A-Za-z0-9._:-]+$")
+_KEYCHAIN_PATH_SAFE_RE = re.compile(r"^[^\s\x00-\x1f\x7f\"']+$")
 _KEYCHAIN_CHUNK_SIZE = 2048
+MAX_KEYCHAIN_CHUNKS = 256
 _KEYCHAIN_CHUNK_PREFIX = "chunked:v1:"
+_KEYCHAIN_CHUNK_V2_PREFIX = "chunked:v2:"
+_KEYCHAIN_VER_RE = re.compile(r"^[0-9a-f]{1,32}$")
+_KEYCHAIN_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _KEYCHAIN_B64_TOKEN_RE = re.compile(r"(?:raw)?b64:[A-Za-z0-9_+/=-]{8,}")
 _TCHAR_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]$")
 _TERMINAL_REFRESH_ERROR_CODES = frozenset(
@@ -589,16 +604,42 @@ def _validate_keychain_identifier(value: str, label: str) -> str:
     return value
 
 
-def _parse_chunk_manifest(raw: str) -> int | None:
-    if not raw.startswith(_KEYCHAIN_CHUNK_PREFIX):
-        return None
-    count_str = raw[len(_KEYCHAIN_CHUNK_PREFIX) :].strip()
-    if not count_str.isdigit():
-        raise OAuthStoreError("invalid Keychain chunk manifest")
-    count = int(count_str)
-    if count <= 0 or count > 512:
-        raise OAuthStoreError("invalid Keychain chunk count")
-    return count
+@dataclass(frozen=True)
+class _ChunkManifest:
+    version: str
+    ver_tag: str | None
+    count: int
+    sha256: str | None
+
+
+def _parse_chunk_manifest(raw: str) -> _ChunkManifest | None:
+    if raw.startswith(_KEYCHAIN_CHUNK_V2_PREFIX):
+        rest = raw[len(_KEYCHAIN_CHUNK_V2_PREFIX) :].strip()
+        parts = rest.split(":")
+        if len(parts) != 3:
+            raise OAuthStoreError("invalid Keychain v2 chunk manifest")
+        ver_tag, count_str, digest = parts
+        if not _KEYCHAIN_VER_RE.fullmatch(ver_tag):
+            raise OAuthStoreError("invalid Keychain v2 chunk manifest version tag")
+        if not count_str.isdigit():
+            raise OAuthStoreError("invalid Keychain v2 chunk manifest count")
+        count = int(count_str)
+        if count <= 0 or count > MAX_KEYCHAIN_CHUNKS:
+            raise OAuthStoreError("invalid Keychain v2 chunk count")
+        if not _KEYCHAIN_SHA256_RE.fullmatch(digest):
+            raise OAuthStoreError("invalid Keychain v2 chunk manifest checksum")
+        return _ChunkManifest(version="v2", ver_tag=ver_tag, count=count, sha256=digest)
+    if raw.startswith(_KEYCHAIN_CHUNK_PREFIX):
+        count_str = raw[len(_KEYCHAIN_CHUNK_PREFIX) :].strip()
+        if not count_str.isdigit():
+            raise OAuthStoreError("invalid Keychain chunk manifest")
+        count = int(count_str)
+        if count <= 0 or count > 512:
+            raise OAuthStoreError("invalid Keychain chunk count")
+        return _ChunkManifest(version="v1", ver_tag=None, count=count, sha256=None)
+    if raw.startswith("chunked:"):
+        raise OAuthStoreError("unsupported Keychain chunk manifest version")
+    return None
 
 
 def _decode_urlsafe_b64(b64_data: str) -> bytes:
@@ -610,8 +651,10 @@ class MacOSKeychainStore:
     """macOS Keychain token store using stdin-only writes via `/usr/bin/security -i`.
 
     Payloads larger than 2048 base64 characters are transparently split across
-    `<account>#chunk0..N-1` items with a `chunked:v1:<N>` manifest under `<account>`
-    so every `security -i` stdin line stays well below macOS's 4095-byte line limit.
+    versioned `<account>#v<ver>#c0..N-1` items (each prefixed with `b64:` so no
+    `-w` argument ever begins with `-`) with a `chunked:v2:<ver>:<N>:<sha256>`
+    manifest written last under `<account>`. Legacy `chunked:v1:<N>` records are
+    still read and cleaned up transparently.
     """
 
     backend_name = "keychain"
@@ -621,14 +664,40 @@ class MacOSKeychainStore:
         service: str = DEFAULT_KEYCHAIN_SERVICE,
         security_bin: str = "/usr/bin/security",
         runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+        keychain: str | Path | None = None,
     ) -> None:
         self.service = _validate_keychain_identifier(service, "service")
         self.security_bin = security_bin
         self._runner = runner
+        if keychain is not None:
+            kc_str = str(Path(keychain))
+            if not kc_str or _KEYCHAIN_PATH_SAFE_RE.fullmatch(kc_str) is None:
+                raise OAuthStoreError("invalid Keychain path")
+            self._keychain: str | None = kc_str
+        else:
+            self._keychain = None
 
     @staticmethod
     def _chunk_account(safe_account: str, index: int) -> str:
         return f"{safe_account}#chunk{index}"
+
+    @staticmethod
+    def _chunk_account_v2(safe_account: str, ver_tag: str, index: int) -> str:
+        return f"{safe_account}#v{ver_tag}#c{index}"
+
+    def _manifest_chunk_accounts(
+        self,
+        safe_account: str,
+        manifest: _ChunkManifest | None,
+    ) -> list[str]:
+        if manifest is None:
+            return []
+        if manifest.version == "v2" and manifest.ver_tag is not None:
+            return [
+                self._chunk_account_v2(safe_account, manifest.ver_tag, idx)
+                for idx in range(manifest.count)
+            ]
+        return [self._chunk_account(safe_account, idx) for idx in range(manifest.count)]
 
     def _run_security(
         self,
@@ -659,17 +728,18 @@ class MacOSKeychainStore:
             ) from None
 
     def _find_item_raw(self, item_account: str) -> str | None:
-        proc = self._run_security(
-            [
-                self.security_bin,
-                "find-generic-password",
-                "-s",
-                self.service,
-                "-a",
-                item_account,
-                "-w",
-            ]
-        )
+        argv = [
+            self.security_bin,
+            "find-generic-password",
+            "-s",
+            self.service,
+            "-a",
+            item_account,
+            "-w",
+        ]
+        if self._keychain is not None:
+            argv.append(self._keychain)
+        proc = self._run_security(argv)
         if proc.returncode == 44:
             return None
         if proc.returncode != 0:
@@ -684,31 +754,31 @@ class MacOSKeychainStore:
         raw = (proc.stdout or "").strip()
         return raw or None
 
-    def _peek_existing_chunk_count(self, safe_account: str) -> int:
+    def _peek_existing_manifest(self, safe_account: str) -> _ChunkManifest | None:
+        argv = [
+            self.security_bin,
+            "find-generic-password",
+            "-s",
+            self.service,
+            "-a",
+            safe_account,
+            "-w",
+        ]
+        if self._keychain is not None:
+            argv.append(self._keychain)
         try:
-            proc = self._run_security(
-                [
-                    self.security_bin,
-                    "find-generic-password",
-                    "-s",
-                    self.service,
-                    "-a",
-                    safe_account,
-                    "-w",
-                ]
-            )
+            proc = self._run_security(argv)
         except OAuthStoreError:
-            return 0
+            return None
         if proc.returncode != 0:
-            return 0
+            return None
         raw = (proc.stdout or "").strip()
-        if not raw.startswith(_KEYCHAIN_CHUNK_PREFIX):
-            return 0
+        if not raw.startswith("chunked:"):
+            return None
         try:
-            count = _parse_chunk_manifest(raw)
+            return _parse_chunk_manifest(raw)
         except OAuthStoreError:
-            return 0
-        return count or 0
+            return None
 
     def _write_item_raw(
         self,
@@ -718,8 +788,9 @@ class MacOSKeychainStore:
         secrets_to_redact: Iterable[str | None] = (),
         extra_b64_blobs: Iterable[str | None] = (),
     ) -> None:
+        kc_suffix = f" {self._keychain}" if self._keychain is not None else ""
         stdin_line = (
-            f"add-generic-password -U -a {item_account} -s {self.service} -w {value}\n"
+            f"add-generic-password -U -a {item_account} -s {self.service} -w {value}{kc_suffix}\n"
         )
         proc = self._run_security(
             [self.security_bin, "-i"],
@@ -740,16 +811,17 @@ class MacOSKeychainStore:
             )
 
     def _delete_item_raw(self, item_account: str) -> bool:
-        proc = self._run_security(
-            [
-                self.security_bin,
-                "delete-generic-password",
-                "-s",
-                self.service,
-                "-a",
-                item_account,
-            ]
-        )
+        argv = [
+            self.security_bin,
+            "delete-generic-password",
+            "-s",
+            self.service,
+            "-a",
+            item_account,
+        ]
+        if self._keychain is not None:
+            argv.append(self._keychain)
+        proc = self._run_security(argv)
         if proc.returncode == 44:
             return False
         if proc.returncode == 0:
@@ -763,18 +835,24 @@ class MacOSKeychainStore:
             f"failed to delete token from macOS Keychain (exit {proc.returncode}){suffix}"
         )
 
+    def _delete_accounts_best_effort(self, accounts: Iterable[str]) -> None:
+        for acct in accounts:
+            with contextlib.suppress(OAuthStoreError):
+                self._delete_item_raw(acct)
+
     def _write_b64_payload(
         self,
         safe_account: str,
+        raw_bytes: bytes,
         b64_payload: str,
         *,
         single_prefix: str,
         secrets_to_redact: Iterable[str | None],
     ) -> None:
-        old_chunk_count = self._peek_existing_chunk_count(safe_account)
         all_b64_blobs = (b64_payload, f"{single_prefix}{b64_payload}")
 
         if len(b64_payload) <= _KEYCHAIN_CHUNK_SIZE:
+            old_manifest = self._peek_existing_manifest(safe_account)
             encoded = f"{single_prefix}{b64_payload}"
             self._write_item_raw(
                 safe_account,
@@ -782,9 +860,9 @@ class MacOSKeychainStore:
                 secrets_to_redact=secrets_to_redact,
                 extra_b64_blobs=all_b64_blobs,
             )
-            for idx in range(old_chunk_count):
-                with contextlib.suppress(OAuthStoreError):
-                    self._delete_item_raw(self._chunk_account(safe_account, idx))
+            self._delete_accounts_best_effort(
+                self._manifest_chunk_accounts(safe_account, old_manifest)
+            )
             return
 
         chunks = [
@@ -792,56 +870,90 @@ class MacOSKeychainStore:
             for i in range(0, len(b64_payload), _KEYCHAIN_CHUNK_SIZE)
         ]
         new_chunk_count = len(chunks)
-        for idx, chunk in enumerate(chunks):
+        if new_chunk_count > MAX_KEYCHAIN_CHUNKS:
+            raise OAuthStoreError(
+                f"Keychain payload requires {new_chunk_count} chunks, exceeding limit of {MAX_KEYCHAIN_CHUNKS}"
+            )
+
+        old_manifest = self._peek_existing_manifest(safe_account)
+        ver = secrets.token_hex(4)
+        while old_manifest is not None and old_manifest.ver_tag == ver:
+            ver = secrets.token_hex(4)
+        digest = hashlib.sha256(raw_bytes).hexdigest()
+
+        written_chunk_accounts: list[str] = []
+        try:
+            for idx, chunk in enumerate(chunks):
+                chunk_acct = self._chunk_account_v2(safe_account, ver, idx)
+                self._write_item_raw(
+                    chunk_acct,
+                    f"b64:{chunk}",
+                    secrets_to_redact=secrets_to_redact,
+                    extra_b64_blobs=all_b64_blobs,
+                )
+                written_chunk_accounts.append(chunk_acct)
+            manifest = f"{_KEYCHAIN_CHUNK_V2_PREFIX}{ver}:{new_chunk_count}:{digest}"
             self._write_item_raw(
-                self._chunk_account(safe_account, idx),
-                chunk,
+                safe_account,
+                manifest,
                 secrets_to_redact=secrets_to_redact,
                 extra_b64_blobs=all_b64_blobs,
             )
-        manifest = f"{_KEYCHAIN_CHUNK_PREFIX}{new_chunk_count}"
-        self._write_item_raw(
-            safe_account,
-            manifest,
-            secrets_to_redact=secrets_to_redact,
-            extra_b64_blobs=all_b64_blobs,
-        )
-        for idx in range(new_chunk_count, old_chunk_count):
-            with contextlib.suppress(OAuthStoreError):
-                self._delete_item_raw(self._chunk_account(safe_account, idx))
+        except Exception:
+            self._delete_accounts_best_effort(written_chunk_accounts)
+            raise
 
-    def _read_reassembled_raw(self, safe_account: str) -> tuple[str | None, bool]:
+        self._delete_accounts_best_effort(
+            self._manifest_chunk_accounts(safe_account, old_manifest)
+        )
+
+    def _read_reassembled_bytes(self, safe_account: str) -> tuple[bytes | None, str | None]:
         raw = self._find_item_raw(safe_account)
         if raw is None:
-            return None, False
-        chunk_count = _parse_chunk_manifest(raw)
-        if chunk_count is None:
-            return raw, False
+            return None, None
+        manifest = _parse_chunk_manifest(raw)
+        if manifest is None:
+            return None, raw
         parts: list[str] = []
-        for idx in range(chunk_count):
-            chunk = self._find_item_raw(self._chunk_account(safe_account, idx))
+        for idx, chunk_acct in enumerate(self._manifest_chunk_accounts(safe_account, manifest)):
+            chunk = self._find_item_raw(chunk_acct)
             if chunk is None:
                 raise OAuthStoreError(
-                    f"missing Keychain chunk {idx} of {chunk_count} for account {safe_account!r}"
+                    f"missing Keychain chunk {idx} of {manifest.count} for account {safe_account!r}"
                 )
+            if chunk.startswith("b64:"):
+                chunk = chunk[4:]
             parts.append(chunk)
-        return "".join(parts), True
+        try:
+            decoded_bytes = _decode_urlsafe_b64("".join(parts))
+        except (ValueError, binascii.Error) as exc:
+            raise OAuthStoreError(
+                f"failed to decode stored Keychain chunks ({type(exc).__name__})"
+            ) from None
+        if manifest.sha256 is not None:
+            actual_digest = hashlib.sha256(decoded_bytes).hexdigest()
+            if not hmac.compare_digest(actual_digest, manifest.sha256):
+                raise OAuthStoreError(
+                    f"Keychain chunk integrity check failed (SHA-256 mismatch) for account {safe_account!r}"
+                )
+        return decoded_bytes, None
 
     def load(self, account: str) -> OAuthTokenRecord | None:
         safe_account = _validate_keychain_identifier(account, "account")
-        raw, was_chunked = self._read_reassembled_raw(safe_account)
-        if raw is None:
+        decoded_bytes, raw_single = self._read_reassembled_bytes(safe_account)
+        if decoded_bytes is None and raw_single is None:
             return None
 
         try:
-            if was_chunked:
-                decoded_bytes = _decode_urlsafe_b64(raw)
-                payload = json.loads(decoded_bytes.decode("utf-8"))
-            elif raw.startswith("b64:"):
-                decoded_bytes = _decode_urlsafe_b64(raw[4:])
+            if decoded_bytes is not None:
                 payload = json.loads(decoded_bytes.decode("utf-8"))
             else:
-                payload = json.loads(raw)
+                assert raw_single is not None
+                if raw_single.startswith("b64:"):
+                    single_bytes = _decode_urlsafe_b64(raw_single[4:])
+                    payload = json.loads(single_bytes.decode("utf-8"))
+                else:
+                    payload = json.loads(raw_single)
         except (ValueError, UnicodeDecodeError, binascii.Error) as exc:
             raise OAuthStoreError(
                 f"failed to decode stored Keychain token ({type(exc).__name__})"
@@ -860,6 +972,7 @@ class MacOSKeychainStore:
         redactions = (record.access_token, record.refresh_token, record.client_secret)
         self._write_b64_payload(
             safe_account,
+            json_bytes,
             b64_payload,
             single_prefix="b64:",
             secrets_to_redact=redactions,
@@ -867,37 +980,40 @@ class MacOSKeychainStore:
 
     def delete(self, account: str) -> bool:
         safe_account = _validate_keychain_identifier(account, "account")
-        old_chunk_count = self._peek_existing_chunk_count(safe_account)
-        for idx in range(old_chunk_count):
-            with contextlib.suppress(OAuthStoreError):
-                self._delete_item_raw(self._chunk_account(safe_account, idx))
+        old_manifest = self._peek_existing_manifest(safe_account)
+        self._delete_accounts_best_effort(
+            self._manifest_chunk_accounts(safe_account, old_manifest)
+        )
         return self._delete_item_raw(safe_account)
 
     def save_raw_secret(self, account: str, secret_str: str) -> None:
         safe_account = _validate_keychain_identifier(account, "account")
         if not isinstance(secret_str, str) or not secret_str:
             raise OAuthStoreError("raw secret must be a non-empty string")
-        b64_payload = base64.urlsafe_b64encode(secret_str.encode("utf-8")).decode("ascii")
+        raw_bytes = secret_str.encode("utf-8")
+        b64_payload = base64.urlsafe_b64encode(raw_bytes).decode("ascii")
         self._write_b64_payload(
             safe_account,
+            raw_bytes,
             b64_payload,
-            single_prefix="rawb64:",
+            single_prefix="b64:",
             secrets_to_redact=(secret_str,),
         )
 
     def load_raw_secret(self, account: str) -> str | None:
         safe_account = _validate_keychain_identifier(account, "account")
-        raw, was_chunked = self._read_reassembled_raw(safe_account)
-        if raw is None:
+        decoded_bytes, raw_single = self._read_reassembled_bytes(safe_account)
+        if decoded_bytes is None and raw_single is None:
             return None
         try:
-            if was_chunked:
-                return _decode_urlsafe_b64(raw).decode("utf-8")
-            if raw.startswith("rawb64:"):
-                return _decode_urlsafe_b64(raw[7:]).decode("utf-8")
-            if raw.startswith("b64:"):
-                return _decode_urlsafe_b64(raw[4:]).decode("utf-8")
-            return raw
+            if decoded_bytes is not None:
+                return decoded_bytes.decode("utf-8")
+            assert raw_single is not None
+            if raw_single.startswith("rawb64:"):
+                return _decode_urlsafe_b64(raw_single[7:]).decode("utf-8")
+            if raw_single.startswith("b64:"):
+                return _decode_urlsafe_b64(raw_single[4:]).decode("utf-8")
+            return raw_single
         except (ValueError, UnicodeDecodeError, binascii.Error) as exc:
             raise OAuthStoreError(
                 f"failed to decode stored Keychain secret ({type(exc).__name__})"
@@ -905,6 +1021,76 @@ class MacOSKeychainStore:
 
     def delete_raw_secret(self, account: str) -> bool:
         return self.delete(account)
+
+
+_CROSS_PROCESS_LOCKS_GUARD = threading.Lock()
+_CROSS_PROCESS_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _ensure_private_parent_dir(parent: Path) -> None:
+    """Create missing parent directories with 0o700 without chmod-ing pre-existing dirs."""
+    if parent.exists():
+        return
+    to_create: list[Path] = []
+    cur = parent
+    while not cur.exists():
+        to_create.append(cur)
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    for created_dir in to_create:
+        with contextlib.suppress(OSError):
+            os.chmod(created_dir, 0o700)
+
+
+@contextlib.contextmanager
+def cross_process_lock(lock_path: Path | str) -> Any:
+    """Acquire an exclusive thread + cross-process flock on a `0o600` lock file.
+
+    Creates missing parent directories with `0o700` without modifying permissions on
+    any pre-existing parent directory. Coordinates offline CLI refreshes and running
+    server refreshes even when credentials are stored in macOS Keychain.
+    """
+    path = Path(lock_path).expanduser()
+    lock_key = os.path.abspath(str(path))
+    with _CROSS_PROCESS_LOCKS_GUARD:
+        tlock = _CROSS_PROCESS_LOCKS.get(lock_key)
+        if tlock is None:
+            tlock = threading.Lock()
+            _CROSS_PROCESS_LOCKS[lock_key] = tlock
+
+    with tlock:
+        try:
+            _ensure_private_parent_dir(path.parent)
+        except OSError as exc:
+            raise OAuthStoreError(
+                f"failed to prepare lock directory {path.parent}: {exc.strerror or type(exc).__name__}"
+            ) from None
+
+        fd: int | None = None
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+            with contextlib.suppress(OSError):
+                os.fchmod(fd, 0o600)
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+        except OSError as exc:
+            if fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+            raise OAuthStoreError(
+                f"failed to acquire lock file {path}: {exc.strerror or type(exc).__name__}"
+            ) from None
+
+        try:
+            yield
+        finally:
+            if fcntl is not None:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                os.close(fd)
 
 
 def _validate_account_name(account: str) -> str:
@@ -1196,16 +1382,147 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     http_error_308 = _reject_redirect
 
 
+def _connect_pinned_ip(
+    ip: str,
+    port: int,
+    timeout: Any,
+    source_address: tuple[str, int] | None = None,
+) -> socket.socket:
+    addr_obj = ipaddress.ip_address(ip)
+    family = socket.AF_INET6 if addr_obj.version == 6 else socket.AF_INET
+    sockaddr = (ip, port, 0, 0) if family == socket.AF_INET6 else (ip, port)
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        if timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+            sock.settimeout(timeout)
+        if source_address:
+            sock.bind(source_address)
+        sock.connect(sockaddr)
+        return sock
+    except BaseException:
+        with contextlib.suppress(OSError):
+            sock.close()
+        raise
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    """HTTPConnection that connects directly to pre-validated IP(s) without re-resolving DNS."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int | None = None,
+        *,
+        pinned_ips: Sequence[str] = (),
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(host, port=port, **kwargs)
+        self._pinned_ips = tuple(pinned_ips)
+
+    def connect(self) -> None:
+        last_exc: OSError | None = None
+        for ip in self._pinned_ips:
+            try:
+                self.sock = _connect_pinned_ip(ip, self.port, self.timeout, self.source_address)
+                break
+            except OSError as exc:
+                last_exc = exc
+        else:
+            if last_exc is not None:
+                raise last_exc
+            raise OSError(f"No validated IP addresses available for {self.host!r}")
+        try:
+            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError as exc:
+            if exc.errno != errno.ENOPROTOOPT:
+                raise
+        if self._tunnel_host:
+            self._tunnel()
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection that connects directly to pre-validated IP(s) while keeping TLS SNI host."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int | None = None,
+        *,
+        pinned_ips: Sequence[str] = (),
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(host, port=port, **kwargs)
+        self._pinned_ips = tuple(pinned_ips)
+
+    def connect(self) -> None:
+        last_exc: OSError | None = None
+        for ip in self._pinned_ips:
+            try:
+                self.sock = _connect_pinned_ip(ip, self.port, self.timeout, self.source_address)
+                break
+            except OSError as exc:
+                last_exc = exc
+        else:
+            if last_exc is not None:
+                raise last_exc
+            raise OSError(f"No validated IP addresses available for {self.host!r}")
+        try:
+            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError as exc:
+            if exc.errno != errno.ENOPROTOOPT:
+                raise
+        if self._tunnel_host:
+            self._tunnel()
+            server_hostname = self._tunnel_host
+        else:
+            server_hostname = self.host
+        try:
+            self.sock = self._context.wrap_socket(self.sock, server_hostname=server_hostname)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                self.sock.close()
+            raise
+
+
+class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, pinned_ips: Sequence[str], debuglevel: int = 0) -> None:
+        super().__init__(debuglevel=debuglevel)
+        self._pinned_ips = tuple(pinned_ips)
+
+    def http_open(self, req: urllib.request.Request) -> Any:
+        return self.do_open(_PinnedHTTPConnection, req, pinned_ips=self._pinned_ips)
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(
+        self,
+        pinned_ips: Sequence[str],
+        context: ssl.SSLContext | None = None,
+        debuglevel: int = 0,
+    ) -> None:
+        super().__init__(debuglevel=debuglevel, context=context)
+        self._pinned_ips = tuple(pinned_ips)
+
+    def https_open(self, req: urllib.request.Request) -> Any:
+        return self.do_open(
+            _PinnedHTTPSConnection,
+            req,
+            context=self._context,
+            pinned_ips=self._pinned_ips,
+        )
+
+
 def _validate_oauth_endpoint_url(
     url: str,
     label: str,
     *,
     resolve_dns: bool = True,
+    allow_loopback: bool = False,
 ) -> str:
     try:
-        validated = validate_discovered_url(url)
+        validated = validate_discovered_url(url, allow_loopback=allow_loopback)
         if resolve_dns:
-            resolve_and_validate_host(validated, allow_private=False)
+            resolve_and_validate_host(validated, allow_private=False, allow_loopback=allow_loopback)
     except ValueError as exc:
         raise OAuthDiscoveryError(f"invalid {label}: {exc}") from None
     return validated
@@ -1225,20 +1542,28 @@ def _urlopen(
     timeout: float,
     ssl_context: ssl.SSLContext | None,
     allow_private: bool = False,
+    allow_loopback: bool = False,
 ) -> Any:
     url = req.full_url
     try:
         if allow_private:
             validate_mcp_url(url, allow_private_https=True)
+            validated_ips = resolve_and_validate_host(
+                url, allow_private=True, allow_loopback=True
+            )
         else:
-            validate_discovered_url(url)
-        resolve_and_validate_host(url, allow_private=allow_private)
+            validate_discovered_url(url, allow_loopback=allow_loopback)
+            validated_ips = resolve_and_validate_host(
+                url, allow_private=False, allow_loopback=allow_loopback
+            )
     except ValueError as exc:
         raise OAuthError(str(exc)) from None
 
     ctx = ssl_context if ssl_context is not None else default_ssl_context()
     opener = urllib.request.build_opener(
-        urllib.request.HTTPSHandler(context=ctx),
+        urllib.request.ProxyHandler({}),
+        _PinnedHTTPHandler(validated_ips),
+        _PinnedHTTPSHandler(validated_ips, context=ctx),
         _NoRedirectHandler(),
     )
     return opener.open(req, timeout=timeout)
@@ -1328,6 +1653,7 @@ def _fetch_json_document(
     *,
     timeout: float,
     ssl_context: ssl.SSLContext | None,
+    allow_loopback: bool = False,
 ) -> Mapping[str, Any] | None:
     req = urllib.request.Request(
         url,
@@ -1335,7 +1661,12 @@ def _fetch_json_document(
         method="GET",
     )
     try:
-        with _urlopen(req, timeout=timeout, ssl_context=ssl_context) as resp:
+        with _urlopen(
+            req,
+            timeout=timeout,
+            ssl_context=ssl_context,
+            allow_loopback=allow_loopback,
+        ) as resp:
             status = getattr(resp, "status", 200)
             if not 200 <= status < 300:
                 return None
@@ -1379,11 +1710,18 @@ def _str_tuple_from_json(value: Any) -> tuple[str, ...]:
 
 def _parse_protected_resource_metadata(
     data: Mapping[str, Any],
+    *,
+    allow_loopback: bool = False,
 ) -> OAuthProtectedResourceMetadata | None:
     resource = _opt_str(data.get("resource"))
     raw_servers = _str_tuple_from_json(data.get("authorization_servers"))
     auth_servers = tuple(
-        _validate_oauth_endpoint_url(s, "authorization_server", resolve_dns=False)
+        _validate_oauth_endpoint_url(
+            s,
+            "authorization_server",
+            resolve_dns=False,
+            allow_loopback=allow_loopback,
+        )
         for s in raw_servers
     )
     scopes_supported = _str_tuple_from_json(data.get("scopes_supported"))
@@ -1401,15 +1739,20 @@ def _parse_server_metadata(
     *,
     expected_issuer: str | None = None,
     allow_unverified_pkce: bool = False,
+    allow_loopback: bool = False,
 ) -> OAuthServerMetadata | None:
     auth_ep = _opt_str(data.get("authorization_endpoint"))
     token_ep = _opt_str(data.get("token_endpoint"))
     if not auth_ep or not token_ep:
         return None
 
-    # S6 + C7: strictly validate all discovered endpoints before accepting them.
-    auth_ep = _validate_oauth_endpoint_url(auth_ep, "authorization_endpoint", resolve_dns=True)
-    token_ep = _validate_oauth_endpoint_url(token_ep, "token_endpoint", resolve_dns=True)
+    # S6 + C7 + R16: strictly validate all discovered endpoints before accepting them.
+    auth_ep = _validate_oauth_endpoint_url(
+        auth_ep, "authorization_endpoint", resolve_dns=True, allow_loopback=allow_loopback
+    )
+    token_ep = _validate_oauth_endpoint_url(
+        token_ep, "token_endpoint", resolve_dns=True, allow_loopback=allow_loopback
+    )
 
     # C5: RFC 8414 §3.3 exact issuer verification.
     meta_issuer = _opt_str(data.get("issuer"))
@@ -1455,10 +1798,14 @@ def _parse_server_metadata(
 
     reg_ep = _opt_str(data.get("registration_endpoint"))
     if reg_ep is not None:
-        reg_ep = _validate_oauth_endpoint_url(reg_ep, "registration_endpoint", resolve_dns=True)
+        reg_ep = _validate_oauth_endpoint_url(
+            reg_ep, "registration_endpoint", resolve_dns=True, allow_loopback=allow_loopback
+        )
     rev_ep = _opt_str(data.get("revocation_endpoint"))
     if rev_ep is not None:
-        rev_ep = _validate_oauth_endpoint_url(rev_ep, "revocation_endpoint", resolve_dns=True)
+        rev_ep = _validate_oauth_endpoint_url(
+            rev_ep, "revocation_endpoint", resolve_dns=True, allow_loopback=allow_loopback
+        )
 
     return OAuthServerMetadata(
         issuer=meta_issuer,
@@ -1491,7 +1838,10 @@ def discover_oauth(
     """Discover RFC 9728 Protected Resource and RFC 8414/OIDC Authorization Server metadata."""
     normalized_mcp_url = normalize_mcp_url(mcp_url)
     mcp_origin, mcp_path = _origin_and_path(normalized_mcp_url)
+    mcp_is_loopback = _is_loopback_url(normalized_mcp_url)
     cleaned_explicit = _opt_str(explicit_resource)
+    root_prm_url = f"{mcp_origin}/.well-known/oauth-protected-resource"
+    normalized_origin_url = normalize_mcp_url(mcp_origin)
 
     www_headers, attempted_urls = _probe_mcp_www_authenticate(
         normalized_mcp_url,
@@ -1509,21 +1859,29 @@ def discover_oauth(
             header_prm,
             "resource_metadata URL",
             resolve_dns=False,
+            allow_loopback=mcp_is_loopback,
         )
         prm_candidates.append(validated_prm)
     if mcp_path:
         prm_candidates.append(f"{mcp_origin}/.well-known/oauth-protected-resource{mcp_path}")
-    prm_candidates.append(f"{mcp_origin}/.well-known/oauth-protected-resource")
+    prm_candidates.append(root_prm_url)
 
     protected_resource: OAuthProtectedResourceMetadata | None = None
     for candidate in _dedupe_urls(prm_candidates):
         attempted_urls.append(candidate)
-        doc = _fetch_json_document(candidate, timeout=timeout, ssl_context=ssl_context)
+        doc = _fetch_json_document(
+            candidate,
+            timeout=timeout,
+            ssl_context=ssl_context,
+            allow_loopback=mcp_is_loopback,
+        )
         if doc is None:
             continue
-        parsed_prm = _parse_protected_resource_metadata(doc)
+        parsed_prm = _parse_protected_resource_metadata(doc, allow_loopback=mcp_is_loopback)
         if parsed_prm is not None:
-            # C8: RFC 9728 §3.3 requires PRM `resource` to match canonical MCP URL.
+            # C8 + R20: RFC 9728 §3.3 requires PRM `resource` to match the resource identifier
+            # corresponding to the PRM URL fetched (path-specific PRM expects full canonical
+            # MCP URL; root PRM accepts either full canonical MCP URL or origin).
             if parsed_prm.resource is not None:
                 try:
                     prm_resource_norm = normalize_mcp_url(parsed_prm.resource)
@@ -1531,7 +1889,10 @@ def discover_oauth(
                     raise OAuthDiscoveryError(
                         f"protected resource metadata contains invalid 'resource' URL: {parsed_prm.resource!r}"
                     ) from None
+                is_root_prm = candidate.rstrip("/") == root_prm_url
                 expected_resources = {normalized_mcp_url}
+                if is_root_prm:
+                    expected_resources.add(normalized_origin_url)
                 if cleaned_explicit is not None:
                     with contextlib.suppress(OAuthDiscoveryError):
                         expected_resources.add(normalize_mcp_url(cleaned_explicit))
@@ -1564,13 +1925,19 @@ def discover_oauth(
     server_metadata: OAuthServerMetadata | None = None
     for candidate in _dedupe_urls(as_candidates):
         attempted_urls.append(candidate)
-        doc = _fetch_json_document(candidate, timeout=timeout, ssl_context=ssl_context)
+        doc = _fetch_json_document(
+            candidate,
+            timeout=timeout,
+            ssl_context=ssl_context,
+            allow_loopback=mcp_is_loopback,
+        )
         if doc is None:
             continue
         parsed_as = _parse_server_metadata(
             doc,
             expected_issuer=as_url,
             allow_unverified_pkce=allow_unverified_pkce,
+            allow_loopback=mcp_is_loopback,
         )
         if parsed_as is not None:
             server_metadata = parsed_as
@@ -1619,13 +1986,18 @@ def register_client(
     redirect_uri: str,
     server_metadata: OAuthServerMetadata,
     client_name: str = "databeets-bouncer",
+    allow_loopback: bool = False,
     timeout: float = 15.0,
     ssl_context: ssl.SSLContext | None = None,
 ) -> tuple[str, str | None, str]:
     """Perform RFC 7591 OAuth Dynamic Client Registration (public PKCE native client by default)."""
     try:
-        registration_endpoint = validate_discovered_url(registration_endpoint)
-        resolve_and_validate_host(registration_endpoint, allow_private=False)
+        registration_endpoint = validate_discovered_url(
+            registration_endpoint, allow_loopback=allow_loopback
+        )
+        resolve_and_validate_host(
+            registration_endpoint, allow_private=False, allow_loopback=allow_loopback
+        )
     except ValueError as exc:
         raise OAuthError(
             f"invalid registration_endpoint {registration_endpoint!r}: {exc}; pass --client-id"
@@ -1661,7 +2033,12 @@ def register_client(
     )
 
     try:
-        with _urlopen(req, timeout=timeout, ssl_context=ssl_context) as resp:
+        with _urlopen(
+            req,
+            timeout=timeout,
+            ssl_context=ssl_context,
+            allow_loopback=allow_loopback,
+        ) as resp:
             status = getattr(resp, "status", 200)
             raw = resp.read(_MAX_HTTP_BYTES)
     except urllib.error.HTTPError as exc:
@@ -1928,6 +2305,7 @@ def _request_token_grant(
     is_refresh: bool,
     timeout: float,
     ssl_context: ssl.SSLContext | None,
+    allow_loopback: bool = False,
     extra_secrets: Iterable[str | None] = (),
 ) -> Mapping[str, Any]:
     body_params = dict(form_params)
@@ -1970,7 +2348,12 @@ def _request_token_grant(
 
     action_label = "OAuth token refresh" if is_refresh else "OAuth token exchange"
     try:
-        with _urlopen(req, timeout=timeout, ssl_context=ssl_context) as resp:
+        with _urlopen(
+            req,
+            timeout=timeout,
+            ssl_context=ssl_context,
+            allow_loopback=allow_loopback,
+        ) as resp:
             status = getattr(resp, "status", 200)
             raw = resp.read(_MAX_HTTP_BYTES)
     except urllib.error.HTTPError as exc:
@@ -2117,6 +2500,7 @@ def exchange_code(
         is_refresh=False,
         timeout=timeout,
         ssl_context=ssl_context,
+        allow_loopback=_is_loopback_url(canonical_mcp_url),
         extra_secrets=(code, code_verifier),
     )
 
@@ -2191,6 +2575,7 @@ def start_oauth_flow(
             discovery.server.registration_endpoint,
             redirect_uri=redirect_uri,
             server_metadata=discovery.server,
+            allow_loopback=_is_loopback_url(discovery.mcp_url),
             timeout=timeout,
             ssl_context=ssl_context,
         )
@@ -2236,6 +2621,7 @@ def complete_oauth_flow(
     code: str,
     *,
     iss: str | None = None,
+    allow_missing_iss: bool = False,
     store: OAuthTokenStore | None = None,
     account: str | None = None,
     timeout: float = 15.0,
@@ -2249,7 +2635,7 @@ def complete_oauth_flow(
     if clock() > flow.expires_at:
         raise OAuthError("OAuth authorization flow expired; please restart login")
 
-    # C5 / RFC 9207: verify callback `iss` parameter when provided or required by AS metadata.
+    # C5 + R20 / RFC 9207: verify callback `iss` parameter when provided or required by AS metadata.
     expected_iss = flow.expected_issuer or flow.issuer
     cleaned_iss = iss.strip() if isinstance(iss, str) and iss.strip() else None
     if cleaned_iss is not None:
@@ -2257,7 +2643,7 @@ def complete_oauth_flow(
             raise OAuthError("OAuth callback included 'iss' parameter but expected issuer is unknown")
         if not hmac.compare_digest(cleaned_iss, expected_iss):
             raise OAuthError("OAuth callback 'iss' parameter does not match expected issuer")
-    elif flow.require_iss_param:
+    elif flow.require_iss_param and not allow_missing_iss:
         raise OAuthError("OAuth callback is missing required 'iss' parameter (RFC 9207)")
 
     record = exchange_code(
@@ -2339,6 +2725,7 @@ def refresh_token_ex(
         is_refresh=True,
         timeout=timeout,
         ssl_context=ssl_context,
+        allow_loopback=_is_loopback_url(record.mcp_url),
         extra_secrets=(record.access_token, record.refresh_token),
     )
 
@@ -2429,6 +2816,7 @@ def login_provider(
     url_callback: Callable[[str], Any] | None = None,
     explicit_resource: str | None = None,
     allow_unverified_pkce: bool = False,
+    allow_missing_iss: bool = False,
     timeout: float = 15.0,
     login_timeout: float = 180.0,
     ssl_context: ssl.SSLContext | None = None,
@@ -2497,6 +2885,7 @@ def login_provider(
         flow,
         auth_code,
         iss=cb_params.get("iss"),
+        allow_missing_iss=allow_missing_iss,
         store=store,
         account=provider,
         timeout=timeout,
@@ -2512,6 +2901,7 @@ __all__ = [
     "FileTokenStore",
     "InMemoryTokenStore",
     "LoopbackCallbackServer",
+    "MAX_KEYCHAIN_CHUNKS",
     "MacOSKeychainStore",
     "OAuthDiscoveryError",
     "OAuthDiscoveryResult",
@@ -2527,6 +2917,7 @@ __all__ = [
     "build_authorization_url",
     "build_token_store",
     "complete_oauth_flow",
+    "cross_process_lock",
     "default_ssl_context",
     "default_token_file",
     "discover_oauth",

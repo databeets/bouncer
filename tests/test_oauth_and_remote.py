@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import fcntl
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -61,7 +62,7 @@ class _MockRemoteOAuthMcpServer(ThreadingHTTPServer):
 
     allow_reuse_address = True
     daemon_threads = True
-    request_queue_size = 64
+    request_queue_size = 128
 
     def __init__(self, *, provider_label: str = "linear", use_sse: bool = True) -> None:
         self.provider_label = provider_label
@@ -583,10 +584,20 @@ class OAuthAndRemoteTests(unittest.TestCase):
             slug_url = f"{broker.base_url}/mcp/{grant['token']}"
             admin_hdr = {"Authorization": f"Bearer {admin_secret}"}
 
-            # GET -> 405, DELETE -> 204, invalid slug -> 401.
-            st_get, hdrs, _, _ = http_json_request("GET", slug_url)
-            self.assertEqual(st_get, 405)
-            self.assertIn("POST", hdrs.get("allow", ""))
+            # P1: Authenticated GET /mcp/<slug> opens SSE stream (200 text/event-stream);
+            # DELETE -> 204; invalid slug -> 401.
+            parsed_slug = urlsplit(slug_url)
+            sse_conn = http.client.HTTPConnection(parsed_slug.hostname or "127.0.0.1", parsed_slug.port or 80, timeout=5.0)
+            try:
+                sse_conn.request("GET", parsed_slug.path)
+                sse_resp = sse_conn.getresponse()
+                self.assertEqual(sse_resp.status, 200)
+                self.assertIn("text/event-stream", sse_resp.getheader("Content-Type", ""))
+                first_line = sse_resp.fp.readline()
+                self.assertEqual(first_line, b": connected\n")
+            finally:
+                sse_conn.close()
+
             st_del, _, _, _ = http_json_request("DELETE", slug_url)
             self.assertEqual(st_del, 204)
             st_bad, _, bad_body, _ = http_json_request(
@@ -636,7 +647,8 @@ class OAuthAndRemoteTests(unittest.TestCase):
             )
             self.assertEqual(st_deny, 200)
             assert deny_body is not None
-            self.assertEqual(deny_body["error"]["code"], ERR_TOOL_DENIED)
+            self.assertTrue(deny_body["result"]["isError"])
+            self.assertIn("linear__delete_issue", deny_body["result"]["content"][0]["text"])
 
             # Shadow mode passes annotated read tools through and intercepts unannotated/write tools (S2/D2).
             st_read, _, read_body, _ = http_json_request(
@@ -660,7 +672,10 @@ class OAuthAndRemoteTests(unittest.TestCase):
             )
             self.assertEqual(st_sh, 200)
             assert sh_body is not None
-            self.assertTrue(sh_body["result"]["structuredContent"]["shadow"])
+            self.assertFalse(sh_body["result"]["isError"])
+            self.assertNotIn("structuredContent", sh_body["result"])
+            self.assertIn("[SHADOW MODE]", sh_body["result"]["content"][0]["text"])
+            self.assertIn("linear__create_issue", sh_body["result"]["content"][0]["text"])
 
             # HTTP 404 session-expired triggers automatic re-init once and retries cleanly.
             self.remote.expire_next_session = True
@@ -690,7 +705,7 @@ class OAuthAndRemoteTests(unittest.TestCase):
             self.assertNotEqual(persisted.access_token, old_access)
             self.assertEqual(persisted.access_token, self.remote.valid_access_token)
 
-            # Unrecoverable refresh failure -> -32004 needs-auth with CLI hint.
+            # Unrecoverable refresh failure -> MCP tool result with isError=True + CLI hint (P3).
             self.remote.valid_access_token = "lin_at_unreachable_now"
             self.remote.revoke_refresh = True
             st_na, _, na_body, _ = http_json_request(
@@ -700,8 +715,10 @@ class OAuthAndRemoteTests(unittest.TestCase):
             )
             self.assertEqual(st_na, 200)
             assert na_body is not None
-            self.assertEqual(na_body["error"]["code"], ERR_NEEDS_AUTH)
-            self.assertIn("bouncer auth login linear", na_body["error"]["data"]["hint"])
+            self.assertTrue(na_body["result"]["isError"])
+            na_text = na_body["result"]["content"][0]["text"]
+            self.assertIn("needs-auth", na_text)
+            self.assertIn("bouncer auth login linear", na_text)
 
             # Revoke grant -> immediately 401.
             http_json_request("DELETE", f"{broker.base_url}/admin/grants/{grant['grant_id']}", headers=admin_hdr)
@@ -808,6 +825,8 @@ class OAuthAndRemoteTests(unittest.TestCase):
     def test_07_cli_auth_set_status_logout_file_store(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             tf = str(Path(tmpdir) / "tokens.json")
+            cfg_file = str(Path(tmpdir) / "bouncer.toml")
+            sock_file = str(Path(tmpdir) / "bouncer.sock")
             old_stdin = sys.stdin
             try:
                 sys.stdin = io.StringIO("ghp_synthetic_test_token_123456\n")
@@ -815,7 +834,15 @@ class OAuthAndRemoteTests(unittest.TestCase):
                 old_stdout = sys.stdout
                 try:
                     sys.stdout = out
-                    rc = cli_main(["auth", "set", "github", "--token-stdin", "--url", "https://api.githubcopilot.com/mcp", "--token-store", "file", "--token-file", tf])
+                    rc = cli_main([
+                        "auth", "set", "github",
+                        "--token-stdin",
+                        "--url", "https://api.githubcopilot.com/mcp",
+                        "--config", cfg_file,
+                        "--socket-path", sock_file,
+                        "--token-store", "file",
+                        "--token-file", tf,
+                    ])
                 finally:
                     sys.stdout = old_stdout
             finally:
@@ -827,7 +854,12 @@ class OAuthAndRemoteTests(unittest.TestCase):
             old_stdout = sys.stdout
             try:
                 sys.stdout = out2
-                rc2 = cli_main(["auth", "status", "github", "--token-store", "file", "--token-file", tf])
+                rc2 = cli_main([
+                    "auth", "status", "github",
+                    "--config", cfg_file,
+                    "--token-store", "file",
+                    "--token-file", tf,
+                ])
             finally:
                 sys.stdout = old_stdout
             self.assertEqual(rc2, 0)
@@ -840,14 +872,32 @@ class OAuthAndRemoteTests(unittest.TestCase):
             old_stdout = sys.stdout
             try:
                 sys.stdout = out3
-                rc3 = cli_main(["auth", "logout", "github", "--token-store", "file", "--token-file", tf])
+                rc3 = cli_main([
+                    "auth", "logout", "github",
+                    "--config", cfg_file,
+                    "--socket-path", sock_file,
+                    "--token-store", "file",
+                    "--token-file", tf,
+                ])
             finally:
                 sys.stdout = old_stdout
             self.assertEqual(rc3, 0)
             self.assertTrue(json.loads(out3.getvalue())["deleted"])
 
-            rc4 = cli_main(["auth", "status", "github", "--token-store", "file", "--token-file", tf])
+            out4 = io.StringIO()
+            old_stdout = sys.stdout
+            try:
+                sys.stdout = out4
+                rc4 = cli_main([
+                    "auth", "status", "github",
+                    "--config", cfg_file,
+                    "--token-store", "file",
+                    "--token-file", tf,
+                ])
+            finally:
+                sys.stdout = old_stdout
             self.assertEqual(rc4, 1)
+            self.assertFalse(json.loads(out4.getvalue())["authenticated"])
 
     def test_08_s4_oauth_redirects_blocked_zero_requests_to_target(self) -> None:
         target_hits: list[str] = []
@@ -1023,11 +1073,18 @@ class OAuthAndRemoteTests(unittest.TestCase):
         for line in seen_stdin_lines:
             self.assertLessEqual(len(line.encode("utf-8")), 4095)
 
-        # Manifest stored under "linear", chunks under "linear#chunk<i>".
+        # R7: Versioned chunked:v2:<ver>:<N>:<sha256> manifest under "linear", chunks under "linear#v<ver>#c<i>" with b64: prefix.
         manifest = items[("databeets.bouncer.test", "linear")]
-        self.assertTrue(manifest.startswith("chunked:v1:"))
-        chunk_count = int(manifest.split(":")[-1])
+        self.assertTrue(manifest.startswith("chunked:v2:"))
+        parts = manifest.split(":")
+        self.assertEqual(len(parts), 5)
+        ver_tag = parts[2]
+        chunk_count = int(parts[3])
         self.assertGreater(chunk_count, 4)
+        self.assertEqual(len(parts[4]), 64)
+        for idx in range(chunk_count):
+            chunk_val = items[("databeets.bouncer.test", f"linear#v{ver_tag}#c{idx}")]
+            self.assertTrue(chunk_val.startswith("b64:"))
 
         # Round-trip load reconstructs exact record.
         self.assertEqual(kc.load("linear"), big_rec)
@@ -1037,7 +1094,7 @@ class OAuthAndRemoteTests(unittest.TestCase):
         kc.save("linear", small_rec)
         self.assertTrue(items[("databeets.bouncer.test", "linear")].startswith("b64:"))
         for idx in range(chunk_count):
-            self.assertNotIn(("databeets.bouncer.test", f"linear#chunk{idx}"), items)
+            self.assertNotIn(("databeets.bouncer.test", f"linear#v{ver_tag}#c{idx}"), items)
         self.assertEqual(kc.load("linear"), small_rec)
 
         # Saving big again and deleting removes manifest AND all chunks.

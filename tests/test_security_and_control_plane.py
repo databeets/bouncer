@@ -103,6 +103,7 @@ class _CustomMockMcpServer(ThreadingHTTPServer):
 
     allow_reuse_address = True
     daemon_threads = True
+    request_queue_size = 128
 
     def __init__(
         self,
@@ -251,7 +252,7 @@ class _CustomMockMcpServer(ThreadingHTTPServer):
         return f"http://{host}:{port}"
 
     def start_background(self) -> threading.Thread:
-        t = threading.Thread(target=self.serve_forever, daemon=True)
+        t = threading.Thread(target=lambda: self.serve_forever(poll_interval=0.05), daemon=True)
         t.start()
         return t
 
@@ -261,6 +262,7 @@ class _RedirectCollectorServer(ThreadingHTTPServer):
 
     allow_reuse_address = True
     daemon_threads = True
+    request_queue_size = 128
 
     def __init__(self) -> None:
         self.received: list[dict[str, str]] = []
@@ -321,11 +323,11 @@ class SecurityAndControlPlaneTests(unittest.TestCase):
             port = broker.server_address[1]
             same_origin = f"http://127.0.0.1:{port}"
 
-            # 1. Unauthenticated GET / serves login gate with ZERO admin secret.
+            # 1. Unauthenticated GET / serves SPA shell with ZERO embedded admin secret (E1/R1).
             st_gate, _, raw_gate = _raw_http("GET", f"{broker.base_url}/")
             self.assertEqual(st_gate, 200)
             gate_html = raw_gate.decode("utf-8")
-            self.assertIn("Sign in to bouncer", gate_html)
+            self.assertIn("bouncer ui", gate_html)
             self.assertNotIn(admin_secret, gate_html)
             self.assertNotIn("innerHTML", gate_html)
 
@@ -374,44 +376,75 @@ class SecurityAndControlPlaneTests(unittest.TestCase):
             code = code_body["code"]
             self.assertIn(code, code_body["login_url"])
 
-            # 5. GET /login?code=... sets HttpOnly; SameSite=Strict cookie and is single-use.
+            # 5. E1/R1: GET /login?code=... redirects to /#code=... with ZERO Set-Cookie header!
             st_login, login_hdrs, _ = _raw_http("GET", f"{broker.base_url}/login?code={code}")
             self.assertEqual(st_login, 302)
-            self.assertEqual(login_hdrs.get("location"), "/")
-            set_cookie = login_hdrs.get("set-cookie", "")
-            self.assertIn("bouncer_session=", set_cookie)
-            self.assertIn("HttpOnly", set_cookie)
-            self.assertIn("SameSite=Strict", set_cookie)
-            cookie_hdr = set_cookie.split(";", 1)[0].strip()
+            self.assertEqual(login_hdrs.get("location"), f"/#code={code}")
+            self.assertNotIn("set-cookie", login_hdrs)
+
+            # POST /admin/session/exchange requires same-origin Origin and consumes code once -> Bearer session_token.
+            st_ex_no_orig, _, _ = _raw_http(
+                "POST",
+                f"{broker.base_url}/admin/session/exchange",
+                body={"code": code},
+            )
+            self.assertEqual(st_ex_no_orig, 403)
+
+            st_ex, _, ex_raw = _raw_http(
+                "POST",
+                f"{broker.base_url}/admin/session/exchange",
+                body={"code": code},
+                headers={"Origin": same_origin},
+            )
+            self.assertEqual(st_ex, 200)
+            ex_body = json.loads(ex_raw.decode("utf-8"))
+            session_token = ex_body["session_token"]
+            self.assertTrue(session_token)
+            self.assertNotEqual(session_token, admin_secret)
+            session_hdr = {"Authorization": f"Bearer {session_token}"}
 
             # Replaying the exact same login code fails with 401.
-            st_replay, _, replay_raw = _raw_http("GET", f"{broker.base_url}/login?code={code}")
+            st_replay, _, replay_raw = _raw_http(
+                "POST",
+                f"{broker.base_url}/admin/session/exchange",
+                body={"code": code},
+                headers={"Origin": same_origin},
+            )
             self.assertEqual(st_replay, 401)
             self.assertNotIn(admin_secret, replay_raw.decode("utf-8"))
 
-            # Cookie cannot mint a new login-code (allow_cookie=False on /admin/ui/login-code).
-            st_cookie_code, _, _ = _raw_http(
+            # Cookie-only request is ALWAYS refused 401 on admin routes (E1/R1).
+            st_cookie_only, _, _ = _raw_http(
+                "GET",
+                f"{broker.base_url}/admin/overview",
+                headers={"Cookie": f"bouncer_session={session_token}"},
+            )
+            self.assertEqual(st_cookie_only, 401)
+
+            # Session token cannot mint a new login-code (allow_session=False -> 403).
+            st_sess_code, _, _ = _raw_http(
                 "POST",
                 f"{broker.base_url}/admin/ui/login-code",
                 body={},
-                headers={"Cookie": cookie_hdr, "Origin": same_origin},
+                headers={**session_hdr, "Origin": same_origin},
             )
-            self.assertEqual(st_cookie_code, 401)
+            self.assertEqual(st_sess_code, 403)
 
-            # 6. Authenticated GET / serves full dashboard with ZERO embedded admin secret.
-            st_dash, _, raw_dash = _raw_http("GET", f"{broker.base_url}/", headers={"Cookie": cookie_hdr})
+            # 6. GET / serves SPA dashboard with ZERO embedded admin secret or session token.
+            st_dash, _, raw_dash = _raw_http("GET", f"{broker.base_url}/")
             self.assertEqual(st_dash, 200)
             dash_html = raw_dash.decode("utf-8")
             self.assertIn("<dialog", dash_html)
             self.assertNotIn(admin_secret, dash_html)
+            self.assertNotIn(session_token, dash_html)
             self.assertNotIn("innerHTML", dash_html)
 
-            # 7. Cookie mutations REQUIRE same-origin Origin header (missing or foreign -> 403; same-origin -> 200).
+            # 7. Session mutations REQUIRE same-origin Origin header (missing or foreign -> 403; same-origin -> 200).
             st_no_orig, _, _ = _raw_http(
                 "PATCH",
                 f"{broker.base_url}/admin/grants/{grant['grant_id']}",
                 body={"mode": "shadow"},
-                headers={"Cookie": cookie_hdr},
+                headers=session_hdr,
             )
             self.assertEqual(st_no_orig, 403)
             self.assertEqual(broker.core._grants_by_id[grant["grant_id"]].mode, "readonly")
@@ -420,7 +453,7 @@ class SecurityAndControlPlaneTests(unittest.TestCase):
                 "PATCH",
                 f"{broker.base_url}/admin/grants/{grant['grant_id']}",
                 body={"mode": "shadow"},
-                headers={"Cookie": cookie_hdr, "Origin": "https://evil.example"},
+                headers={**session_hdr, "Origin": "https://evil.example"},
             )
             self.assertEqual(st_bad_orig, 403)
 
@@ -428,30 +461,28 @@ class SecurityAndControlPlaneTests(unittest.TestCase):
                 "PATCH",
                 f"{broker.base_url}/admin/grants/{grant['grant_id']}",
                 body={"mode": "shadow"},
-                headers={"Cookie": cookie_hdr, "Origin": same_origin},
+                headers={**session_hdr, "Origin": same_origin},
             )
             self.assertEqual(st_ok_orig, 200)
             self.assertEqual(json.loads(raw_ok.decode("utf-8"))["mode"], "shadow")
 
-            # 8. POST /admin/logout invalidates the session cookie immediately.
-            st_lo, lo_hdrs, lo_raw = _raw_http(
+            # 8. POST /admin/logout invalidates the Bearer session token immediately.
+            st_lo, _, lo_raw = _raw_http(
                 "POST",
                 f"{broker.base_url}/admin/logout",
                 body={},
-                headers={"Cookie": cookie_hdr, "Origin": same_origin},
+                headers={**session_hdr, "Origin": same_origin},
             )
             self.assertEqual(st_lo, 200)
-            self.assertTrue(json.loads(lo_raw.decode("utf-8"))["logged_out"])
-            self.assertIn("Max-Age=0", lo_hdrs.get("set-cookie", ""))
+            lo_body = json.loads(lo_raw.decode("utf-8"))
+            self.assertTrue(lo_body["logged_out"])
+            self.assertTrue(lo_body["session_revoked"])
 
-            # Old cookie is rejected on /admin/overview and GET / falls back to login gate.
+            # Revoked session token is immediately rejected 401 on /admin/overview.
             st_after_ov, _, _ = _raw_http(
-                "GET", f"{broker.base_url}/admin/overview", headers={"Cookie": cookie_hdr}
+                "GET", f"{broker.base_url}/admin/overview", headers=session_hdr
             )
             self.assertEqual(st_after_ov, 401)
-            st_after_ui, _, after_html = _raw_http("GET", f"{broker.base_url}/", headers={"Cookie": cookie_hdr})
-            self.assertEqual(st_after_ui, 200)
-            self.assertIn("Sign in to bouncer", after_html.decode("utf-8"))
         finally:
             broker.shutdown()
             broker.server_close()
@@ -572,7 +603,10 @@ class SecurityAndControlPlaneTests(unittest.TestCase):
                 )
                 self.assertEqual(st_c, 200)
                 assert body_c is not None
-                self.assertTrue(body_c["result"]["structuredContent"]["shadow"])
+                self.assertFalse(body_c["result"]["isError"])
+                self.assertNotIn("structuredContent", body_c["result"])
+                self.assertIn("[SHADOW MODE]", body_c["result"]["content"][0]["text"])
+                self.assertIn(dangerous, body_c["result"]["content"][0]["text"])
             self.assertEqual(upstream.calls, [])
 
             # explicit_read_op & annotated_read pass through.
@@ -739,9 +773,10 @@ class SecurityAndControlPlaneTests(unittest.TestCase):
             )
             self.assertEqual(st, 200)
             assert body is not None
-            self.assertEqual(body["error"]["code"], ERR_UPSTREAM)
-            self.assertIn("127.0.0.1", body["error"]["message"])
-            self.assertIn("redirect", body["error"]["message"].lower())
+            self.assertTrue(body["result"]["isError"])
+            err_text = body["result"]["content"][0]["text"]
+            self.assertIn("127.0.0.1", err_text)
+            self.assertIn("redirect", err_text.lower())
             # Zero requests reached the redirect target!
             self.assertEqual(collector.received, [])
         finally:
@@ -829,7 +864,10 @@ class SecurityAndControlPlaneTests(unittest.TestCase):
             )
             self.assertEqual(st_sh, 200)
             assert sh_body is not None
-            self.assertTrue(sh_body["result"]["structuredContent"]["shadow"])
+            self.assertFalse(sh_body["result"]["isError"])
+            self.assertNotIn("structuredContent", sh_body["result"])
+            self.assertIn("[SHADOW MODE]", sh_body["result"]["content"][0]["text"])
+            self.assertIn("github__create_issue", sh_body["result"]["content"][0]["text"])
             self.assertEqual(evil.calls, [])
             self.assertEqual(gh.calls, [])
 
@@ -981,7 +1019,7 @@ class SecurityAndControlPlaneTests(unittest.TestCase):
             self.assertIsNone(none_body["expires_in_seconds"])
             tok = none_body["token"]
 
-            # S8: Malformed upstream error code returns clean JSON-RPC error without crashing request thread.
+            # S8 / P3: Malformed upstream error code returns clean MCP tool error (isError=True) without crashing request thread.
             st_bad, _, bad_body, _ = http_json_request(
                 "POST",
                 f"{broker.base_url}/mcp/{tok}",
@@ -989,7 +1027,8 @@ class SecurityAndControlPlaneTests(unittest.TestCase):
             )
             self.assertEqual(st_bad, 200)
             assert bad_body is not None
-            self.assertEqual(bad_body["error"]["code"], ERR_UPSTREAM)
+            self.assertTrue(bad_body["result"]["isError"])
+            self.assertIn("malformed upstream code", bad_body["result"]["content"][0]["text"])
 
             # S11: Cross-origin Origin on /mcp (POST & DELETE) returns 403; Origin: null returns 403.
             for origin in ("https://evil.example", "null"):
@@ -1109,7 +1148,7 @@ class SecurityAndControlPlaneTests(unittest.TestCase):
                     self.assertTrue(health["providers"][0]["save_pending"])
                     self.assertTrue(bool(health["providers"][0]["save_error"]))
 
-                    # Store recovers; next call flushes pending save without hitting AS again!
+                    # Store recovers; R8 off-request-path flush persists pending save without hitting AS again!
                     refreshes_before = sum(
                         1 for r in remote.token_requests if r.get("grant_type") == "refresh_token"
                     )
@@ -1127,6 +1166,8 @@ class SecurityAndControlPlaneTests(unittest.TestCase):
                     self.assertEqual(st_call, 200)
                     assert call_body is not None
                     self.assertIn("result", call_body)
+                    remaining = srv1.core.flush_pending_saves()
+                    self.assertEqual(remaining, 0)
                     refreshes_after = sum(
                         1 for r in remote.token_requests if r.get("grant_type") == "refresh_token"
                     )
@@ -1142,13 +1183,13 @@ class SecurityAndControlPlaneTests(unittest.TestCase):
                     srv1.shutdown()
                     srv1.server_close()
 
-                # --- C4: CLI `bouncer auth refresh` coordinates through running server (`via_server=True`)
-                #         followed by server refresh succeeding with zero split-brain!
+                # --- C4 / E2 / R5: CLI `bouncer auth refresh` coordinates through running server over Unix socket
+                #         (`via_server=True`) followed by server refresh succeeding with zero split-brain!
                 token_file_c4 = td / "tokens-c4.json"
                 cfg_path_c4 = td / "bouncer.toml"
+                sock_path_c4 = td / "bouncer.sock"
                 store_c4 = FileTokenStore(token_file_c4)
                 admin_c4 = f"adm_{secrets.token_urlsafe(24)}"
-                store_c4.save_raw_secret("_admin", admin_c4)
                 rec_c4 = OAuthTokenRecord(
                     mcp_url=f"{remote.base_url}/mcp",
                     access_token=remote.valid_access_token,
@@ -1167,6 +1208,7 @@ class SecurityAndControlPlaneTests(unittest.TestCase):
                     admin_secret=admin_c4,
                     token_store=store_c4,
                     config_path=cfg_path_c4,
+                    socket_path=sock_path_c4,
                     providers=[
                         ProviderConfig(
                             name="linear",
@@ -1181,7 +1223,11 @@ class SecurityAndControlPlaneTests(unittest.TestCase):
                     srv2.core.register_oauth_record("local", "linear", rec_c4)
                     save_config(
                         BouncerConfig(
-                            server=ServerConfig(host="127.0.0.1", port=srv2.server_address[1]),
+                            server=ServerConfig(
+                                host="127.0.0.1",
+                                port=srv2.server_address[1],
+                                socket_path=str(sock_path_c4),
+                            ),
                             providers={
                                 "linear": ProviderEntry(name="linear", url=f"{remote.base_url}/mcp", auth="oauth")
                             },
@@ -1200,6 +1246,8 @@ class SecurityAndControlPlaneTests(unittest.TestCase):
                                 "linear",
                                 "--config",
                                 str(cfg_path_c4),
+                                "--socket-path",
+                                str(sock_path_c4),
                                 "--token-store",
                                 "file",
                                 "--token-file",
@@ -1496,6 +1544,17 @@ class SecurityAndControlPlaneTests(unittest.TestCase):
             names3 = sorted(t["name"] for t in body3["result"]["tools"])
             self.assertIn("slow__slow_read", names3)
             self.assertIn("fast__fast_read", names3)
+            # R10: Stale-while-revalidate runs the expired provider refresh asynchronously;
+            # wait deterministically for the background refresh to complete and record discovery_error.
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                with slow.lock:
+                    lc = slow.list_count
+                with broker.core._state_lock:
+                    has_err = bool(broker.core._discovery_errors.get("slow"))
+                if lc >= 2 and has_err:
+                    break
+                time.sleep(0.01)
             self.assertEqual(slow.list_count, 2)
 
             st_h, _, health, _ = http_json_request("GET", f"{broker.base_url}/admin/health", headers=admin_hdr)

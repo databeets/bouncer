@@ -50,6 +50,7 @@ class _ApiKeyMcpServer(ThreadingHTTPServer):
 
     allow_reuse_address = True
     daemon_threads = True
+    request_queue_size = 128
 
     def __init__(self, expected_header: str, expected_value: str) -> None:
         self.expected_header = expected_header
@@ -166,18 +167,25 @@ def _raw_get(url: str, headers: dict[str, str] | None = None) -> tuple[int, dict
 class ConfigAndValidationTests(unittest.TestCase):
     def test_01_provider_name_and_mcp_url_validation(self) -> None:
         self.assertEqual(validate_provider_name("linear"), "linear")
-        self.assertEqual(validate_provider_name("my_mcp-1"), "my_mcp-1")
+        self.assertEqual(validate_provider_name("my-mcp-1"), "my-mcp-1")
         for bad_name in (
             "",
             "Linear",
             "-bad",
+            "bad-",
+            "a--b",
             "_bad",
+            "my_mcp-1",
+            "a_",
             "bad name",
             "bad/name",
             "a" * 65,
             "a__b",
             "linear__prod",
             "foo__",
+            "_admin",
+            "token",
+            "secret",
         ):
             with self.assertRaises(ValueError, msg=bad_name):
                 validate_provider_name(bad_name)
@@ -216,11 +224,16 @@ class ConfigAndValidationTests(unittest.TestCase):
             with self.assertRaises(ValueError, msg=bad_url):
                 validate_mcp_url(bad_url)
 
-        # validate_discovered_url: strict for upstream-learned OAuth URLs
+        # validate_discovered_url: strict for upstream-learned OAuth URLs (R16: blocks loopback unless allow_loopback=True)
         self.assertEqual(validate_discovered_url("https://auth.example.com/token"), "https://auth.example.com/token")
-        self.assertEqual(validate_discovered_url("http://127.0.0.1:9000/token"), "http://127.0.0.1:9000/token")
-        self.assertEqual(validate_discovered_url("http://localhost:9000/token"), "http://localhost:9000/token")
-        self.assertEqual(validate_discovered_url("http://[::1]:9000/token"), "http://[::1]:9000/token")
+        for loopback_disc in (
+            "http://127.0.0.1:9000/token",
+            "http://localhost:9000/token",
+            "http://[::1]:9000/token",
+        ):
+            with self.assertRaises(ValueError, msg=f"loopback should fail by default: {loopback_disc}"):
+                validate_discovered_url(loopback_disc)
+            self.assertEqual(validate_discovered_url(loopback_disc, allow_loopback=True), loopback_disc)
         for bad_disc in (
             "http://192.168.0.2/token",
             "https://192.168.0.2/token",
@@ -727,6 +740,7 @@ class CliSubcommandsTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmpdir:
                 cfg_file = str(Path(tmpdir) / "bouncer.toml")
                 tok_file = str(Path(tmpdir) / "tokens.json")
+                sock_file = str(Path(tmpdir) / "bouncer.sock")
                 secret_key = "sk_cli_secret_value_123456"
 
                 # provider add static with --token-stdin and custom auth header/scheme
@@ -734,6 +748,8 @@ class CliSubcommandsTests(unittest.TestCase):
                     [
                         "--config",
                         cfg_file,
+                        "--socket-path",
+                        sock_file,
                         "provider",
                         "add",
                         "widgets",
@@ -801,6 +817,10 @@ class CliSubcommandsTests(unittest.TestCase):
                         "auth",
                         "refresh",
                         "linear",
+                        "--config",
+                        cfg_file,
+                        "--socket-path",
+                        sock_file,
                         "--token-store",
                         "file",
                         "--token-file",
@@ -825,6 +845,8 @@ class CliSubcommandsTests(unittest.TestCase):
                         "--keep-credentials",
                         "--config",
                         cfg_file,
+                        "--socket-path",
+                        sock_file,
                         "--token-store",
                         "file",
                         "--token-file",
@@ -837,25 +859,34 @@ class CliSubcommandsTests(unittest.TestCase):
                 self.assertFalse(rm_obj["credentials_deleted"])
                 self.assertIsNotNone(fs.load("widgets"))
 
-                # serve parser works with 0 --provider flags, --allow-provider (repeatable & comma-separated), and --no-config / --no-dynamic-providers
+                # R14: serve parser works with 0 --provider flags and --no-config / --no-dynamic-providers;
+                # --allow-provider lives on `grant create` (and is rejected on `serve`).
                 parser = build_parser()
                 s_args = parser.parse_args(
                     [
                         "serve",
                         "--no-config",
                         "--no-dynamic-providers",
+                    ]
+                )
+                self.assertEqual(s_args.provider, [])
+                self.assertTrue(s_args.no_config)
+                self.assertTrue(s_args.no_dynamic_providers)
+
+                g_args = parser.parse_args(
+                    [
+                        "grant",
+                        "add",
+                        "dev-agent",
                         "--allow-provider",
                         "linear",
                         "--allow-provider",
                         "github,slack",
                     ]
                 )
-                self.assertEqual(s_args.provider, [])
-                self.assertTrue(s_args.no_config)
-                self.assertTrue(s_args.no_dynamic_providers)
-                self.assertEqual(s_args.allow_provider, ["linear", "github,slack"])
+                self.assertEqual(g_args.allow_provider, ["linear", "github,slack"])
                 self.assertEqual(
-                    _parse_allow_providers(s_args.allow_provider, fallback=["*"]),
+                    _parse_allow_providers(g_args.allow_provider, fallback=["*"]),
                     ["linear", "github", "slack"],
                 )
                 self.assertEqual(_parse_allow_providers(None, fallback=["linear"]), ["linear"])
