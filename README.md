@@ -2,6 +2,8 @@
 
 Local capability-enforcing MCP gateway for AI coding agents (`v0.1.1`).
 
+> **Pre-release (`v0.1.1` / `v0.1.0`):** Active security hardening is in progress. Do not rely on this build as an unattended isolation boundary yet; see the Security Model section below.
+
 `bouncer` runs on `127.0.0.1` between your AI coding harnesses (OpenCode, Claude Code, Codex, Cursor, or local scripts) and upstream MCP servers (Streamable HTTP and supervised local `stdio` subprocesses) as a single credential chokepoint — enforcing per-grant provider and tool allowlists, `readonly` / `shadow` / `live` write controls with ordered per-provider/tool policy rules, OAuth 2.1 + PKCE + DCR with single-flight token refresh, on-disk daily-rotating JSONL audit logs, and OS-backed secret storage.
 
 - **One login, every harness:** Authenticate once per upstream MCP server and hand each harness its own named persistent `/mcp/<grant_token>` URL — no raw OAuth tokens or API keys stored in agent configs.
