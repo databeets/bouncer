@@ -26,8 +26,8 @@ ERR_INTERNAL = -32603
 
 # Bouncer server-defined MCP error codes (-32000..-32099)
 ERR_UNAUTHORIZED = -32001
-ERR_TOOL_DENIED = -32003
-ERR_NEEDS_AUTH = -32004
+# U21: -32003 (tool denied) and -32004 (needs auth) were defined but never sent: a denied or
+# needs-auth tools/call answers with an `isError: true` tool result (P3/D5), so they are gone.
 ERR_UPSTREAM = -32005
 
 _MIN_SECRET_LEN = 8
@@ -417,7 +417,19 @@ class SecretRedactor:
         if not isinstance(value, (dict, list, tuple)):
             return value
 
-        redact_str = self.redact_str
+        # U11: one reply repeats the same short strings many times (tool names, modes, reasons).
+        # redact_str depends only on its argument and this redactor's fixed secret set, so a
+        # memo for the length of this one call returns exactly what a fresh scan would.
+        scan_str = self.redact_str
+        memo: dict[str, str] = {}
+
+        def redact_str(text: str) -> str:
+            hit = memo.get(text)
+            if hit is None:
+                hit = scan_str(text)
+                memo[text] = hit
+            return hit
+
         matcher = self._matcher
         root_holder: list[Any] = [None]
         stack: list[tuple[Any, Any, Any]] = [(root_holder, 0, value)]

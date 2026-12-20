@@ -5,6 +5,9 @@ SAFETY:
 - Creates an isolated throwaway keychain inside a `tempfile.TemporaryDirectory()`.
 - Uses test service name `databeets.bouncer.selftest`.
 - NEVER touches `login.keychain-db` or `databeets.bouncer`.
+- Saves the user keychain search list (`security list-keychains -d user`) first, prints it, and restores
+  it in `finally` if it changed (in case `create-keychain` added the throwaway keychain to it). Ctrl-C and
+  SIGTERM also run the clean-up; after a hard kill, restore the list with the command printed at the start.
 - Unconditionally deletes the throwaway keychain in `finally`.
 
 Usage (run manually by the owner):
@@ -27,6 +30,10 @@ from pathlib import Path
 _SRC_DIR = Path(__file__).resolve().parents[1] / "src"
 if _SRC_DIR.is_dir() and str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
+
+import os  # noqa: E402
+import shlex  # noqa: E402
+import signal  # noqa: E402
 
 from bouncer.oauth import (  # noqa: E402
     MAX_KEYCHAIN_CHUNKS,
@@ -86,6 +93,48 @@ def _list_service_accounts(keychain_path: Path, service: str) -> list[str]:
     return sorted(accounts)
 
 
+def _user_search_list() -> list[str]:
+    """The user keychain search list, as `security list-keychains -d user` prints it (one quoted path a line)."""
+    proc = _run_security([SECURITY_BIN, "list-keychains", "-d", "user"])
+    if proc.returncode != 0:
+        raise RuntimeError(f"list-keychains failed (exit {proc.returncode}): {proc.stderr.strip()}")
+    paths: list[str] = []
+    for line in proc.stdout.splitlines():
+        cleaned = line.strip().strip('"')
+        if cleaned:
+            paths.append(cleaned)
+    return paths
+
+
+def _restore_search_list(saved: list[str]) -> None:
+    """Put the user search list back exactly as saved (only called when it changed)."""
+    proc = _run_security([SECURITY_BIN, "list-keychains", "-d", "user", "-s", *saved])
+    if proc.returncode != 0:
+        print(
+            f"WARNING: could not restore the keychain search list (exit {proc.returncode}): {proc.stderr.strip()}\n"
+            f"Restore it by hand: {SECURITY_BIN} list-keychains -d user -s {' '.join(shlex.quote(p) for p in saved)}",
+            file=sys.stderr,
+        )
+
+
+def _on_signal(signum: int, _frame: object) -> None:
+    # Turn SIGTERM into the same unwinding as Ctrl-C so the `finally` clean-up runs.
+    raise KeyboardInterrupt(f"signal {signum}")
+
+
+_TWO_PROCESS_CHILD = r"""
+import sys
+sys.path.insert(0, sys.argv[1])
+from bouncer.oauth import MacOSKeychainStore, OAuthTokenRecord
+keychain, tag, rounds = sys.argv[2], sys.argv[3], int(sys.argv[4])
+store = MacOSKeychainStore(service=sys.argv[5], security_bin=sys.argv[6], keychain=keychain)
+for i in range(rounds):
+    store.save("twoproc", OAuthTokenRecord(mcp_url="https://mcp.example.com/mcp", access_token=tag * (6000 + 97 * i),
+                                           refresh_token=f"rt_{tag}_{i}", generation=i))
+print("DONE", tag, flush=True)
+"""
+
+
 def _find_raw(keychain_path: Path, service: str, account: str) -> str:
     proc = _run_security(
         [SECURITY_BIN, "find-generic-password", "-s", service, "-a", account, "-w", str(keychain_path)]
@@ -134,6 +183,13 @@ def main() -> int:
         print(f"Missing {SECURITY_BIN}.", file=sys.stderr)
         return 1
 
+    saved_search_list = _user_search_list()
+    print(
+        "Keychain search list saved; if this script is killed hard, restore it with:\n"
+        f"  {SECURITY_BIN} list-keychains -d user -s {' '.join(shlex.quote(p) for p in saved_search_list)}"
+    )
+    old_sigterm = signal.signal(signal.SIGTERM, _on_signal)
+
     with tempfile.TemporaryDirectory(prefix="bouncer-kc-selftest-") as tmpdir:
         tmp_kc = Path(tmpdir) / "selftest.keychain-db"
         kc_password = secrets.token_hex(24)
@@ -181,6 +237,12 @@ def main() -> int:
             assert ver_10k != ver_8k, "expected new version tag on chunked growth"
             assert store.load("selftest") == rec_10k, "10 KB chunked record round-trip mismatch"
             accts_after_10k = _list_service_accounts(tmp_kc, TEST_SERVICE)
+            # The leftover check must be able to see live items, or an empty parse would pass it.
+            live_10k = [f"selftest#v{ver_10k}#c{i}" for i in range(int(manifest_10k.split(":")[3]))]
+            assert "selftest" in accts_after_10k, f"leftover check cannot see the live manifest: {accts_after_10k}"
+            assert all(a in accts_after_10k for a in live_10k), (
+                f"leftover check cannot see the live chunks: {accts_after_10k}"
+            )
             assert not any(f"#v{ver_8k}#" in a for a in accts_after_10k), (
                 f"stale 8 KB chunks left behind: {accts_after_10k}"
             )
@@ -255,12 +317,64 @@ def main() -> int:
             assert not remaining_accts, f"items remained after delete: {remaining_accts}"
             print("[PASS] 7. Delete removes manifest and all chunks cleanly")
 
+            # 8. Manifest write fails after every chunk was written: the old record stays, no new chunk is left.
+            store.save("selftest", rec_8k)
+            manifest_before = _find_raw(tmp_kc, TEST_SERVICE, "selftest")
+
+            class _FailManifestStore(MacOSKeychainStore):
+                def _write_item_raw(self, item_account: str, value: str, **kw: object) -> None:  # type: ignore[override]
+                    if "#" not in item_account and value.startswith("chunked:"):
+                        raise OAuthStoreError("selftest: simulated manifest write failure")
+                    super()._write_item_raw(item_account, value, **kw)  # type: ignore[arg-type]
+
+            failing = _FailManifestStore(service=TEST_SERVICE, security_bin=SECURITY_BIN, keychain=tmp_kc)
+            try:
+                failing.save("selftest", _make_record("F" * 10240))
+                raise AssertionError("expected OAuthStoreError when the manifest write fails")
+            except OAuthStoreError as exc:
+                assert "simulated manifest write failure" in str(exc), f"unexpected error: {exc}"
+            assert _find_raw(tmp_kc, TEST_SERVICE, "selftest") == manifest_before, "manifest changed"
+            assert store.load("selftest") == rec_8k, "old record no longer loads after a failed manifest write"
+            live_8k = int(manifest_before.split(":")[3])
+            chunk_items = [a for a in _list_service_accounts(tmp_kc, TEST_SERVICE) if a.startswith("selftest#")]
+            assert len(chunk_items) == live_8k, f"chunks of the failed save were left behind: {chunk_items}"
+            assert store.delete("selftest") is True
+            print("[PASS] 8. Failed manifest write keeps the old record and leaves no new chunks")
+
+            # 9. Two processes save the same account at once: the record loads and no orphan chunk is left.
+            children = [
+                subprocess.Popen(
+                    [sys.executable, "-c", _TWO_PROCESS_CHILD, str(_SRC_DIR), str(tmp_kc), tag, "6",
+                     TEST_SERVICE, SECURITY_BIN],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                    env={k: v for k, v in os.environ.items() if k != "PYTHONPATH"},
+                )
+                for tag in ("P", "Q")
+            ]
+            for child in children:
+                out, err = child.communicate(timeout=240)
+                assert child.returncode == 0 and "DONE" in out, f"two-process child failed: {err.strip()[-400:]}"
+            final = store.load("twoproc")
+            assert final is not None and final.access_token[0] in "PQ", "two-process record does not load"
+            two_manifest = _find_raw(tmp_kc, TEST_SERVICE, "twoproc")
+            live_two = int(two_manifest.split(":")[3])
+            two_chunks = [a for a in _list_service_accounts(tmp_kc, TEST_SERVICE) if a.startswith("twoproc#")]
+            assert len(two_chunks) == live_two, f"orphan chunks after two-process saves: {two_chunks}"
+            assert store.delete("twoproc") is True
+            assert not _list_service_accounts(tmp_kc, TEST_SERVICE), "items remained after the two-process case"
+            print("[PASS] 9. Two processes saving at once leave a loadable record and no orphan chunks")
+
             print("ALL MACOS KEYCHAIN SELF-TESTS PASSED.")
             return 0
         finally:
             if tmp_kc.exists():
                 with contextlib.suppress(Exception):
                     _run_security([SECURITY_BIN, "delete-keychain", str(tmp_kc)])
+            with contextlib.suppress(Exception):
+                if _user_search_list() != saved_search_list:
+                    _restore_search_list(saved_search_list)
+                    print("Restored the keychain search list.", file=sys.stderr)
+            signal.signal(signal.SIGTERM, old_sigterm)
 
 
 if __name__ == "__main__":

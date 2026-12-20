@@ -29,6 +29,7 @@ import re
 import stat
 import threading
 import time
+import weakref
 from collections import deque
 from collections.abc import Callable
 from datetime import date, datetime, timedelta, timezone
@@ -51,6 +52,15 @@ DEFAULT_MAX_STARTUP_READ_BYTES = 4 * 1024 * 1024
 
 _AUDIT_FILENAME_RE = re.compile(r"^audit-(\d{4}-\d{2}-\d{2})\.jsonl$")
 _DENIED_DECISIONS = frozenset({"deny", "denied", "blocked", "unauthorized", "reject", "rejected"})
+# U13: every decision except these is rate-limited per grant ("" = internal entries without a decision).
+_UNLIMITED_DECISIONS = frozenset({"allowed", "allow", ""})
+DEFAULT_DAY_SHARE_DIVISOR = 8  # U13: today's file may use 1/8 of the folder cap before summaries replace entries
+DEFAULT_SUMMARY_INTERVAL_S = 60.0
+DEFAULT_LOCK_BACKOFF_S = 2.0
+DEFAULT_HEALTH_ERROR_WINDOW_S = 60.0
+_MAX_SUMMARY_KEYS = 32
+_MAX_PENDING_ENTRIES = 512
+_MAX_PENDING_BYTES = 1024 * 1024
 
 _BIDI_CODEPOINTS = frozenset({
     0x061C,  # ARABIC LETTER MARK
@@ -304,6 +314,11 @@ class AuditStore:
         flock_timeout_s: float = DEFAULT_FLOCK_TIMEOUT_S,
         max_startup_read_bytes: int = DEFAULT_MAX_STARTUP_READ_BYTES,
         clock: Callable[[], datetime | date] | None = None,
+        max_day_bytes: int | None = None,
+        summary_interval_s: float = DEFAULT_SUMMARY_INTERVAL_S,
+        lock_backoff_s: float = DEFAULT_LOCK_BACKOFF_S,
+        health_error_window_s: float = DEFAULT_HEALTH_ERROR_WINDOW_S,
+        retry_interval_s: float = DEFAULT_LOCK_BACKOFF_S,
     ) -> None:
         self._audit_dir: Path | None = (
             Path(audit_dir).expanduser() if audit_dir is not None else None
@@ -330,6 +345,34 @@ class AuditStore:
         self._last_write_date: date | None = None
         self._writes_since_size_check: int = 0
         self._bytes_since_size_check: int = 0
+        # U13: per-day share of the folder cap, counted summaries, lock back-off, health on recent errors.
+        if max_day_bytes is None:
+            max_day_bytes = self._max_folder_bytes // DEFAULT_DAY_SHARE_DIVISOR
+        self._max_day_bytes: int = max(0, int(max_day_bytes))
+        self._summary_interval_s: float = max(0.0, float(summary_interval_s))
+        self._lock_backoff_s: float = max(0.0, float(lock_backoff_s))
+        self._health_error_window_s: float = max(0.0, float(health_error_window_s))
+        self._summaries: dict[tuple[str, str, str], dict[str, Any]] = {}
+        self._last_summary_flush: float = time.monotonic()
+        self._summarized_entries: int = 0
+        self._lock_backoff_until: float = 0.0
+        self._pending_payloads: list[bytes] = []
+        self._pending_bytes: int = 0
+        self._dropped_entries: int = 0
+        # V3: entries that found the pending state full (one counter, written once the disk takes writes again),
+        # what a write in progress has taken (for `stats`), and a failed write that left half a line behind.
+        self._overflow: dict[str, Any] | None = None
+        self._inflight_entries: int = 0
+        self._inflight_counts: int = 0
+        self._partial_line: bool = False
+        self._last_error_mono: float | None = None
+        self._last_success_mono: float | None = None
+        self._sticky_error: bool = False
+        # V3 follow-up: after a failed write, a one-shot timer retries what is pending without waiting for the
+        # next decision (`retry_interval_s` <= 0 turns it off). Its delay doubles while retries keep failing.
+        self._retry_interval_s: float = max(0.0, float(retry_interval_s))
+        self._retry_timer: threading.Timer | None = None
+        self._retry_failures: int = 0
 
         if self._audit_dir is not None:
             with self._io_lock:
@@ -406,6 +449,193 @@ class AuditStore:
         self._write_errors += 1
         detail = getattr(exc, "strerror", None) or str(exc) or type(exc).__name__
         self._last_write_error = f"{type(exc).__name__}: {detail}"
+        self._last_error_mono = time.monotonic()
+
+    def _healthy_locked(self) -> bool:
+        """U13: healthy unless an error is recent and no write has succeeded since."""
+        if self._last_error_mono is None:
+            return True
+        if self._last_success_mono is not None and self._last_success_mono >= self._last_error_mono:
+            return True
+        if self._sticky_error:
+            return False
+        if self._has_pending_locked():
+            return False  # V3 follow-up: entries or counts are still only in memory since the failed write
+        return (time.monotonic() - self._last_error_mono) > self._health_error_window_s
+
+    def _has_pending_locked(self) -> bool:
+        return bool(
+            self._pending_payloads or self._overflow is not None or self._summaries
+            or self._inflight_entries or self._inflight_counts
+        )
+
+    def _arm_retry_locked(self) -> None:
+        """V3 follow-up: schedule one retry of the pending state (no-op if one is scheduled or nothing is pending)."""
+        if self._retry_interval_s <= 0 or self._audit_dir is None or self._retry_timer is not None:
+            return
+        if not self._has_pending_locked():
+            return
+        delay = min(60.0, self._retry_interval_s * (2 ** min(self._retry_failures, 6)))
+        delay = max(delay, self._lock_backoff_until - time.monotonic())
+        timer = threading.Timer(delay, AuditStore._retry_from_timer, args=(weakref.ref(self),))
+        timer.daemon = True
+        timer.name = "bouncer-audit-retry"
+        self._retry_timer = timer
+        timer.start()
+
+    @staticmethod
+    def _retry_from_timer(ref: "weakref.ReferenceType[AuditStore]") -> None:
+        store = ref()
+        if store is None:
+            return  # the store is gone; nothing to retry
+        with store._lock:
+            store._retry_timer = None
+            if not store._has_pending_locked():
+                return
+            store._retry_failures += 1  # reset by a successful write
+        store._write_to_disk(None, b"", force_summary=True, ignore_backoff=True)
+
+    @property
+    def healthy(self) -> bool:
+        with self._lock:
+            return self._healthy_locked()
+
+    def _summarize_locked(self, record: dict[str, Any], why: str) -> None:
+        """U13: count an entry that is not written on its own; flushed later as one summary line."""
+        decision = str(record.get("decision") or "")[:64]
+        grant_key = str(record.get("grant_id") or record.get("grant_name") or "_anonymous_")[:128]
+        key = (grant_key, decision, why)
+        agg = self._summaries.get(key)
+        ts = record.get("ts")
+        if not isinstance(ts, (int, float)):
+            ts = time.time()
+        if agg is None:
+            if len(self._summaries) >= 4096:
+                key = ("*", "*", why)
+                agg = self._summaries.get(key)
+            if agg is None:
+                agg = {"count": 0, "first_ts": ts, "last_ts": ts, "tools": [],
+                       "grant_name": record.get("grant_name") if key[0] != "*" else None}
+                self._summaries[key] = agg
+        agg["count"] += 1
+        agg["last_ts"] = ts
+        tool = record.get("tool")
+        if isinstance(tool, str) and tool and len(agg["tools"]) < 5:
+            short = _truncate_utf8(tool, 128)
+            if short not in agg["tools"]:
+                agg["tools"].append(short)
+        self._summarized_entries += 1
+
+    # V3 invariant: memory and disk tell the same story. Every decision given to `append` is counted
+    # exactly once, in one of three places:
+    #   (a) a full entry in the live view (`_entries`): on disk already, or waiting in `_pending_payloads`;
+    #   (b) an unwritten count: `_summaries` (rate limit, day share) or `_overflow` (pending state full);
+    #   (c) the `count` of a summary entry in the live view, which is put there only after its line was written.
+    # Hence live totals + unwritten counts == decisions, and disk totals + pending entries + unwritten counts
+    # == decisions; once a write succeeds with nothing left over, both equal the decisions made, and a restart
+    # reads the same totals back (only what is still pending when the process dies is lost). An entry that the
+    # day share turns into a count is never put in the live view as a full entry (choice: not shown, rather
+    # than shown and marked). State taken for a write is given back unchanged when the write fails, and the
+    # bytes the failed attempt appended are cut off again, so the retry neither loses nor duplicates anything.
+    # Retention and folder-cap pruning and the live view's `max_memory_entries` window are outside this count.
+
+    def _merge_summary_back_locked(self, key: tuple[str, str, str], agg: dict[str, Any]) -> None:
+        """V3: return a count taken for a failed write to `_summaries` (same key bound as `_summarize_locked`)."""
+        cur = self._summaries.get(key)
+        if cur is None and len(self._summaries) >= 4096 and key[0] != "*":
+            key = ("*", "*", key[2])
+            cur = self._summaries.get(key)
+        if cur is None:
+            if key[0] == "*":
+                agg = dict(agg, grant_name=None)
+            self._summaries[key] = agg
+            return
+        cur["count"] += agg["count"]
+        cur["first_ts"] = min(cur["first_ts"], agg["first_ts"])
+        cur["last_ts"] = max(cur["last_ts"], agg["last_ts"])
+        for tool in agg.get("tools") or []:
+            if len(cur["tools"]) >= 5:
+                break
+            if tool not in cur["tools"]:
+                cur["tools"].append(tool)
+
+    def _count_overflow_locked(self, record: dict[str, Any] | None, count: int = 1) -> None:
+        """V3: one counter for entries that found the pending state full; written as a summary line later."""
+        ts = record.get("ts") if isinstance(record, dict) else None
+        if not isinstance(ts, (int, float)):
+            ts = time.time()
+        if self._overflow is None:
+            self._overflow = {"count": 0, "first_ts": ts, "last_ts": ts}
+        self._overflow["count"] += count
+        self._overflow["first_ts"] = min(self._overflow["first_ts"], ts)
+        self._overflow["last_ts"] = max(self._overflow["last_ts"], ts)
+
+    def _take_summaries_locked(
+        self, *, force: bool, merge_all: bool
+    ) -> list[tuple[dict[str, Any], list[tuple[tuple[str, str, str], dict[str, Any]]] | None, dict[str, Any] | None]]:
+        """Detach the counts due now and return `(summary record, summary counts it covers, overflow it covers)`.
+
+        At most `_MAX_SUMMARY_KEYS` + 2 records. The caller writes them and then commits (live view) or gives
+        them back with `_give_back_locked` (V3: nothing is cleared before the bytes are on disk).
+        """
+        out: list[tuple[dict[str, Any], list[tuple[tuple[str, str, str], dict[str, Any]]] | None, dict[str, Any] | None]] = []
+        if self._overflow is not None:
+            ov = self._overflow
+            self._overflow = None
+            out.append(({
+                "ts": time.time(), "decision": "summary", "summary_of": "*", "reason": "pending_overflow",
+                "grant_id": None, "count": ov["count"], "first_ts": ov["first_ts"], "last_ts": ov["last_ts"],
+            }, None, ov))
+        if not self._summaries:
+            return out
+        now = time.monotonic()
+        if not force and (now - self._last_summary_flush) < self._summary_interval_s:
+            return out
+        items = sorted(self._summaries.items(), key=lambda kv: kv[1]["count"], reverse=True)
+        self._summaries = {}
+        keep = [] if merge_all else items[:_MAX_SUMMARY_KEYS]
+        rest = items if merge_all else items[_MAX_SUMMARY_KEYS:]
+        for (grant_key, decision, why), agg in keep:
+            out.append(({
+                "ts": time.time(), "decision": "summary", "summary_of": decision, "reason": why,
+                "grant_id": None if grant_key == "*" else grant_key, "grant_name": agg.get("grant_name"),
+                "count": agg["count"], "first_ts": agg["first_ts"], "last_ts": agg["last_ts"],
+                "tools": list(agg["tools"]),
+            }, [((grant_key, decision, why), agg)], None))
+        if rest:
+            out.append(({
+                "ts": time.time(), "decision": "summary", "summary_of": "*", "reason": "merged",
+                "grant_id": None, "count": sum(a["count"] for _, a in rest),
+                "grants": len({k[0] for k, _ in rest}),
+                "first_ts": min(a["first_ts"] for _, a in rest),
+                "last_ts": max(a["last_ts"] for _, a in rest),
+            }, list(rest), None))
+        return out
+
+    def _give_back_locked(
+        self,
+        covers: list[tuple[tuple[str, str, str], dict[str, Any]]] | None,
+        overflow: dict[str, Any] | None,
+    ) -> None:
+        """V3: a summary line was not written; its counts go back to the unwritten state."""
+        for key, agg in covers or []:
+            self._merge_summary_back_locked(key, agg)
+        if overflow is not None:
+            if self._overflow is None:
+                self._overflow = overflow
+            else:
+                self._overflow["count"] += overflow["count"]
+                self._overflow["first_ts"] = min(self._overflow["first_ts"], overflow["first_ts"])
+                self._overflow["last_ts"] = max(self._overflow["last_ts"], overflow["last_ts"])
+
+    def _flush_memory_summaries_locked(self, *, force: bool) -> None:
+        """V3: memory-only mode has no file; due counts go straight into the live view as summary entries."""
+        if not force and (time.monotonic() - self._last_summary_flush) < self._summary_interval_s:
+            return
+        taken = self._take_summaries_locked(force=True, merge_all=False)
+        if taken:
+            self._entries.extend(rec for rec, _covers, _ov in taken)
+            self._last_summary_flush = time.monotonic()
 
     def _ensure_private_dir_locked(self) -> None:
         """Create/validate `audit_dir`: refuse symlinks/foreign owners and tighten user-owned dirs to `0o700`."""
@@ -660,7 +890,7 @@ class AuditStore:
         if limit <= 0:
             return True
         decision = str(entry.get("decision") or "").strip().lower()
-        if decision not in _DENIED_DECISIONS:
+        if decision in _UNLIMITED_DECISIONS:
             return True
         grant_key = str(entry.get("grant_id") or entry.get("grant_name") or "_anonymous_")
         now = time.monotonic()
@@ -689,52 +919,134 @@ class AuditStore:
     def append(self, entry: dict[str, Any]) -> None:
         """Record an audit entry in memory and (when enabled) append it to disk.
 
-        Enforces per-grant denied rate limits, 4 KiB argument caps, 16 KiB entry caps,
-        `O_NOFOLLOW` + `fstat` ownership checks, and bounded `0.25s` non-blocking `flock`.
-        Never raises on transient disk or serialization errors; errors are tracked in
-        `write_errors` and `last_write_error`.
+        Enforces per-grant rate limits on every decision except `allowed`, 4 KiB argument caps,
+        16 KiB entry caps, a per-day share of the folder cap (counted summaries beyond it),
+        `O_NOFOLLOW` + `fstat` ownership and single-link checks, and a bounded `0.25s`
+        non-blocking `flock` followed by a short back-off. Never raises on transient disk or
+        serialization errors; errors are tracked in `write_errors` and `last_write_error`.
         """
         raw_record = dict(entry)
+        suppressed = False
         with self._lock:
             if not self._check_denied_rate_limit_locked(raw_record):
-                return
+                self._summarize_locked(raw_record, "rate_limited")
+                if self._audit_dir is None:
+                    self._flush_memory_summaries_locked(force=False)
+                    return
+                flush_due = (time.monotonic() - self._last_summary_flush) >= self._summary_interval_s
+                if not flush_due:
+                    return
+                suppressed = True
 
-        try:
-            record, payload = _serialize_capped_entry(
-                raw_record,
-                max_arguments_bytes=self._max_arguments_bytes,
-                max_entry_bytes=self._max_entry_bytes,
-            )
-        except (TypeError, ValueError) as exc:
-            with self._lock:
-                self._record_write_error_locked(exc)
-            return
-
-        with self._lock:
-            self._entries.append(record)
-            if self._audit_dir is None:
-                return
-
-        with self._io_lock:
+        record: dict[str, Any] | None = None
+        payload = b""
+        if not suppressed:
             try:
-                self._ensure_private_dir_locked()
+                record, payload = _serialize_capped_entry(
+                    raw_record,
+                    max_arguments_bytes=self._max_arguments_bytes,
+                    max_entry_bytes=self._max_entry_bytes,
+                )
+            except (TypeError, ValueError) as exc:
+                with self._lock:
+                    self._record_write_error_locked(exc)
+                    # V3: the decision is still counted (as a summary line) even though its entry cannot be encoded.
+                    self._summarize_locked(raw_record, "unserializable")
+                    if self._audit_dir is None:
+                        self._flush_memory_summaries_locked(force=False)
+                return
+
+            if self._audit_dir is None:
+                with self._lock:
+                    self._entries.append(record)
+                    self._flush_memory_summaries_locked(force=False)
+                return
+
+        # V3: the entry enters the live view inside the write path, once it is known whether it is written
+        # (or queued) as a full entry or only counted in a summary because of the day share.
+        self._write_to_disk(record, payload, force_summary=False)
+
+    def flush(self) -> None:
+        """Write pending summary counts and entries buffered during a lock back-off (U13)."""
+        if self._audit_dir is None:
+            with self._lock:
+                self._flush_memory_summaries_locked(force=True)
+            return
+        self._write_to_disk(None, b"", force_summary=True, ignore_backoff=True)
+
+    def _buffer_pending_locked(self, record: dict[str, Any] | None, payload: bytes) -> None:
+        """Queue an entry that could not be written now; it shows in the live view and is written later.
+
+        V3: the queue is bounded; past the bound the entry is only counted, in one overflow counter that
+        is written as a summary line by the next successful write.
+        """
+        if not payload:
+            return
+        if (
+            len(self._pending_payloads) >= _MAX_PENDING_ENTRIES
+            or self._pending_bytes + len(payload) > _MAX_PENDING_BYTES
+        ):
+            self._dropped_entries += 1
+            self._count_overflow_locked(record)
+            return
+        self._pending_payloads.append(payload)
+        self._pending_bytes += len(payload)
+        if record is not None:
+            self._entries.append(record)
+
+    def _write_to_disk(
+        self,
+        record: dict[str, Any] | None,
+        payload: bytes,
+        *,
+        force_summary: bool,
+        ignore_backoff: bool = False,
+    ) -> None:
+        with self._io_lock:
+            # V3: `parts` holds what this attempt took from the pending state, one item per line group:
+            # (bytes, pending payload or None, summary record or None, summary counts covered, overflow covered).
+            # It is committed only after the bytes are written and given back intact otherwise.
+            parts: list[tuple[bytes, bytes | None, dict[str, Any] | None, Any, Any]] | None = None
+            queued = record is None  # nothing new to place
+            unsound = False  # V9: a file-level integrity failure keeps audit health false until a write succeeds
+            try:
+                try:
+                    self._ensure_private_dir_locked()
+                except OSError:
+                    unsound = True
+                    raise
+                if not ignore_backoff and time.monotonic() < self._lock_backoff_until:
+                    # U13: the file was locked moments ago; do not burn another retry budget.
+                    with self._lock:
+                        self._buffer_pending_locked(record, payload)
+                        queued = True
+                        self._arm_retry_locked()
+                    return
                 today = self._today_utc()
+                rolled_over = (
+                    self._last_write_date is not None
+                    and today != self._last_write_date
+                )
                 file_path = self._daily_file_path(today)
-                flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+                flags = os.O_RDWR | os.O_CREAT | os.O_APPEND  # V3 follow-up: read access to check the last line
                 if hasattr(os, "O_NOFOLLOW"):
                     flags |= os.O_NOFOLLOW
                 if hasattr(os, "O_CLOEXEC"):
                     flags |= os.O_CLOEXEC
-                fd = os.open(file_path, flags, 0o600)
-                locked = False
                 try:
-                    st = os.fstat(fd)
-                    if not stat.S_ISREG(st.st_mode):
-                        raise PermissionError(f"Audit file is not a regular file: {file_path}")
-                    if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
-                        raise PermissionError(
-                            f"Audit file {file_path} is owned by uid {st.st_uid}, expected {os.geteuid()}"
-                        )
+                    fd = os.open(file_path, flags, 0o600)
+                except OSError as exc:
+                    if exc.errno == errno.ELOOP:  # V9: `O_NOFOLLOW` refused a symlink in place of today's file
+                        unsound = True
+                    raise
+                locked = False
+                written_bytes = 0
+                try:
+                    try:
+                        self._check_sound_file(fd, file_path)
+                    except PermissionError:
+                        unsound = True
+                        raise
                     if fcntl is not None:
                         locked = _acquire_flock_with_timeout(
                             fd,
@@ -742,30 +1054,86 @@ class AuditStore:
                             self._flock_timeout_s,
                         )
                         if not locked:
+                            with self._lock:
+                                self._lock_backoff_until = time.monotonic() + self._lock_backoff_s
                             raise TimeoutError("Timed out waiting for audit file lock")
+                    # V9: check again under the lock (a link made between open and flock is caught here).
+                    try:
+                        st = self._check_sound_file(fd, file_path)
+                    except PermissionError:
+                        unsound = True
+                        raise
                     if (st.st_mode & 0o777) != 0o600:
                         with contextlib.suppress(OSError):
                             os.fchmod(fd, 0o600)
-                    _write_all(fd, payload)
+                    start_size = st.st_size
+                    size = start_size
+                    lead = self._line_start_for_tail(fd, start_size)
+                    with self._lock:
+                        parts = []
+                        if lead:
+                            parts.append((lead, None, None, None, None))
+                        for chunk in self._pending_payloads:
+                            parts.append((chunk, chunk, None, None, None))
+                            size += len(chunk)
+                        taken_n, taken_b = len(self._pending_payloads), self._pending_bytes
+                        self._inflight_entries = taken_n
+                        self._pending_payloads = []
+                        self._pending_bytes = 0
+                        share = self._max_day_bytes
+                        if record is not None:
+                            if taken_n >= _MAX_PENDING_ENTRIES or taken_b + len(payload) > _MAX_PENDING_BYTES:
+                                # V3 follow-up: the queue bound holds on this path too, so a failed write can give
+                                # back at most the bound (nothing else adds to the queue while `_io_lock` is held).
+                                self._dropped_entries += 1
+                                self._count_overflow_locked(record)
+                            elif share <= 0 or size < share:
+                                parts.append((payload, payload, None, None, None))
+                                size += len(payload)
+                                self._inflight_entries += 1
+                                self._entries.append(record)
+                            else:
+                                self._summarize_locked(record, "day_share_exceeded")
+                            queued = True
+                        for rec, covers, ov in self._take_summaries_locked(
+                            force=force_summary or rolled_over,
+                            merge_all=share > 0 and size >= 2 * share,
+                        ):
+                            line = (json.dumps(rec, ensure_ascii=False, separators=(",", ":"), default=str)
+                                    + "\n").encode("utf-8")
+                            parts.append((line, None, rec, covers, ov))
+                            self._inflight_counts += int(rec.get("count") or 0)
+                    data = b"".join(p[0] for p in parts)
+                    if data:
+                        try:
+                            _write_all(fd, data)
+                        except OSError:
+                            self._undo_partial_write(fd, start_size, parts)
+                            raise
+                    written_bytes = len(data)
                 finally:
                     if locked and fcntl is not None:
                         with contextlib.suppress(OSError):
                             fcntl.flock(fd, fcntl.LOCK_UN)
-                    os.close(fd)
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
+                with self._lock:
+                    self._commit_parts_locked(parts or [])
+                    parts = None
+                    self._partial_line = False
+                    self._last_success_mono = time.monotonic()
+                    self._sticky_error = False
+                    self._retry_failures = 0
 
-                rolled_over = (
-                    self._last_write_date is not None
-                    and today != self._last_write_date
-                )
                 self._last_write_date = today
                 if rolled_over:
                     self._prune_locked(today)
                     self._prune_size_locked(today)
                     self._writes_since_size_check = 0
                     self._bytes_since_size_check = 0
-                elif self._max_folder_bytes > 0:
+                elif self._max_folder_bytes > 0 and written_bytes:
                     self._writes_since_size_check += 1
-                    self._bytes_since_size_check += len(payload)
+                    self._bytes_since_size_check += written_bytes
                     size_check_threshold = min(1024 * 1024, max(4096, self._max_folder_bytes // 4))
                     if (
                         self._writes_since_size_check >= 64
@@ -776,7 +1144,109 @@ class AuditStore:
                         self._bytes_since_size_check = 0
             except (OSError, TimeoutError, TypeError, ValueError) as exc:
                 with self._lock:
+                    # V3 follow-up: back off after any failed write (not only a lock time-out), so a full or broken
+                    # disk costs later decisions one bounded queue append each instead of another write attempt.
+                    self._lock_backoff_until = max(self._lock_backoff_until, time.monotonic() + self._lock_backoff_s)
+                    if parts is not None:
+                        self._give_back_parts_locked(parts)
+                    if not queued:
+                        self._buffer_pending_locked(record, payload)
+                    if unsound:
+                        self._sticky_error = True
                     self._record_write_error_locked(exc)
+                    self._arm_retry_locked()
+
+    @staticmethod
+    def _check_sound_file(fd: int, file_path: Path) -> os.stat_result:
+        """Refuse an audit file that is not a regular, single-link file owned by us (U13, V9)."""
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError(f"Audit file is not a regular file: {file_path}")
+        if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
+            raise PermissionError(
+                f"Audit file {file_path} is owned by uid {st.st_uid}, expected {os.geteuid()}"
+            )
+        if st.st_nlink > 1:
+            # U13: a hard link would make us append to (and chmod) another file.
+            raise PermissionError(
+                f"Audit file {file_path} has {st.st_nlink} hard links; refusing to write"
+            )
+        return st
+
+    @staticmethod
+    def _line_start_for_tail(fd: int, size: int) -> bytes:
+        """V3 follow-up: a newline if the file does not end in one, so new lines never join its last line.
+
+        Such a last line was left by a failed write whose cut-back also failed, or by a crash. If it is an
+        entry missing only its newline, it parses, so it counts as written (`_undo_partial_write` commits it)
+        and the newline ends it. Otherwise it is a fragment of an entry that is still pending; a fragment is a
+        proper prefix of a one-line JSON object and can never parse, before or after the newline, so the retried
+        entry is not counted twice.
+        """
+        if size <= 0 or os.pread(fd, 1, size - 1) == b"\n":
+            return b""
+        return b"\n"
+
+    def _undo_partial_write(
+        self, fd: int, start_size: int, parts: list[tuple[bytes, bytes | None, dict[str, Any] | None, Any, Any]]
+    ) -> None:
+        """V3: after a failed write, cut the file back to where this attempt started (we hold its lock).
+
+        When the cut itself fails, the items written in full are kept as written (removed from `parts` so
+        they are committed, not retried) and the next write starts on a fresh line.
+        """
+        try:
+            cur = os.fstat(fd).st_size
+        except OSError:
+            cur = None
+        if cur is not None and cur <= start_size:
+            return
+        try:
+            os.ftruncate(fd, start_size)
+            return
+        except OSError:
+            pass
+        if cur is None:
+            return  # unknown: retry everything (a duplicate is better than a loss)
+        done = cur - start_size
+        offset = 0
+        keep: list[tuple[bytes, bytes | None, dict[str, Any] | None, Any, Any]] = []
+        written: list[tuple[bytes, bytes | None, dict[str, Any] | None, Any, Any]] = []
+        for part in parts:
+            # A line missing only its newline parses and counts as written (see `_line_start_for_tail`).
+            if offset + len(part[0]) - (1 if part[0].endswith(b"\n") else 0) <= done:
+                written.append(part)
+            else:
+                keep.append(part)
+            offset += len(part[0])
+        with self._lock:
+            self._commit_parts_locked(written)
+            self._partial_line = done != sum(len(p[0]) for p in written)
+        parts[:] = keep
+
+    def _commit_parts_locked(self, parts: list[tuple[bytes, bytes | None, dict[str, Any] | None, Any, Any]]) -> None:
+        """V3: lines are on disk; summary lines now enter the live view (entries are there already)."""
+        committed_summary = False
+        for _data, chunk, rec, _covers, _ov in parts:
+            if chunk is not None:
+                self._inflight_entries -= 1
+            if rec is not None:
+                self._entries.append(rec)
+                self._inflight_counts -= int(rec.get("count") or 0)
+                committed_summary = True
+        if committed_summary:
+            self._last_summary_flush = time.monotonic()
+
+    def _give_back_parts_locked(self, parts: list[tuple[bytes, bytes | None, dict[str, Any] | None, Any, Any]]) -> None:
+        """V3: the write failed; entries go back to the front of the queue and counts back to the summaries."""
+        chunks = [chunk for _data, chunk, _rec, _covers, _ov in parts if chunk is not None]
+        self._pending_payloads[:0] = chunks
+        self._pending_bytes += sum(len(c) for c in chunks)
+        self._inflight_entries -= len(chunks)
+        for _data, _chunk, rec, covers, ov in parts:
+            if rec is not None:
+                self._give_back_locked(covers, ov)
+                self._inflight_counts -= int(rec.get("count") or 0)
 
     def query(
         self,
@@ -829,6 +1299,18 @@ class AuditStore:
                 "corrupt_lines": self._corrupt_lines,
                 "suppressed_denied": self._suppressed_denied,
                 "max_folder_bytes": self._max_folder_bytes,
+                "max_day_bytes": self._max_day_bytes,
+                "summarized_entries": self._summarized_entries,
+                "dropped_entries": self._dropped_entries,
+                # V3: what is not on disk yet (lost if the process dies now): queued full entries, and decisions
+                # counted for summary lines not yet written.
+                "pending_entries": len(self._pending_payloads) + self._inflight_entries,
+                "pending_counts": (
+                    sum(int(a["count"]) for a in self._summaries.values())
+                    + (int(self._overflow["count"]) if self._overflow is not None else 0)
+                    + self._inflight_counts
+                ),
+                "healthy": self._healthy_locked(),
             }
 
 

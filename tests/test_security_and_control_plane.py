@@ -48,7 +48,6 @@ from bouncer.grants_store import GrantStore
 from bouncer.oauth import FileTokenStore, OAuthStoreError, OAuthTokenRecord
 from bouncer.policy import ProviderPolicy, classify_tool
 from bouncer.protocol import (
-    ERR_TOOL_DENIED,
     ERR_UPSTREAM,
     http_json_request,
 )

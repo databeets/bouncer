@@ -290,10 +290,11 @@ class AuditStoreTests(unittest.TestCase):
 
             # Subsequent healthy writes still succeed.
             store.append({"seq": 2, "decision": "allow"})
+            store.flush()  # V3 follow-up: after a write error the store backs off; a flush writes now
             self.assertEqual([e["seq"] for e in store.query()], [1, 2])
             lines = (audit_dir / "audit-2026-12-20.jsonl").read_text(encoding="utf-8").splitlines()
-            self.assertEqual(len(lines), 1)
-            self.assertEqual(json.loads(lines[0])["seq"], 2)
+            # V3: the entry whose write failed stays queued and is written (once) by the next write.
+            self.assertEqual([json.loads(line)["seq"] for line in lines], [1, 2])
 
     def test_concurrent_multithread_append_stress(self) -> None:
         with tempfile.TemporaryDirectory() as td:

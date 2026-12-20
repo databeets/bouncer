@@ -1188,13 +1188,14 @@ class V011SecurityAndArchitectureTests(unittest.TestCase):
             self.assertIn("connection: close", resp_get.lower())
 
             # Unread body on DELETE /mcp (Content-Length: 5) triggers Connection: close.
+            # (U21: DELETE /mcp without a grant token is now 401, still with Connection: close.)
             with socket.create_connection(("127.0.0.1", port), timeout=5.0) as s:
                 s.sendall(
                     f"DELETE /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 5\r\n\r\nhello".encode()
                 )
                 s.settimeout(2.0)
                 resp_del = s.recv(4096).decode("latin-1")
-            self.assertIn("204", resp_del.splitlines()[0])
+            self.assertIn("401", resp_del.splitlines()[0])
             self.assertIn("connection: close", resp_del.lower())
         finally:
             srv.shutdown()

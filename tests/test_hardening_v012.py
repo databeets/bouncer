@@ -820,8 +820,9 @@ class HardeningV012Tests(unittest.TestCase):
 
         self.assertIsNone(store.load("oa"))
         self.assertNotIn(("local", "oa"), srv.core._credentials)
-        # Same-origin revocation invoked for refresh_token then access_token.
-        self.assertEqual([c.get("token") for c in rev_calls[:2]], ["rt_old_87654321", "at_old_12345678"])
+        # Same-origin revocation invoked for refresh_token then access_token. V5: the logout commits after the
+        # refresh it waited for, so it revokes the rotated (live) pair, not the spent one.
+        self.assertEqual([c.get("token") for c in rev_calls[:2]], ["rt_new_after_logout_999", "at_new_after_logout_999"])
 
         # Cross-origin revocation_endpoint is refused.
         cross_calls: list[int] = []
@@ -856,14 +857,18 @@ class HardeningV012Tests(unittest.TestCase):
     # T7: Scoped stdio cancellation (no cross-grant cancel; own cancel works)
     # ------------------------------------------------------------------
     def test_t7_stdio_cancel_scoped_to_grant(self) -> None:
+        # Steady under load: each step waits for the child to report that it started the call instead of
+        # sleeping, and no assertion depends on a margin of less than seconds (fin-7).
         sd = _mk_priv_dir("t7-")
         self.addCleanup(shutil.rmtree, sd, True)
         cancel_log = sd / "cancels.log"
+        start_log = sd / "starts.log"
         script = sd / "srv.py"
         script.write_text(
             f"""
 import json, sys, threading, time
 log_p = {str(cancel_log)!r}
+start_p = {str(start_log)!r}
 pending = {{}}
 lock = threading.Lock()
 wlock = threading.Lock()
@@ -873,6 +878,7 @@ def emit(obj):
 def worker(rid, delay):
     ev = threading.Event()
     with lock: pending[rid] = ev
+    with open(start_p, "a") as f: f.write(str(rid) + "\\n")
     cancelled = ev.wait(delay)
     with lock: pending.pop(rid, None)
     if cancelled:
@@ -899,76 +905,87 @@ for line in sys.stdin:
 """,
             encoding="utf-8",
         )
-        _, _, srv = self._new_broker(
-            providers=[ProviderConfig(name="s", transport="stdio", command=sys.executable, args=(str(script),))],
-            upstream_timeout_s=0.35,
-        )
+
+        def lines(path: Path) -> list[str]:
+            return path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+
+        def wait_for(pred: Any, what: str, timeout: float = 15.0) -> None:
+            deadline = time.monotonic() + timeout
+            while not pred():
+                if time.monotonic() > deadline:
+                    self.fail(f"timed out waiting for {what}")
+                time.sleep(0.01)
+
+        def call_in_thread(srv: BouncerServer, token: str, rid: int, delay: float) -> tuple[threading.Thread, list[Any]]:
+            out: list[Any] = []
+            t = threading.Thread(
+                target=lambda: out.append(
+                    http_json_request(
+                        "POST",
+                        f"{srv.base_url}/mcp/{token}",
+                        {"jsonrpc": "2.0", "id": rid, "method": "tools/call",
+                         "params": {"name": "s__slow_op", "arguments": {"delay": delay}}},
+                        timeout=30.0,
+                    )[2]
+                ),
+                daemon=True,
+            )
+            t.start()
+            return t, out
+
+        provider = ProviderConfig(name="s", transport="stdio", command=sys.executable, args=(str(script),))
+        # Steps 1 and 2 use a timeout far above every delay, so only a cancel can end a call early.
+        _, _, srv = self._new_broker(providers=[provider], upstream_timeout_s=20.0)
         ga = srv.core.mint_grant(owner="local", workflow="w", lane="a", run_id="ra", allowed_tools=["*"], mode="live")
         gb = srv.core.mint_grant(owner="local", workflow="w", lane="b", run_id="rb", allowed_tools=["*"], mode="live")
         http_json_request("POST", f"{srv.base_url}/mcp/{ga['token']}", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
 
-        # 1. Grant B tries to cancel Grant A's request id=99 -> Grant A still completes!
-        res_a: list[dict[str, Any] | None] = []
-        ta = threading.Thread(
-            target=lambda: res_a.append(
-                http_json_request(
-                    "POST",
-                    f"{srv.base_url}/mcp/{ga['token']}",
-                    {"jsonrpc": "2.0", "id": 99, "method": "tools/call", "params": {"name": "s__slow_op", "arguments": {"delay": 0.2}}},
-                )[2]
-            )
-        )
-        ta.start()
-        time.sleep(0.05)
+        # 1. Grant B tries to cancel Grant A's request id=99 while it runs -> nothing is forwarded, A completes.
+        ta, res_a = call_in_thread(srv, ga["token"], 99, 1.0)
+        # The child sees Bouncer's own request ids, so progress is counted in lines, not matched by id.
+        wait_for(lambda: len(lines(start_log)) == 1, "the child to start the first call")
         http_json_request(
             "POST",
             f"{srv.base_url}/mcp/{gb['token']}",
             {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 99}},
         )
-        ta.join(timeout=3.0)
+        ta.join(timeout=25.0)
         assert res_a and res_a[0] is not None
         self.assertIn("completed", res_a[0]["result"]["content"][0]["text"])
-        self.assertFalse(cancel_log.exists())
+        self.assertFalse(cancel_log.exists(), "grant B's cancel reached the child")
 
-        # 2. Grant A cancels its own request id=77 -> cancelled well before timeout (0.35s)!
-        res_own: list[dict[str, Any] | None] = []
+        # 2. Grant A cancels its own request id=77 -> the child gets the cancel and the call ends long
+        #    before its 30 s delay or the 20 s timeout could end it.
         t_own_start = time.monotonic()
-        t2 = threading.Thread(
-            target=lambda: res_own.append(
-                http_json_request(
-                    "POST",
-                    f"{srv.base_url}/mcp/{ga['token']}",
-                    {"jsonrpc": "2.0", "id": 77, "method": "tools/call", "params": {"name": "s__slow_op", "arguments": {"delay": 2.0}}},
-                )[2]
-            )
-        )
-        t2.start()
-        time.sleep(0.05)
+        t2, res_own = call_in_thread(srv, ga["token"], 77, 30.0)
+        wait_for(lambda: len(lines(start_log)) == 2, "the child to start the second call")
         http_json_request(
             "POST",
             f"{srv.base_url}/mcp/{ga['token']}",
             {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 77}},
         )
-        t2.join(timeout=3.0)
+        t2.join(timeout=25.0)
         own_elapsed = time.monotonic() - t_own_start
         assert res_own and res_own[0] is not None
         self.assertTrue(res_own[0]["result"]["isError"])
         self.assertIn("cancelled", res_own[0]["result"]["content"][0]["text"].lower())
-        self.assertLess(own_elapsed, 0.25, f"Own cancel should finish before timeout, took {own_elapsed:.3f}s")
-        self.assertTrue(cancel_log.exists())
+        self.assertLess(own_elapsed, 10.0, f"Own cancel should end the call well before the timeout, took {own_elapsed:.3f}s")
+        self.assertEqual(len(lines(cancel_log)), 1)
+        self.assertEqual(lines(cancel_log), lines(start_log)[1:], "the cancel must name the call that was started")
 
-        # 3. Timeout auto-cancels upstream.
-        lines_before = len(cancel_log.read_text(encoding="utf-8").splitlines())
+        # 3. Timeout auto-cancels upstream (a second gateway with a short timeout; the child waits 30 s).
+        _, _, srv3 = self._new_broker(providers=[provider], upstream_timeout_s=0.5)
+        g3 = srv3.core.mint_grant(owner="local", workflow="w", lane="c", run_id="rc", allowed_tools=["*"], mode="live")
+        http_json_request("POST", f"{srv3.base_url}/mcp/{g3['token']}", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
         _, _, tout_body, _ = http_json_request(
             "POST",
-            f"{srv.base_url}/mcp/{ga['token']}",
-            {"jsonrpc": "2.0", "id": 88, "method": "tools/call", "params": {"name": "s__slow_op", "arguments": {"delay": 5.0}}},
+            f"{srv3.base_url}/mcp/{g3['token']}",
+            {"jsonrpc": "2.0", "id": 88, "method": "tools/call", "params": {"name": "s__slow_op", "arguments": {"delay": 30.0}}},
+            timeout=30.0,
         )
         assert tout_body is not None
         self.assertTrue(tout_body["result"]["isError"])
-        time.sleep(0.05)
-        lines_after = len(cancel_log.read_text(encoding="utf-8").splitlines())
-        self.assertGreater(lines_after, lines_before)
+        wait_for(lambda: len(lines(cancel_log)) == 2, "the timed-out call to be cancelled upstream")
 
     # ------------------------------------------------------------------
     # T9 + T23: Grandchild pipe cleanup, private 0700 cwd, service install
@@ -993,8 +1010,21 @@ for line in sys.stdin:
             encoding="utf-8",
         )
         client = StdioMcpClient(StdioUpstreamConfig(provider="gc", command=sys.executable, args=(str(script),)))
+        self.addCleanup(client.close)
         client.start()
         gc_pid = int(gc_pid_file.read_text(encoding="utf-8").strip())
+
+        def _kill_leftover_sleep(pid: int = gc_pid) -> None:
+            # Only kill the pid if it is still our `/bin/sleep 300` grandchild (the test failed early).
+            import contextlib
+            import signal
+
+            ps = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, check=False)
+            if ps.stdout.strip() == "/bin/sleep 300":
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGKILL)
+
+        self.addCleanup(_kill_leftover_sleep)
         child_cwd = Path(cwd_file.read_text(encoding="utf-8").strip())
         self.assertEqual(stat.S_IMODE(os.lstat(child_cwd).st_mode), 0o700)
         t0 = time.monotonic()
@@ -1012,6 +1042,7 @@ for line in sys.stdin:
         with (
             mock.patch("bouncer.cli._detect_editable_install", return_value=(True, "editable checkout")),
             mock.patch("bouncer.cli._resolve_bouncer_binary", return_value="/usr/local/bin/bouncer"),
+            mock.patch("bouncer.cli._default_launch_agents_dir", return_value=sd / "LaunchAgents"),
             mock.patch("bouncer.cli.subprocess.run") as m_run,
         ):
             rc_refuse, _, err_ref = _run_cli(
@@ -1218,6 +1249,15 @@ for line in sys.stdin:
                     return subprocess.CompletedProcess(argv, 1, "", "simulated post-write timeout")
                 return subprocess.CompletedProcess(argv, 0, "", "")
             cmd = argv[1]
+            if cmd == "dump-keychain":
+                # U8: real `security dump-keychain` shape (keychain/class/attributes lines), all services listed.
+                with lock:
+                    out = "\n".join(
+                        f'keychain: "/emu/t14.keychain-db"\nversion: 512\nclass: "genp"\nattributes:\n'
+                        f'    "acct"<blob>="{a}"\n    "svce"<blob>="{s}"'
+                        for (s, a) in sorted(items)
+                    )
+                return subprocess.CompletedProcess(argv, 0, out + "\n", "")
             svc = argv[argv.index("-s") + 1]
             if cmd == "find-generic-password":
                 acct = argv[argv.index("-a") + 1]
@@ -1239,14 +1279,6 @@ for line in sys.stdin:
                         if items.pop((svc, acct), None) is not None
                         else subprocess.CompletedProcess(argv, 44, "", "not found")
                     )
-            if cmd == "dump-keychain":
-                with lock:
-                    out = "\n".join(
-                        f'    "acct"<blob>="{a}"\n    "svce"<blob>="{s}"'
-                        for (s, a) in sorted(items)
-                        if s == svc
-                    )
-                return subprocess.CompletedProcess(argv, 0, out, "")
             return subprocess.CompletedProcess(argv, 1, "", "unsupported")
 
         kc = MacOSKeychainStore(service="databeets.bouncer.t14", runner=fake_runner)
@@ -1267,9 +1299,13 @@ for line in sys.stdin:
         # Orphan chunk GC removes unreferenced chunk items without touching live chunks.
         items[("databeets.bouncer.t14", "oa#vdeadbeef#c0")] = "orphan"
         kc._record_tracked_chunks("oa", "deadbeef", ["oa#vdeadbeef#c0"])
+        # U8: an untracked orphan (left by another process) is found only by the dump-keychain scan.
+        items[("databeets.bouncer.t14", "oa#vfeedface#c0")] = "orphan"
+        items[("databeets.bouncer.other", "oa#vfeedface#c0")] = "other service"
         kc.save("oa", rec_a)
-        orphans = [a for (s, a) in items if s == "databeets.bouncer.t14" and "deadbeef" in a]
+        orphans = [a for (s, a) in items if s == "databeets.bouncer.t14" and ("deadbeef" in a or "feedface" in a)]
         self.assertEqual(orphans, [])
+        self.assertIn(("databeets.bouncer.other", "oa#vfeedface#c0"), items)
         self.assertEqual(kc.load("oa"), rec_a)
 
         # Valid base64url payload tamper triggers SHA-256 mismatch (T31 mutant killer!).
@@ -1714,10 +1750,11 @@ for line in sys.stdin:
             st_chk, _, _ = _raw_http("GET", "127.0.0.1", port, "/admin/overview", headers={"Authorization": f"Bearer {s}"})
             self.assertEqual(st_chk, 401)
 
-        # UI strips BiDi chars & has valid grant-name pattern.
+        # UI marks BiDi and other invisible chars (U18: marked, no longer stripped; behaviour is run in tests/test_r4_ui.py)
+        # & has valid grant-name pattern.
         html = render_dashboard_html(admin_secret="", display_host_port="127.0.0.1:8090", csp_nonce="n1")
         self.assertIn(r'._\-', html)
-        self.assertIn("202E", html.upper())
+        self.assertIn("invisibleMarker", html)
 
     # ------------------------------------------------------------------
     # T24 + T25 + T26: TCP _admin rejected, /health Host check & minimal payload, strict parsing

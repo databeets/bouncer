@@ -49,8 +49,6 @@ from bouncer.oauth import (
     start_oauth_flow,
 )
 from bouncer.protocol import (
-    ERR_NEEDS_AUTH,
-    ERR_TOOL_DENIED,
     ERR_UNAUTHORIZED,
     http_json_request,
 )

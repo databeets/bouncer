@@ -50,6 +50,18 @@ class GrantStoreError(RuntimeError):
     """Raised when loading or saving persistent grants fails."""
 
 
+class GrantStoreBusyError(GrantStoreError):
+    """Raised when the grants file lock stays held past the retry budget (U5)."""
+
+
+class GrantAlreadyRevokedError(ValueError):
+    """Raised by `rotate`/`update_fields` when the record on disk is already revoked (U16).
+
+    A `ValueError` subclass so existing callers keep working; the server catches it to
+    mark the grant revoked in memory (a revoke written by someone else).
+    """
+
+
 class GrantStoreOwnedByServerError(GrantStoreError):
     """Raised when an offline mutation targets a store owned by a running Bouncer server (T5/E3)."""
 
@@ -244,6 +256,27 @@ def _clone_record(rec: PersistentGrantRecord) -> PersistentGrantRecord:
     )
 
 
+class _UnparsedRecord:
+    """A raw grant entry this version cannot parse, carried through writes unchanged (U4).
+
+    Writes used to read the file strictly, so one malformed record (a hand edit, a
+    file from another version) made every revoke, create and rotate fail.
+    """
+
+    __slots__ = ("raw",)
+
+    def __init__(self, raw: Any) -> None:
+        self.raw = raw
+
+    @property
+    def grant_id(self) -> Any:
+        return self.raw.get("grant_id") if isinstance(self.raw, Mapping) else None
+
+    @property
+    def revoked(self) -> bool:
+        return isinstance(self.raw, Mapping) and self.raw.get("revoked") is True
+
+
 def find_active_record(
     records: Sequence[PersistentGrantRecord],
     identifier: str,
@@ -328,6 +361,10 @@ class GrantStore:
         self._owner_lock_fd: int | None = None
         self._owner_socket_path: str | None = None
         self.load_error: str | None = None
+        # U16: called with the ids of records that are revoked on disk whenever a write reads
+        # the file, so a server learns of revokes written by another process.
+        self.revoked_observer: Any = None
+        self._last_file_sig: tuple[int, int, int] | None = None
 
     @property
     def owner_lock_path(self) -> Path:
@@ -359,7 +396,7 @@ class GrantStore:
             )
 
     @staticmethod
-    def _open_file_nofollow(path: Path, flags: int, mode: int = 0o600) -> int:
+    def _open_file_nofollow(path: Path, flags: int, mode: int = 0o600, *, single_link: bool = False) -> int:
         try:
             fd = os.open(path, flags | _O_NOFOLLOW, mode)
         except OSError as exc:
@@ -370,6 +407,9 @@ class GrantStore:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
                 raise GrantStoreError(f"refusing non-regular file {path}")
+            if single_link and st.st_nlink > 1:
+                # V10: a hard link to another file of the user's; writing through it would change that file.
+                raise GrantStoreError(f"refusing hard-linked file {path} ({st.st_nlink} links)")
             if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
                 raise GrantStoreError(
                     f"file {path} is not owned by current user "
@@ -413,6 +453,8 @@ class GrantStore:
             ) from None
         self._check_parent_safety()
 
+    _OWNER_LOCK_RETRY_S = 1.0
+
     def acquire_owner_lock(self, *, socket_path: str | os.PathLike[str] | None = None) -> None:
         """Acquire the server-lifetime owner lock (`bouncer-grants.owner.lock`) (T5/E3).
 
@@ -454,17 +496,25 @@ class GrantStore:
                     self._owner_lock_path,
                     os.O_CREAT | os.O_RDWR,
                     0o600,
+                    single_link=True,
                 )
                 with contextlib.suppress(OSError):
                     os.fchmod(fd, 0o600)
                 if fcntl is not None:
-                    try:
-                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    except OSError as exc:
-                        if _is_lock_contention(exc):
-                            pid, sock = _read_owner_info_from_fd(fd)
-                            raise self._format_owned_error(pid, sock) from None
-                        raise
+                    # U16: a CLI probe (`assert_no_running_server`) holds this lock for an
+                    # instant; retry for about a second before reporting another owner.
+                    deadline = time.monotonic() + self._OWNER_LOCK_RETRY_S
+                    while True:
+                        try:
+                            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            break
+                        except OSError as exc:
+                            if not _is_lock_contention(exc):
+                                raise
+                            if time.monotonic() >= deadline:
+                                pid, sock = _read_owner_info_from_fd(fd)
+                                raise self._format_owned_error(pid, sock) from None
+                            time.sleep(0.02)
                 os.ftruncate(fd, 0)
                 os.lseek(fd, 0, os.SEEK_SET)
                 os.write(fd, payload)
@@ -499,6 +549,110 @@ class GrantStore:
                     fcntl.flock(fd, fcntl.LOCK_UN)
             with contextlib.suppress(OSError):
                 os.close(fd)
+
+    def ensure_owner_lock_current(self) -> bool:
+        """U16: re-create and re-lock the owner lock if its path no longer names our descriptor.
+
+        Deleting or renaming a fresh file over `bouncer-grants.owner.lock` used to let an
+        offline CLI write the grants file while this server ran. Returns True when the lock
+        had to be re-created.
+        """
+        with self._owner_lock_mutex:
+            fd = self._owner_lock_fd
+            if fd is None:
+                return False
+            try:
+                fst = os.fstat(fd)
+            except OSError:
+                return False
+            try:
+                pst = os.lstat(self._owner_lock_path)
+                if (pst.st_ino, pst.st_dev) == (fst.st_ino, fst.st_dev):
+                    return False
+            except FileNotFoundError:
+                pst = None
+            except OSError:
+                return False
+            self._warn(f"owner lock {self._owner_lock_path} was deleted or replaced; re-creating it")
+            payload = (
+                json.dumps(
+                    {"pid": os.getpid(), "socket_path": self._owner_socket_path},
+                    sort_keys=True,
+                    ensure_ascii=True,
+                )
+                + "\n"
+            ).encode("utf-8")
+            new_fd: int | None = None
+            try:
+                if pst is not None and not stat.S_ISREG(pst.st_mode):
+                    os.unlink(self._owner_lock_path)
+                try:
+                    new_fd = self._open_file_nofollow(
+                        self._owner_lock_path, os.O_CREAT | os.O_RDWR, 0o600, single_link=True
+                    )
+                except GrantStoreError:
+                    # A replacement we may not use (another owner, a symlink, a hard link to another
+                    # file, V10): put ours in its place without writing through it.
+                    os.unlink(self._owner_lock_path)
+                    new_fd = self._open_file_nofollow(
+                        self._owner_lock_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600, single_link=True
+                    )
+                with contextlib.suppress(OSError):
+                    os.fchmod(new_fd, 0o600)
+                if fcntl is not None:
+                    deadline = time.monotonic() + 0.5
+                    while True:
+                        try:
+                            fcntl.flock(new_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            break
+                        except OSError as exc:
+                            if not _is_lock_contention(exc) or time.monotonic() >= deadline:
+                                raise
+                            time.sleep(0.02)
+                os.ftruncate(new_fd, 0)
+                os.lseek(new_fd, 0, os.SEEK_SET)
+                os.write(new_fd, payload)
+                os.fsync(new_fd)
+            except (OSError, GrantStoreError) as exc:
+                if new_fd is not None:
+                    with contextlib.suppress(OSError):
+                        os.close(new_fd)
+                self._warn(f"could not re-create owner lock {self._owner_lock_path}: {exc}")
+                return False
+            self._owner_lock_fd = new_fd
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            return True
+
+    def poll_external_changes(self) -> None:
+        """U16: cheap periodic check for a server: owner lock still ours, revokes written by others.
+
+        Re-creates a deleted or replaced owner lock, and when the grants file changed since the
+        last look, reads it (short lock budget) and reports revoked ids to `revoked_observer`.
+        """
+        self.ensure_owner_lock_current()
+        try:
+            st = os.stat(self.path)
+        except OSError:
+            return
+        sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+        if sig == self._last_file_sig:
+            return
+        try:
+            with self._file_lock(exclusive=False, create_parent=False, timeout=0.2):
+                self._read_entries_locked()
+        except (GrantStoreError, OSError):
+            return
+        self._last_file_sig = sig
+
+    def _report_revoked(self, entries: Sequence[PersistentGrantRecord | _UnparsedRecord]) -> None:
+        observer = self.revoked_observer
+        if observer is None:
+            return
+        ids = {e.grant_id for e in entries if e.revoked and isinstance(e.grant_id, str)}
+        if ids:
+            with contextlib.suppress(Exception):
+                observer(ids)
 
     def assert_no_running_server(self) -> None:
         """Raise `GrantStoreOwnedByServerError` if a server currently owns this grant store (T5/E3)."""
@@ -542,9 +696,25 @@ class GrantStore:
             with contextlib.suppress(OSError):
                 os.close(fd)
 
+    # U5: never wait on the grants file lock without a deadline. Another process of the same
+    # user (a suspended CLI, a backup tool) holding `bouncer-grants.json.lock` used to block
+    # this call forever, and with it every caller queued behind `self._lock`.
+    lock_timeout_s: float = 2.0
+    _LOCK_POLL_S = 0.02
+
+    def _busy_error(self, budget: float) -> GrantStoreBusyError:
+        return GrantStoreBusyError(
+            f"grants file {self.path} is locked by another process or thread "
+            f"(gave up after {budget:.1f} s); try again"
+        )
+
     @contextlib.contextmanager
-    def _file_lock(self, *, exclusive: bool, create_parent: bool) -> Any:
-        with self._lock:
+    def _file_lock(self, *, exclusive: bool, create_parent: bool, timeout: float | None = None) -> Any:
+        budget = max(0.0, float(self.lock_timeout_s if timeout is None else timeout))
+        deadline = time.monotonic() + budget
+        if not self._lock.acquire(timeout=budget):
+            raise self._busy_error(budget)
+        try:
             if create_parent:
                 self._ensure_private_parent_locked()
             else:
@@ -562,8 +732,20 @@ class GrantStore:
                 with contextlib.suppress(OSError):
                     os.fchmod(fd, 0o600)
                 if fcntl is not None:
-                    lock_op = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
-                    fcntl.flock(fd, lock_op)
+                    lock_op = (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB
+                    while True:
+                        try:
+                            fcntl.flock(fd, lock_op)
+                            break
+                        except OSError as exc:
+                            if not _is_lock_contention(exc):
+                                raise
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                raise self._busy_error(budget) from None
+                            time.sleep(min(self._LOCK_POLL_S, remaining))
+                if self._owner_lock_fd is not None:
+                    self.ensure_owner_lock_current()
             except GrantStoreError:
                 if fd is not None:
                     with contextlib.suppress(OSError):
@@ -584,6 +766,8 @@ class GrantStore:
                         fcntl.flock(fd, fcntl.LOCK_UN)
                 with contextlib.suppress(OSError):
                     os.close(fd)
+        finally:
+            self._lock.release()
 
     @staticmethod
     def _warn(message: str) -> None:
@@ -721,6 +905,57 @@ class GrantStore:
     def _write_records_locked(self, records: Sequence[PersistentGrantRecord]) -> None:
         self._write_raw_dicts_locked([rec.to_dict() for rec in records])
 
+    def _read_entries_locked(self) -> list[PersistentGrantRecord | _UnparsedRecord]:
+        """Read the file for a write: strict about the file, lenient per record (U4).
+
+        A file that is not valid JSON (or not a list of grants) still fails, because
+        nothing could be carried through safely. A single record this version cannot
+        parse is kept as an `_UnparsedRecord` and written back byte-for-byte equivalent.
+        """
+        try:
+            raw = self._read_raw_text_locked()
+        except GrantStoreError:
+            raise
+        except OSError as exc:
+            raise GrantStoreError(
+                f"failed to read grants file {self.path}: {exc.strerror or type(exc).__name__}"
+            ) from None
+        if raw is None or not raw.strip():
+            return []
+        try:
+            parsed = json.loads(raw)
+        except ValueError as exc:
+            raise GrantStoreError(
+                f"grants file {self.path} contains invalid JSON ({type(exc).__name__})"
+            ) from None
+        if isinstance(parsed, Mapping):
+            raw_list = parsed.get("grants", [])
+        elif isinstance(parsed, list):
+            raw_list = parsed
+        else:
+            raise GrantStoreError(f"grants file {self.path} must contain a JSON object or list")
+        if not isinstance(raw_list, list):
+            raise GrantStoreError(f"grants file {self.path} 'grants' field must be a list")
+        entries: list[PersistentGrantRecord | _UnparsedRecord] = []
+        for item in raw_list:
+            try:
+                entries.append(PersistentGrantRecord.from_dict(item))
+            except (GrantStoreError, ValueError, TypeError):
+                entries.append(_UnparsedRecord(item))
+        self._report_revoked(entries)
+        return entries
+
+    @staticmethod
+    def _parsed_records(
+        entries: Sequence[PersistentGrantRecord | _UnparsedRecord],
+    ) -> list[PersistentGrantRecord]:
+        return [e for e in entries if isinstance(e, PersistentGrantRecord)]
+
+    def _write_entries_locked(self, entries: Sequence[PersistentGrantRecord | _UnparsedRecord]) -> None:
+        self._write_raw_dicts_locked(
+            [e.to_dict() if isinstance(e, PersistentGrantRecord) else e.raw for e in entries]
+        )
+
     def load_all(self) -> list[PersistentGrantRecord]:
         """Resiliently load all valid persistent grant records (R21).
 
@@ -756,19 +991,19 @@ class GrantStore:
         with self._file_lock(exclusive=True, create_parent=True):
             if offline:
                 self.assert_no_running_server()
-            records = self._read_records_locked(resilient=False)
+            entries = self._read_entries_locked()
             to_write = _clone_record(record)
             replaced = False
-            for idx, existing in enumerate(records):
+            for idx, existing in enumerate(entries):
                 if existing.grant_id == to_write.grant_id:
                     if existing.revoked and not to_write.revoked:
                         to_write.revoked = True
-                    records[idx] = to_write
+                    entries[idx] = to_write
                     replaced = True
                     break
             if not replaced:
-                records.append(to_write)
-            self._write_records_locked(records)
+                entries.append(to_write)
+            self._write_entries_locked(entries)
             return _clone_record(to_write)
 
     def revoke(
@@ -791,12 +1026,12 @@ class GrantStore:
                 self.assert_no_running_server()
             if not self.path.exists() and not self.path.is_symlink():
                 return None
-            records = self._read_records_locked(resilient=False)
-            target = find_active_record(records, identifier, now=now)
+            entries = self._read_entries_locked()
+            target = find_active_record(self._parsed_records(entries), identifier, now=now)
             if target is None:
                 return None
             target.revoked = True
-            self._write_records_locked(records)
+            self._write_entries_locked(entries)
             return _clone_record(target)
 
     def rotate(
@@ -822,18 +1057,18 @@ class GrantStore:
             if not self.path.exists() and not self.path.is_symlink():
                 return None
             current = time.time() if now is None else float(now)
-            records = self._read_records_locked(resilient=False)
-            target = find_active_record(records, identifier, now=current)
+            entries = self._read_entries_locked()
+            target = find_active_record(self._parsed_records(entries), identifier, now=current)
             if target is None:
                 return None
             if target.revoked:
-                raise ValueError("Cannot rotate a revoked grant")
+                raise GrantAlreadyRevokedError("Cannot rotate a revoked grant")
             if target.expires_at is not None and target.expires_at <= current:
                 raise ValueError("Cannot rotate an expired grant")
             target.token_hash = cleaned_hash
             if new_token_masked is not None:
                 target.token_masked = str(new_token_masked).strip()
-            self._write_records_locked(records)
+            self._write_entries_locked(entries)
             return _clone_record(target)
 
     def update_fields(
@@ -899,12 +1134,12 @@ class GrantStore:
             if not self.path.exists() and not self.path.is_symlink():
                 return None
             current = time.time() if now is None else float(now)
-            records = self._read_records_locked(resilient=False)
-            target = find_active_record(records, identifier, now=current)
+            entries = self._read_entries_locked()
+            target = find_active_record(self._parsed_records(entries), identifier, now=current)
             if target is None:
                 return None
             if target.revoked:
-                raise ValueError("Cannot update a revoked grant")
+                raise GrantAlreadyRevokedError("Cannot update a revoked grant")
             if new_mode is not None:
                 target.mode = new_mode
             if new_allowed_tools is not None:
@@ -913,7 +1148,7 @@ class GrantStore:
                 target.allowed_providers = list(new_allowed_providers)
             if new_policy_rules is not None:
                 target.policy_rules = [dict(r) for r in new_policy_rules]
-            self._write_records_locked(records)
+            self._write_entries_locked(entries)
             return _clone_record(target)
 
     def update_last_seen(
@@ -921,6 +1156,8 @@ class GrantStore:
         grant_id: str,
         last_seen_at: float,
         last_seen_client: str | None = None,
+        *,
+        lock_timeout: float | None = None,
     ) -> bool:
         """Atomically update ONLY `last_seen_at`/`last_seen_client` on an active grant (R4/E3).
 
@@ -929,7 +1166,7 @@ class GrantStore:
         """
         validated_ts = _req_finite_float(last_seen_at, "last_seen_at")
         sanitized_client = sanitize_client_label(last_seen_client)
-        with self._file_lock(exclusive=True, create_parent=False):
+        with self._file_lock(exclusive=True, create_parent=False, timeout=lock_timeout):
             try:
                 raw = self._read_raw_text_locked()
             except GrantStoreError:
@@ -960,6 +1197,7 @@ class GrantStore:
             for item in raw_list:
                 if isinstance(item, Mapping) and item.get("grant_id") == grant_id:
                     if item.get("revoked", False) is True:
+                        self._report_revoked([_UnparsedRecord(item)])
                         return False
                     patched = dict(item)
                     patched["last_seen_at"] = validated_ts
@@ -984,16 +1222,20 @@ class GrantStore:
                 self.assert_no_running_server()
             if not self.path.exists() and not self.path.is_symlink():
                 return False
-            records = self._read_records_locked(resilient=False)
-            kept = [r for r in records if r.grant_id != grant_id]
-            if len(kept) == len(records):
+            entries = self._read_entries_locked()
+            kept = [
+                e for e in entries if not (isinstance(e, PersistentGrantRecord) and e.grant_id == grant_id)
+            ]
+            if len(kept) == len(entries):
                 return False
-            self._write_records_locked(kept)
+            self._write_entries_locked(kept)
             return True
 
 
 __all__ = [
+    "GrantAlreadyRevokedError",
     "GrantStore",
+    "GrantStoreBusyError",
     "GrantStoreError",
     "GrantStoreOwnedByServerError",
     "PersistentGrantRecord",

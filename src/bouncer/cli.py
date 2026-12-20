@@ -68,6 +68,11 @@ from .oauth import (
     build_token_store,
     cross_process_lock,
     default_token_file,
+    discard_recovery_files,
+    import_recovery_file,
+    refresh_lock_path_for,
+    revoke_oauth_token,
+    write_recovery_file,
     login_provider,
     refresh_token_ex,
     sanitize_secret_text,
@@ -172,19 +177,14 @@ def _parse_provider_spec(raw: str) -> tuple[str, str]:
 
 
 def _parse_allow_patterns(values: Sequence[str] | None, fallback: list[str] | None = None) -> list[str]:
-    if not values:
+    # Only an absent option falls back to the default; `--allow ""` used to grant `*`.
+    if values is None:
         return list(fallback) if fallback else ["*"]
-    patterns: list[str] = []
-    for entry in values:
-        for part in entry.split(","):
-            cleaned = part.strip()
-            if cleaned:
-                patterns.append(cleaned)
-    return patterns or ["*"]
+    return _parse_tool_patterns(values, option="--allow")
 
 
-def _parse_tool_patterns(values: Sequence[str] | None) -> list[str]:
-    if not values:
+def _parse_tool_patterns(values: Sequence[str] | None, *, option: str = "--allow") -> list[str]:
+    if values is None:
         return []
     patterns: list[str] = []
     for entry in values:
@@ -192,11 +192,14 @@ def _parse_tool_patterns(values: Sequence[str] | None) -> list[str]:
             cleaned = part.strip()
             if cleaned:
                 patterns.append(cleaned)
+    if not patterns:
+        # A given but empty value is refused, never read as "no restriction" or "use the default".
+        raise ValueError(f"{option} was given but holds no pattern; name at least one, or leave {option} out")
     return patterns
 
 
 def _parse_allow_providers(values: Sequence[str] | None, fallback: list[str] | None = None) -> list[str]:
-    if not values:
+    if values is None:
         return list(fallback) if fallback else ["*"]
     providers: list[str] = []
     for entry in values:
@@ -296,7 +299,7 @@ def _read_secret_from_clipboard(
 
 
 def _resolve_stdio_command(raw_command: str) -> str:
-    """Resolve a stdio `--command` executable to an absolute realpath (T23)."""
+    """Resolve a stdio `--command` executable to an absolute path (T23; U19: not realpath, so Homebrew links survive upgrades)."""
     cleaned = raw_command.strip()
     if not cleaned:
         raise ValueError("--command must be non-empty when --transport is 'stdio'.")
@@ -310,7 +313,7 @@ def _resolve_stdio_command(raw_command: str) -> str:
         raise ValueError(
             f"Could not resolve stdio command {cleaned!r} to an executable on PATH or filesystem."
         )
-    return os.path.realpath(found)
+    return os.path.abspath(found)
 
 
 def _resolve_refresh_lock_path(
@@ -319,8 +322,18 @@ def _resolve_refresh_lock_path(
     cfg_path: Path | None = None,
     store: OAuthTokenStore | None = None,
     socket_path: Path | None = None,
+    account: str | None = None,
 ) -> Path:
-    """Resolve `bouncer-refresh.lock` matching server placement so scratch runs stay isolated (T13/T31)."""
+    """Resolve the refresh lock matching server placement so scratch runs stay isolated (T13/T31).
+
+    U7: with `account`, returns the per-account lock from `oauth.refresh_lock_path_for`, the resolver the
+    server uses too; the folder below is only the fallback for a store without its own lock folder.
+    """
+    if account is not None:
+        fallback = _resolve_refresh_lock_path(args, cfg_path=cfg_path, store=None, socket_path=socket_path)
+        per_account = refresh_lock_path_for(store, account, fallback_dir=fallback.parent)
+        if per_account is not None:
+            return per_account
     store_path = getattr(store, "path", None) if store is not None else None
     if store_path is not None and str(store_path).strip():
         return default_refresh_lock_path(base_dir=Path(store_path).expanduser().parent)
@@ -413,8 +426,15 @@ def _base_url_from_grant_response(
 
 def _verify_unix_socket_path(socket_path: Path) -> None:
     """Verify socket parent dir and socket file ownership, type, non-symlink status, and mode (T3)."""
+    from .server import _check_unix_socket_ancestors
+
     euid = os.geteuid()
     parent = socket_path.parent
+    try:
+        # U16: every folder above the socket folder, up to the home folder, must be real and not writable by others.
+        _check_unix_socket_ancestors(parent)
+    except OSError as exc:
+        raise PermissionError(str(exc)) from None
     pstat = os.lstat(parent)
     if stat.S_ISLNK(pstat.st_mode):
         raise PermissionError(f"Refusing Unix socket in symlink parent directory: {parent}")
@@ -606,53 +626,16 @@ def _write_recovery_token_file(
     *,
     base_dir: Path,
 ) -> Path:
-    """Write a `0o600` recovery JSON file in a `0o700` dir beside config/token store (T13)."""
+    """Write a `0o600` recovery JSON file in a `0o700` dir beside config/token store (T13).
+
+    U9: the file is read back (`oauth.import_recovery_file`) at server start-up and before every refresh.
+    """
     base = Path(base_dir).expanduser()
     if not base.exists() and not base.is_symlink():
         base.mkdir(parents=True, mode=0o700, exist_ok=True)
         with contextlib.suppress(OSError):
             os.chmod(base, 0o700)
-    recovery_dir = base / "recovery"
-    if recovery_dir.is_symlink():
-        raise OAuthStoreError(f"Refusing symlink recovery directory {recovery_dir}")
-    if not recovery_dir.exists():
-        recovery_dir.mkdir(mode=0o700, exist_ok=True)
-    os.chmod(recovery_dir, 0o700)
-    if not recovery_dir.is_dir():
-        raise OAuthStoreError(f"Recovery path is not a directory: {recovery_dir}")
-
-    safe_acct = _SAFE_FILENAME_RE.sub("_", account).strip("._-") or "provider"
-    recovery_path = recovery_dir / f"{safe_acct}-{int(time.time())}-{secrets.token_hex(4)}.json"
-    payload = (
-        json.dumps(
-            {
-                "account": account,
-                "saved_at": time.time(),
-                "record": record.to_dict(),
-            },
-            indent=2,
-            sort_keys=True,
-            ensure_ascii=True,
-        )
-        + "\n"
-    ).encode("utf-8")
-
-    open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(recovery_path, open_flags, 0o600)
-    try:
-        with contextlib.suppress(OSError):
-            os.fchmod(fd, 0o600)
-        view = memoryview(payload)
-        written = 0
-        while written < len(payload):
-            n = os.write(fd, view[written:])
-            if n <= 0:
-                raise OSError("short write to recovery file")
-            written += n
-        os.fsync(fd)
-    finally:
-        with contextlib.suppress(OSError):
-            os.close(fd)
+    recovery_path = write_recovery_file(account, record, recovery_dir=base / "recovery")
     return recovery_path
 
 
@@ -721,6 +704,60 @@ def _save_record_with_retry(
             file=sys.stderr,
         )
     return False, last_err, recovery_path
+
+
+def _persist_new_login(
+    store: OAuthTokenStore,
+    account: str,
+    record: OAuthTokenRecord,
+    *,
+    lock_path: Path,
+    recovery_fallback: bool = True,
+) -> tuple[OAuthTokenRecord, bool, str | None, Path | None]:
+    """V2: save a new login (or a new static token) under the account lock.
+
+    Its generation is 1 + the highest one in the stored record and in any recovery file of the account, and
+    the recovery files it supersedes are deleted after the save, so a stale recovery file can never replace
+    it, even if this process dies between the two steps. Returns `(record, saved, save_error, recovery_path)`.
+    If the lock cannot be had in time, a new login goes to a recovery file (it outranks everything seen) and
+    a static token is refused (`TimeoutError`); nothing is written to the store without the lock.
+    """
+    from dataclasses import replace as _replace
+
+    from .oauth import new_login_generation
+
+    rdir = lock_path.parent / "recovery"
+
+    def warn(message: str) -> None:
+        print(f"WARNING: {message}", file=sys.stderr)
+
+    try:
+        with cross_process_lock(lock_path):
+            gen = new_login_generation(store, account, recovery_dir=rdir, min_generation=record.generation, warn=warn)
+            record = _replace(record, generation=gen)
+            saved, save_error, recovery_path = _save_record_with_retry(
+                store, account, record, recovery_base_dir=lock_path.parent if recovery_fallback else None
+            )
+            if saved:
+                discard_recovery_files(rdir, account, up_to_generation=gen, warn=warn)
+            return record, saved, save_error, recovery_path
+    except (TimeoutError, OAuthStoreError) as exc:  # the lock could not be had (in time); nothing was saved
+        if not recovery_fallback:
+            raise
+        lock_problem = "timed out waiting for" if isinstance(exc, TimeoutError) else "could not open"
+    gen = new_login_generation(store, account, recovery_dir=rdir, min_generation=record.generation, warn=warn)
+    record = _replace(record, generation=gen)
+    save_error = f"{lock_problem} the account lock {lock_path}"
+    recovery_path: Path | None = None
+    try:
+        recovery_path = _write_recovery_token_file(account, record, base_dir=lock_path.parent)
+        warn(f"could not save credential for '{account}' ({save_error}); wrote 0600 recovery file to {recovery_path}")
+    except Exception as rec_exc:  # noqa: BLE001 - reported
+        warn(
+            f"could not save credential for '{account}' ({save_error}) AND failed to write a recovery file "
+            f"({type(rec_exc).__name__})."
+        )
+    return record, False, save_error, recovery_path
 
 
 def _persistent_record_public_view(
@@ -1006,16 +1043,19 @@ def _cmd_grant_add(args: argparse.Namespace) -> int:
         return 1
 
     # Offline fallback (only when Unix socket is not listening): write directly to GrantStore.
-    if "*" in allowed_providers:
-        normalized_providers = ["*"]
-    else:
-        normalized_providers = []
-        seen_p: set[str] = set()
-        for p in allowed_providers:
-            cleaned_p = validate_provider_name(p)
-            if cleaned_p not in seen_p:
-                seen_p.add(cleaned_p)
-                normalized_providers.append(cleaned_p)
+    # U24: the same validation as the server's mint_grant (policy.validate_grant_spec).
+    from .policy import validate_grant_spec
+
+    spec = validate_grant_spec(
+        name=name,
+        mode=mode,
+        allowed_tools=allowed_tools,
+        allowed_providers=allowed_providers,
+        policy_rules=policy_rules,
+        ttl_seconds=ttl_seconds,
+        known_providers=set(cfg.providers.keys()),
+    )
+    name = spec.name or name
 
     now = time.time()
     grants_path = _resolve_grants_path(args)
@@ -1039,9 +1079,9 @@ def _cmd_grant_add(args: argparse.Namespace) -> int:
         workflow=name,
         lane=mode,
         mode=mode,
-        allowed_tools=list(allowed_tools),
-        allowed_providers=normalized_providers,
-        policy_rules=policy_rules,
+        allowed_tools=list(spec.allowed_tools),
+        allowed_providers=list(spec.allowed_providers),
+        policy_rules=[r.to_dict() for r in spec.policy_rules],
         created_at=now,
         expires_at=expires_at,
         revoked=False,
@@ -1139,14 +1179,39 @@ def _cmd_grant_mode(args: argparse.Namespace) -> int:
     return 0
 
 
+def _validate_offline_grant_update(
+    cfg: Any,
+    *,
+    allowed_tools: list[str] | None,
+    allowed_providers: list[str] | None,
+    policy_rules: list[dict[str, str]] | None,
+) -> tuple[list[str] | None, list[str] | None, list[dict[str, str]] | None]:
+    """The offline `grant update`/`grant allow` path validates like the server (policy.validate_grant_spec parts)."""
+    from .policy import (
+        normalize_grant_allowed_providers,
+        normalize_grant_allowed_tools,
+        normalize_grant_policy_rules,
+    )
+
+    if allowed_tools is not None:
+        allowed_tools = list(normalize_grant_allowed_tools(allowed_tools))
+    if allowed_providers is not None:
+        allowed_providers = list(
+            normalize_grant_allowed_providers(allowed_providers, known_providers=set(cfg.providers.keys()))
+        )
+    if policy_rules is not None:
+        policy_rules = [r.to_dict() for r in normalize_grant_policy_rules(policy_rules)]
+    return allowed_tools, allowed_providers, policy_rules
+
+
 def _cmd_grant_allow(args: argparse.Namespace) -> int:
     identifier = str(args.identifier).strip()
     if not identifier or "/" in identifier:
         raise ValueError("Invalid grant name or ID.")
 
-    allowed_tools = _parse_tool_patterns(args.allow) if args.allow else None
+    allowed_tools = _parse_tool_patterns(args.allow) if args.allow is not None else None
     allowed_providers = (
-        _parse_allow_providers(args.allow_provider) if args.allow_provider else None
+        _parse_allow_providers(args.allow_provider) if args.allow_provider is not None else None
     )
     if allowed_tools is None and allowed_providers is None:
         print("Error: provide --allow and/or --allow-provider.", file=sys.stderr)
@@ -1178,6 +1243,9 @@ def _cmd_grant_allow(args: argparse.Namespace) -> int:
         print(f"Error: {raw_err}", file=sys.stderr)
         return 1
 
+    allowed_tools, allowed_providers, _ = _validate_offline_grant_update(
+        cfg, allowed_tools=allowed_tools, allowed_providers=allowed_providers, policy_rules=None
+    )
     now = time.time()
     grants_path = _resolve_grants_path(args)
     target = GrantStore(grants_path).update_fields(
@@ -1202,9 +1270,9 @@ def _cmd_grant_update(args: argparse.Namespace) -> int:
     mode = str(args.mode).strip() if args.mode is not None else None
     if mode is not None and mode not in VALID_GRANT_MODES:
         raise ValueError("mode must be 'readonly', 'shadow', or 'live'")
-    allowed_tools = _parse_tool_patterns(args.allow) if args.allow else None
+    allowed_tools = _parse_tool_patterns(args.allow) if args.allow is not None else None
     allowed_providers = (
-        _parse_allow_providers(args.allow_provider) if args.allow_provider else None
+        _parse_allow_providers(args.allow_provider) if args.allow_provider is not None else None
     )
     policy_rules = _parse_policy_rules(args.policy_rule) if args.policy_rule is not None else None
 
@@ -1245,6 +1313,9 @@ def _cmd_grant_update(args: argparse.Namespace) -> int:
         print(f"Error: {raw_err}", file=sys.stderr)
         return 1
 
+    allowed_tools, allowed_providers, policy_rules = _validate_offline_grant_update(
+        cfg, allowed_tools=allowed_tools, allowed_providers=allowed_providers, policy_rules=policy_rules
+    )
     now = time.time()
     grants_path = _resolve_grants_path(args)
     target = GrantStore(grants_path).update_fields(
@@ -1431,8 +1502,8 @@ def _cmd_provider_add(args: argparse.Namespace) -> int:
         resource=args.resource,
         auth_header=args.auth_header,
         auth_scheme=args.auth_scheme,
-        read_tools=_parse_tool_patterns(args.read_tools),
-        write_tools=_parse_tool_patterns(args.write_tools),
+        read_tools=_parse_tool_patterns(args.read_tools, option="--read-tools"),
+        write_tools=_parse_tool_patterns(args.write_tools, option="--write-tools"),
         trust_annotations=not args.no_trust_annotations,
         name_heuristic=bool(args.name_heuristic),
         allow_unverified_pkce=bool(args.allow_unverified_pkce),
@@ -1444,6 +1515,20 @@ def _cmd_provider_add(args: argparse.Namespace) -> int:
         secret_env=secret_env_map,
         cwd=args.cwd,
     )
+    from .policy import refuse_unmatchable_tool_pattern  # V8: as the server's add_provider
+
+    for pattern in [*entry.read_tools, *entry.write_tools]:
+        refuse_unmatchable_tool_pattern(pattern, "read_tools/write_tools pattern")
+    from .config import loader_env_keys
+
+    loader_keys = loader_env_keys(entry.env)
+    if loader_keys:
+        # G4/U18: allowed, but warn: these change which code the stdio child runs.
+        print(
+            f"Warning: --env sets loader variable(s) {', '.join(loader_keys)} for provider "
+            f"'{name}'; they change which code the child process runs.",
+            file=sys.stderr,
+        )
 
     raw_token: str | None = None
     client_secret: str | None = None
@@ -1472,7 +1557,9 @@ def _cmd_provider_add(args: argparse.Namespace) -> int:
     cfg = load_config(cfg_path)
     store = _build_store(args)
     socket_path = _resolve_socket_path(args, cfg=cfg)
-    lock_path = _resolve_refresh_lock_path(args, cfg_path=cfg_path, store=store, socket_path=socket_path)
+    lock_path = _resolve_refresh_lock_path(
+        args, cfg_path=cfg_path, store=store, socket_path=socket_path, account=entry.name
+    )
     display_url = safe_url_for_display(entry.url)
 
     cred_status: dict[str, Any] | None = None
@@ -1503,16 +1590,13 @@ def _cmd_provider_add(args: argparse.Namespace) -> int:
                 allow_missing_iss=entry.allow_missing_iss,
                 timeout=args.http_timeout,
                 login_timeout=args.login_timeout,
+                persist=False,
             )
         except OAuthStoreSaveError as exc:
             record = exc.record
-            saved, save_error, recovery_path = _save_record_with_retry(
-                store,
-                entry.name,
-                record,
-                recovery_base_dir=lock_path.parent,
-            )
-            save_pending = not saved
+        # V2: saved under the account lock, above every stored and recovery generation.
+        record, saved, save_error, recovery_path = _persist_new_login(store, entry.name, record, lock_path=lock_path)
+        save_pending = not saved
         cred_status = record.safe_status_dict()
 
     sync_body: dict[str, Any] = {
@@ -1596,7 +1680,8 @@ def _cmd_provider_add(args: argparse.Namespace) -> int:
         if raw_token is not None:
             now = time.time()
             record = OAuthTokenRecord(
-                mcp_url=entry.url,
+                # U1: stdio records are bound to "stdio:<name>" (server._stdio_credential_binding), never to "".
+                mcp_url=f"stdio:{entry.name}" if entry.transport == "stdio" else entry.url,
                 access_token=raw_token,
                 token_type=entry.auth_scheme or "Static",
                 obtained_at=now,
@@ -1604,7 +1689,9 @@ def _cmd_provider_add(args: argparse.Namespace) -> int:
                 auth_header=entry.auth_header,
                 auth_scheme=entry.auth_scheme,
             )
-            saved, save_error, _ = _save_record_with_retry(store, entry.name, record)
+            record, saved, save_error, _ = _persist_new_login(
+                store, entry.name, record, lock_path=lock_path, recovery_fallback=False
+            )
             save_pending = not saved
             if not saved:
                 raise OAuthStoreError(save_error or "failed to persist static token")
@@ -1764,9 +1851,13 @@ def _cmd_provider_remove(args: argparse.Namespace) -> int:
         del cfg.providers[name]
         save_config(cfg, cfg_path)
 
-    lock_path = _resolve_refresh_lock_path(args, cfg_path=cfg_path, store=store, socket_path=socket_path)
+    lock_path = _resolve_refresh_lock_path(
+        args, cfg_path=cfg_path, store=store, socket_path=socket_path, account=name
+    )
     with cross_process_lock(lock_path):
         creds_deleted = store.delete(name)
+        # V2: a recovery file would bring the removed token back at the next start, refresh or re-add.
+        discard_recovery_files(lock_path.parent / "recovery", name)
 
     print(
         json.dumps(
@@ -1787,6 +1878,22 @@ def _cmd_provider_remove(args: argparse.Namespace) -> int:
 # ------------------------------------------------------------------
 # Auth commands (C4 / R2 / R6 / R19 / R20 / R22)
 # ------------------------------------------------------------------
+
+
+def _running_server_required_scope(socket_path: Path, name: str) -> str | None:
+    """U20 (C11): the scope a running server recorded from an upstream `403 insufficient_scope`, if any."""
+    from .oauth import normalize_challenge_scope
+
+    try:
+        resp = _try_running_server_request(socket_path, "GET", "/admin/overview", None)
+    except Exception:  # noqa: BLE001 - a missing hint must not stop a login
+        return None
+    if resp is None or resp[0] != 200 or not isinstance(resp[1].get("providers"), list):
+        return None
+    for item in resp[1]["providers"]:
+        if isinstance(item, dict) and item.get("provider") == name:
+            return normalize_challenge_scope(item.get("required_scope"))
+    return None
 
 
 def _cmd_auth_login(args: argparse.Namespace) -> int:
@@ -1834,12 +1941,22 @@ def _cmd_auth_login(args: argparse.Namespace) -> int:
 
     store = _build_store(args)
     socket_path = _resolve_socket_path(args, cfg=cfg)
-    lock_path = _resolve_refresh_lock_path(args, cfg_path=cfg_path, store=store, socket_path=socket_path)
+    lock_path = _resolve_refresh_lock_path(
+        args, cfg_path=cfg_path, store=store, socket_path=socket_path, account=name
+    )
     print(
         f"Starting OAuth 2.1 login for '{name}' ({display_url}) using {store.backend_name} store...",
         file=sys.stderr,
         flush=True,
     )
+    # V10 (U1): the scope a running server recorded belongs to the configured URL; not to a --url elsewhere.
+    step_up_scope = (
+        _running_server_required_scope(socket_path, name)
+        if existing is not None and existing.transport != "stdio" and validate_mcp_url(existing.url) == mcp_url
+        else None
+    )
+    if step_up_scope:
+        print(f"Requesting additional scope the provider asked for: {step_up_scope}", file=sys.stderr, flush=True)
     save_pending = False
     save_error: str | None = None
     recovery_path: Path | None = None
@@ -1861,16 +1978,14 @@ def _cmd_auth_login(args: argparse.Namespace) -> int:
             allow_missing_iss=allow_missing_iss,
             timeout=args.http_timeout,
             login_timeout=args.login_timeout,
+            extra_scope=step_up_scope,
+            persist=False,
         )
     except OAuthStoreSaveError as exc:
         record = exc.record
-        saved, save_error, recovery_path = _save_record_with_retry(
-            store,
-            name,
-            record,
-            recovery_base_dir=lock_path.parent,
-        )
-        save_pending = not saved
+    # V2: saved under the account lock, above every stored and recovery generation.
+    record, saved, save_error, recovery_path = _persist_new_login(store, name, record, lock_path=lock_path)
+    save_pending = not saved
 
     # Save non-secret provider metadata in bouncer.toml if --url was passed and not yet configured.
     if args.url and existing is None:
@@ -1917,6 +2032,17 @@ def _cmd_auth_login(args: argparse.Namespace) -> int:
             payload["recovery_file"] = str(recovery_path)
     print(json.dumps(payload, indent=2))
     return 1 if save_pending else 0
+
+
+def _recovery_binding_check(cfg: Any, store: OAuthTokenStore, name: str) -> Any:
+    """V2: the server's address-binding check for `name`'s configured provider (None when not configured)."""
+    entry = cfg.providers.get(name)
+    if entry is None:
+        return None
+    from .server import _credential_matches_provider
+
+    pcfg = ProviderConfig.from_entry(entry, token_store=store, store_account=name)
+    return lambda rec: _credential_matches_provider(pcfg, rec)
 
 
 def _cmd_auth_refresh(args: argparse.Namespace) -> int:
@@ -1970,12 +2096,44 @@ def _cmd_auth_refresh(args: argparse.Namespace) -> int:
             raise OAuthError(raw_err)
 
     # Offline (or provider not managed by running server): coordinate via isolated cross-process lock (T13/T31).
-    lock_path = _resolve_refresh_lock_path(args, cfg_path=cfg_path, store=store, socket_path=socket_path)
+    lock_path = _resolve_refresh_lock_path(
+        args, cfg_path=cfg_path, store=store, socket_path=socket_path, account=name
+    )
     recovery_path: Path | None = None
     with cross_process_lock(lock_path):
+        # U9 (G5): a recovery file holds a rotated token that never reached the store: import it first,
+        # and never spend the stale stored refresh token while one is left.
+        rec_status, _rec, rec_err = import_recovery_file(
+            store,
+            name,
+            recovery_dir=lock_path.parent / "recovery",
+            matches=_recovery_binding_check(cfg, store, name),
+            warn=lambda m: print(f"WARNING: {m}", file=sys.stderr),
+        )
+        if rec_status == "failed":
+            raise OAuthStoreError(
+                f"A recovery file holds a newer token for '{name}' and it could not be saved to the "
+                f"{store.backend_name} store ({rec_err}); refusing to spend the stored refresh token. "
+                f"Fix the store and run the refresh again (files: {lock_path.parent / 'recovery'})."
+            )
+        if rec_status == "imported":
+            print(f"Imported a recovery file for '{name}' into the {store.backend_name} store.", file=sys.stderr)
         record = store.load(name)
         if record is None:
             raise OAuthError(f"No stored credentials for '{name}'; run: bouncer auth login {name}")
+        # V10 (U1): the same binding check the server runs before a refresh: a stored record that was
+        # issued for another address than the configured provider is never refreshed.
+        entry = cfg.providers.get(name)
+        if entry is not None:
+            from .server import _credential_matches_provider
+
+            bind_cfg = ProviderConfig(name=name, mcp_url=entry.url, transport=entry.transport)
+            if not _credential_matches_provider(bind_cfg, record):
+                raise OAuthError(
+                    f"Stored credential for '{name}' is bound to a different address than the configured "
+                    f"provider ({safe_url_for_display(entry.url)}); refusing to refresh it. "
+                    f"Sign in again: bouncer auth login {name}"
+                )
         # T13: Test-save the current record BEFORE spending the upstream refresh token.
         try:
             store.save(name, record)
@@ -2087,23 +2245,49 @@ def _cmd_auth_logout(args: argparse.Namespace) -> int:
             return 1
 
     # Offline (or provider not registered in running server): delete from store under isolated lock.
-    lock_path = _resolve_refresh_lock_path(args, cfg_path=cfg_path, store=store, socket_path=socket_path)
+    lock_path = _resolve_refresh_lock_path(
+        args, cfg_path=cfg_path, store=store, socket_path=socket_path, account=name
+    )
+    old_record: OAuthTokenRecord | None = None
     with cross_process_lock(lock_path):
+        with contextlib.suppress(OAuthError, OSError):
+            old_record = store.load(name)
         deleted = store.delete(name)
+        # U9/U20: a recovery file would bring the logged-out token back at the next start or refresh.
+        discard_recovery_files(lock_path.parent / "recovery", name)
 
+    # U20: revoke upstream too (RFC 7009, same-origin endpoint, one 5-second total deadline), after the
+    # local delete and outside the lock, so a slow sign-in server cannot hold anything up.
+    revocation: dict[str, Any] = {"attempted": False, "revoked": False, "reason": "no_stored_token"}
+    if old_record is not None:
+        revocation = revoke_oauth_token(old_record, total_timeout_s=_OFFLINE_REVOKE_TIMEOUT_S)
+    revoked = bool(revocation.get("revoked"))
+    if not revoked:
+        print(
+            f"NOTE: the token for '{name}' was deleted locally only; it was not revoked at the provider "
+            f"({revocation.get('reason') or ('timed out' if revocation.get('timed_out') else 'revocation failed')}).",
+            file=sys.stderr,
+        )
     print(
         json.dumps(
             {
                 "provider": name,
                 "token_store": store.backend_name,
                 "deleted": deleted,
-                "revoked_upstream": False,
+                "revoked_upstream": revoked,
                 "server_logged_out": False,
+                "revocation": {
+                    k: revocation.get(k) for k in ("attempted", "revoked", "revoked_tokens", "timed_out", "reason")
+                    if k in revocation
+                },
             },
             indent=2,
         )
     )
     return 0
+
+
+_OFFLINE_REVOKE_TIMEOUT_S = 5.0
 
 
 def _cmd_auth_set(args: argparse.Namespace) -> int:
@@ -2209,7 +2393,8 @@ def _cmd_auth_set(args: argparse.Namespace) -> int:
 
     # Offline (or provider not yet loaded in running server): bind to configured URL and save locally.
     record = OAuthTokenRecord(
-        mcp_url=mcp_url,
+        # U1: stdio records are bound to "stdio:<name>" (server._stdio_credential_binding), never to "".
+        mcp_url=f"stdio:{name}" if existing is not None and existing.transport == "stdio" else mcp_url,
         access_token=raw_token,
         token_type=auth_scheme or "Static",
         obtained_at=now,
@@ -2217,11 +2402,12 @@ def _cmd_auth_set(args: argparse.Namespace) -> int:
         auth_header=auth_header,
         auth_scheme=auth_scheme,
     )
-    lock_path = _resolve_refresh_lock_path(args, cfg_path=cfg_path, store=store, socket_path=socket_path)
-    with cross_process_lock(lock_path):
-        saved, save_error, _ = _save_record_with_retry(store, name, record)
-        if not saved:
-            raise OAuthStoreError(save_error or "failed to persist static token")
+    lock_path = _resolve_refresh_lock_path(
+        args, cfg_path=cfg_path, store=store, socket_path=socket_path, account=name
+    )
+    record, saved, save_error, _ = _persist_new_login(store, name, record, lock_path=lock_path, recovery_fallback=False)
+    if not saved:
+        raise OAuthStoreError(save_error or "failed to persist static token")
 
     payload = {
         "provider": name,
@@ -2269,17 +2455,120 @@ def _detect_editable_install() -> tuple[bool, str]:
     return False, ""
 
 
+_HOMEBREW_MXCL_LABEL = "homebrew.mxcl.bouncer"
+_MAX_LAUNCHER_BYTES = 64 * 1024
+_LAUNCHER_PY_PATH_RE = re.compile(r"(/[^\s\"'`$]+\.py)\b")
+_LAUNCHER_QUOTED_PATH_RE = re.compile(r"[\"'](/[^\"'\n]{1,1024})[\"']")
+
+
+def _read_launcher_text(path: str) -> str | None:
+    """Read at most 64 KiB of a regular file owned by the user or root (no symlink at the last step)."""
+    try:
+        fd = os.open(os.path.realpath(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid not in (os.geteuid(), 0):
+            return None
+        return os.read(fd, _MAX_LAUNCHER_BYTES).decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _verify_bouncer_binary(path: str) -> tuple[bool, str]:
+    """U19: does the executable at `path` run this very build (the package this CLI is loaded from)?
+
+    Accepts a console-script entry point whose interpreter is the running interpreter and imports
+    this package, or a wrapper (Homebrew style) whose entry file pins this package's import root.
+    Nothing found on PATH is executed.
+    """
+    text = _read_launcher_text(path)
+    if text is None:
+        return False, "cannot read it"
+    if not text.startswith("#!"):
+        return False, "it is not a script, so which build it runs cannot be checked"
+    pkg_init = os.path.realpath(str(Path(__file__).resolve().parent / "__init__.py"))
+    import_root = str(Path(pkg_init).parent.parent)
+    first = text.splitlines()[0][2:].strip()
+    interp = first.split()[0] if first else ""
+    if (
+        interp
+        and os.path.isabs(interp)
+        and Path(os.path.abspath(interp)).parent == Path(os.path.abspath(sys.executable)).parent
+        and "bouncer" in text
+    ):
+        # The running interpreter's own environment: ask it (isolated) which bouncer it imports.
+        try:
+            probe = subprocess.run(
+                [os.path.abspath(sys.executable), "-I", "-c",
+                 "import os, bouncer; print(os.path.realpath(bouncer.__file__))"],
+                capture_output=True, text=True, timeout=10, cwd="/",
+                env={"PATH": _DEFAULT_SERVICE_PATH, "HOME": str(Path.home())},
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return False, f"could not check its interpreter ({type(exc).__name__})"
+        if probe.returncode == 0 and probe.stdout.strip() == pkg_init:
+            return True, ""
+        return False, "its interpreter imports a different bouncer than the one running"
+    texts = [text]
+    for py_path in _LAUNCHER_PY_PATH_RE.findall(text)[:4]:
+        extra = _read_launcher_text(py_path)
+        if extra is not None:
+            texts.append(extra)
+    # V10: a quoted path outside a comment line must resolve to the import root (a substring match also took
+    # `<root>-other` or a mention in a comment); the entry may name it through a symlink (Homebrew's opt/ path).
+    for t in texts:
+        code = "\n".join(line for line in t.splitlines() if not line.lstrip().startswith("#"))
+        for quoted in _LAUNCHER_QUOTED_PATH_RE.findall(code)[:32]:
+            if os.path.realpath(quoted) == import_root:
+                return True, ""
+    return False, f"it does not load this build ({import_root})"
+
+
 def _resolve_bouncer_binary() -> str:
-    found = shutil.which("bouncer")
-    if found:
-        return os.path.realpath(found)
+    """Return the `bouncer` executable that runs this build (U19), preferring the running environment's own."""
+    candidates: list[str] = []
     sibling = Path(sys.executable).parent / "bouncer"
     if sibling.is_file() and os.access(sibling, os.X_OK):
-        return os.path.realpath(str(sibling))
+        candidates.append(str(sibling))
+    found = shutil.which("bouncer")
+    if found and os.path.realpath(found) not in {os.path.realpath(c) for c in candidates}:
+        candidates.append(found)
+    if not candidates:
+        raise RuntimeError(
+            "Could not locate the 'bouncer' executable on PATH. "
+            "Install from a fixed build using 'uv tool install .' or 'brew install databeets/tap/bouncer'."
+        )
+    reasons: list[str] = []
+    for cand in candidates:
+        ok, why = _verify_bouncer_binary(cand)
+        if ok:
+            return os.path.realpath(cand)
+        reasons.append(f"{cand}: {why}")
     raise RuntimeError(
-        "Could not locate the 'bouncer' executable on PATH. "
-        "Install from a fixed build using 'uv tool install .' or 'brew install databeets/tap/bouncer'."
+        "Refusing to install: no 'bouncer' executable found runs this build ("
+        + str(Path(__file__).resolve().parent)
+        + "); "
+        + "; ".join(reasons)
     )
+
+
+def _plist_label(path: Path) -> str | None:
+    """Return the `Label` of a regular (non-symlink) plist file, or None."""
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        with path.open("rb") as fh:
+            loaded = plistlib.load(fh)
+    except (OSError, ValueError, plistlib.InvalidFileException):
+        return None
+    if isinstance(loaded, dict) and isinstance(loaded.get("Label"), str):
+        return loaded["Label"]
+    return None
 
 
 def _ensure_private_log_file(log_path: Path) -> None:
@@ -2338,7 +2627,6 @@ def _cmd_service_install(args: argparse.Namespace) -> int:
         if args.log_path
         else default_state_dir() / "bouncer.log"
     )
-    _ensure_private_log_file(log_path)
 
     prog_args = [bouncer_bin, "serve"]
     cfg_arg = getattr(args, "config", None)
@@ -2367,9 +2655,40 @@ def _cmd_service_install(args: argparse.Namespace) -> int:
     }
 
     plist_bytes = plistlib.dumps(plist_data, fmt=plistlib.FMT_XML, sort_keys=False)
-    plist_path.parent.mkdir(parents=True, exist_ok=True)
     if plist_path.is_symlink():
         raise PermissionError(f"Refusing symlink plist path: {plist_path}")
+    # U19: never replace another job or a changed plist, or compete with Homebrew, without --force.
+    force = bool(getattr(args, "force", False))
+    brew_jobs = [
+        str(_default_launch_agents_dir() / f"{label}.plist")
+        for label in (_BREW_LAUNCH_AGENT_LABEL, _HOMEBREW_MXCL_LABEL)
+        if (_default_launch_agents_dir() / f"{label}.plist").exists()
+    ]
+    if brew_jobs and not force:
+        print(
+            f"Error: a Homebrew job for Bouncer is installed ({', '.join(brew_jobs)}); "
+            "use 'brew services' to manage it, or pass --force to install a second job anyway.",
+            file=sys.stderr,
+        )
+        return 1
+    if plist_path.exists() and not force:
+        try:
+            current = plist_path.read_bytes()
+        except OSError as exc:
+            print(f"Error: cannot read existing plist {plist_path}: {exc}", file=sys.stderr)
+            return 1
+        if current != plist_bytes:
+            label = _plist_label(plist_path)
+            what = "a different Bouncer LaunchAgent" if label == _LAUNCH_AGENT_LABEL else (
+                f"another file (Label={label!r})"
+            )
+            print(
+                f"Error: {plist_path} already holds {what}; pass --force to replace it.",
+                file=sys.stderr,
+            )
+            return 1
+    _ensure_private_log_file(log_path)  # V10: only once the conflict checks passed (a refused install creates nothing)
+    plist_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -2440,6 +2759,16 @@ def _cmd_service_uninstall(args: argparse.Namespace) -> int:
         if args.plist_path
         else _default_launch_agents_dir() / f"{_LAUNCH_AGENT_LABEL}.plist"
     )
+    if plist_path.exists() or plist_path.is_symlink():
+        label = _plist_label(plist_path)
+        if label != _LAUNCH_AGENT_LABEL:
+            # U19: remove (and unload) only a plist that is Bouncer's own LaunchAgent.
+            print(
+                f"Error: refusing to remove {plist_path}: not Bouncer's LaunchAgent "
+                f"(expected Label {_LAUNCH_AGENT_LABEL!r}, found {label!r}).",
+                file=sys.stderr,
+            )
+            return 1
     unloaded = False
     if args.unload:
         uid = os.getuid() if hasattr(os, "getuid") else os.geteuid()
@@ -2488,6 +2817,8 @@ def _cmd_service_status(args: argparse.Namespace) -> int:
         agents_dir = _default_launch_agents_dir()
         own_plist = agents_dir / f"{_LAUNCH_AGENT_LABEL}.plist"
         brew_plist = agents_dir / f"{_BREW_LAUNCH_AGENT_LABEL}.plist"
+        if not (brew_plist.exists() or brew_plist.is_symlink()):
+            brew_plist = agents_dir / f"{_HOMEBREW_MXCL_LABEL}.plist"  # U19: `brew services` label
         has_own = own_plist.exists() or own_plist.is_symlink()
         has_brew = brew_plist.exists() or brew_plist.is_symlink()
         if has_own:
@@ -2537,7 +2868,106 @@ def _cmd_service_status(args: argparse.Namespace) -> int:
 # ------------------------------------------------------------------
 
 
+_SERVICE_LOG_NAME = "bouncer.log"
+_SERVICE_LOG_MAX_BYTES = 5 * 1024 * 1024
+_SERVICE_LOG_KEEP = 3
+
+
+def _fd_path(fd: int) -> str | None:
+    import fcntl
+
+    if hasattr(fcntl, "F_GETPATH"):
+        try:
+            raw = fcntl.fcntl(fd, fcntl.F_GETPATH, b"\0" * 1024)
+        except OSError:
+            return None
+        return raw.split(b"\0", 1)[0].decode("utf-8", errors="surrogateescape") or None
+    try:
+        return os.readlink(f"/proc/self/fd/{fd}")
+    except OSError:
+        return None
+
+
+def _rotate_service_log_at_startup(
+    fd: int = 2,
+    *,
+    max_bytes: int = _SERVICE_LOG_MAX_BYTES,
+    keep: int = _SERVICE_LOG_KEEP,
+) -> str | None:
+    """U19: if `fd` appends to a large `bouncer.log`, keep its tail as `.1` (older `.2`..`.keep`) and truncate it.
+
+    Copy-and-truncate, because launchd holds the file open. Only a regular file named
+    `bouncer.log`, owned by us and opened with O_APPEND, is touched. Returns the rotated path.
+    """
+    import fcntl
+
+    try:
+        st = os.fstat(fd)
+        flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_size <= max_bytes:
+        return None
+    if not flags & os.O_APPEND:
+        return None
+    path = _fd_path(fd)
+    if not path or os.path.basename(path) != _SERVICE_LOG_NAME:
+        return None
+    try:
+        lst = os.lstat(path)
+        if stat.S_ISLNK(lst.st_mode) or (lst.st_ino, lst.st_dev) != (st.st_ino, st.st_dev):
+            return None
+        for idx in range(max(1, keep) - 1, 0, -1):
+            older = f"{path}.{idx}"
+            with contextlib.suppress(FileNotFoundError):
+                if stat.S_ISREG(os.lstat(older).st_mode):
+                    # V10: an older copy may predate the 0600 rule; tighten it as it moves (no symlink followed).
+                    with contextlib.suppress(OSError):
+                        ofd = os.open(older, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+                        try:
+                            os.fchmod(ofd, 0o600)
+                        finally:
+                            os.close(ofd)
+                    os.replace(older, f"{path}.{idx + 1}")
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(f"{path}.1")
+        src = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            if (os.fstat(src).st_ino, os.fstat(src).st_dev) != (st.st_ino, st.st_dev):
+                return None
+            size = os.fstat(src).st_size
+            start = max(0, size - max_bytes)
+            dst = os.open(
+                f"{path}.1",
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+            try:
+                os.fchmod(dst, 0o600)
+                os.lseek(src, start, os.SEEK_SET)
+                while True:
+                    chunk = os.read(src, 1024 * 1024)
+                    if not chunk:
+                        break
+                    os.write(dst, chunk)
+            finally:
+                os.close(dst)
+        finally:
+            os.close(src)
+        os.ftruncate(fd, 0)
+        with contextlib.suppress(OSError):
+            os.fchmod(fd, 0o600)
+    except OSError:
+        return None
+    return path
+
+
 def _cmd_serve(args: argparse.Namespace) -> int:
+    # U19: start-up housekeeping for the LaunchAgent: bounded bouncer.log, no leaked private cwd folders.
+    _rotate_service_log_at_startup()
+    from .stdio_upstream import sweep_leaked_private_cwds
+
+    sweep_leaked_private_cwds()
     # T27: When --no-config is used without an explicit --token-file, never touch macOS Keychain.
     if args.no_config and not args.token_file:
         if args.token_store == "keychain":
@@ -2632,32 +3062,41 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     ]
 
     # T24 (F2): Admin plane is strictly Unix-socket only (no TCP _admin bearer secret).
-    server = BouncerServer(
-        host,
-        port,
-        admin_secret=None,
-        providers=provider_configs,
-        upstream_timeout_s=args.upstream_timeout,
-        log_requests=not args.quiet,
-        enable_ui=True,
-        config_path=cfg_path,
-        token_store=store,
-        grants_store=grants_store,
-        allow_dynamic_providers=allow_dynamic,
-        default_owner=owner,
-        allow_remote_bind=bool(args.allow_remote_bind),
-        socket_path=socket_path,
-        tls_cert=tls_cert,
-        tls_key=tls_key,
-        audit_dir=audit_dir,
-        audit_retention_days=audit_retention_days,
-    )
+    try:
+        server = BouncerServer(
+            host,
+            port,
+            admin_secret=None,
+            providers=provider_configs,
+            upstream_timeout_s=args.upstream_timeout,
+            log_requests=not args.quiet,
+            enable_ui=True,
+            config_path=cfg_path,
+            token_store=store,
+            grants_store=grants_store,
+            allow_dynamic_providers=allow_dynamic,
+            default_owner=owner,
+            allow_remote_bind=bool(args.allow_remote_bind),
+            socket_path=socket_path,
+            tls_cert=tls_cert,
+            tls_key=tls_key,
+            audit_dir=audit_dir,
+            audit_retention_days=audit_retention_days,
+            max_inflight_per_grant=getattr(args, "max_inflight_per_grant", 8),
+        )
+    except OSError as exc:
+        # A socket owned by a running Bouncer, a port in use: one clear line, not a traceback.
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
     if server.unix_server is not None:
         server.core.set_admin_socket_path(server.unix_server.socket_path)
 
     # C2: Resilient credential loading — never abort startup on one corrupt/locked store entry.
     missing_auth: list[tuple[str, str]] = []
     for entry in merged_entries.values():
+        # U9 (G5): bring back a rotated token that an earlier run could only write to a recovery file.
+        if server.core.import_recovery_at_startup(owner, entry.name):
+            continue
         try:
             rec = store.load(entry.name)
         except OAuthError as exc:
@@ -2776,6 +3215,17 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     return 0
 
 
+def _positive_int_arg(raw: str) -> int:
+    """argparse type for a positive integer (U6 --max-inflight-per-grant)."""
+    try:
+        value = int(raw)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected a positive integer, got {raw!r}") from None
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"expected a positive integer, got {raw!r}")
+    return value
+
+
 def build_parser() -> argparse.ArgumentParser:
     from . import __version__
 
@@ -2834,7 +3284,7 @@ def build_parser() -> argparse.ArgumentParser:
     audit_p.add_argument("--grant", default=None, help="Filter by grant name or grant_id.")
     audit_p.add_argument("--provider", default=None, help="Filter by provider name.")
     audit_p.add_argument("--tool", default=None, help="Filter by exposed tool name or glob pattern.")
-    audit_p.add_argument("--decision", default=None, help="Filter by decision (allowed, shadowed, denied, needs_auth, error).")
+    audit_p.add_argument("--decision", default=None, help="Filter by decision (allowed, shadowed, denied, needs_auth, error, summary).")
     audit_p.add_argument("--limit", type=int, default=50, help="Maximum number of entries to return (default: 50).")
     audit_p.add_argument(
         "--audit-dir",
@@ -3234,6 +3684,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Allow installing from an editable checkout (for development/testing only).",
     )
+    svc_install.add_argument(
+        "--force",
+        action="store_true",
+        help="Replace an existing, different plist and install even when a Homebrew job exists.",
+    )
     _add_socket_arg(svc_install)
     _add_sub_config_arg(svc_install)
     svc_install.set_defaults(func=_cmd_service_install)
@@ -3287,6 +3742,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     serve_p.add_argument("--owner", default=None, help="Owner label bound to grants (default from bouncer.toml or local).")
     serve_p.add_argument("--upstream-timeout", type=float, default=30.0, help="Upstream HTTP timeout in seconds.")
+    serve_p.add_argument(
+        "--max-inflight-per-grant",
+        type=_positive_int_arg,
+        default=8,
+        help="Maximum POST /mcp calls one grant may have in flight; more get HTTP 429 (default: 8).",
+    )
     serve_p.add_argument("--quiet", action="store_true", help="Disable per-request stderr log lines.")
     serve_p.add_argument(
         "--no-config",

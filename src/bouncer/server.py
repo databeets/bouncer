@@ -62,7 +62,7 @@ import sys
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -81,8 +81,16 @@ from .config import (
     validate_auth_scheme,
     validate_stdio_secret_env_name,
 )
-from .grants_store import GrantStore, PersistentGrantRecord, sanitize_client_label
+from .grants_store import (
+    GrantAlreadyRevokedError,
+    GrantStore,
+    GrantStoreBusyError,
+    GrantStoreError,
+    PersistentGrantRecord,
+    sanitize_client_label,
+)
 from .oauth import (
+    REFRESH_LOCK_TIMEOUT_S,
     OAuthError,
     OAuthLoginRequiredError,
     OAuthStoreError,
@@ -90,8 +98,14 @@ from .oauth import (
     OAuthTokenRecord,
     OAuthTokenStore,
     PendingOAuthFlow,
+    _lock_account_tag,
+    _record_supersedes,
     complete_oauth_flow,
     cross_process_lock,
+    discard_recovery_files,
+    import_recovery_file,
+    refresh_lock_path_for,
+    write_recovery_file,
     refresh_token_ex as oauth_refresh_token_ex,
     revoke_oauth_token,
     sanitize_secret_text,
@@ -135,12 +149,15 @@ from .ui import (
     render_dashboard_html,
 )
 from .upstream import (
+    UpstreamInsufficientScopeError,
     UpstreamMcpClient,
     UpstreamTransportError,
     UpstreamUnauthorizedError,
 )
 
-BOUNCER_VERSION = "0.1.2"
+from . import __version__ as _package_version  # U23: one source for the version
+
+BOUNCER_VERSION = _package_version
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_NEGOTIATED_PROTOCOL_VERSION = "2025-11-25"
 
@@ -156,7 +173,6 @@ _MAX_OAUTH_FLASHES = 64
 _MAX_RECENT_SECRETS = 512
 _GRANT_EXPIRY_GRACE_S = 60.0
 _GRANT_PRUNE_THRESHOLD = 512
-_GRANT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _STRICT_CONTENT_LENGTH_RE = re.compile(r"[0-9]+")
 _RFC9110_HEADER_NAME_RE = re.compile(rb"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 _SAVE_RETRY_BACKOFFS = (2.0, 5.0, 15.0, 60.0)
@@ -175,7 +191,11 @@ _MAX_TOOL_NAME_LEN = 128
 _MAX_SCHEMA_DEPTH = 64
 _STDIO_FORBIDDEN_BROWSER_KEYS = frozenset({"command", "args", "env", "cwd", "secret_env"})
 _REVOKE_TIMEOUT_S = 5.0
+# U7: total (not per provider) time shutdown waits for refreshes in flight; the refresh locks themselves
+# wait `BouncerCore._refresh_lock_timeout_s`, which is longer than the token-endpoint deadline.
 _REFRESH_LOCK_TIMEOUT_S = 15.0
+_SAVE_RETRY_LOCK_TIMEOUT_S = 5.0  # U7: lock wait of one pending-save retry (also used by the shutdown flush)
+_STARTUP_RECOVERY_LOCK_TIMEOUT_S = 10.0  # U9: lock wait of the start-up recovery import per provider
 
 # Kept as an empty set for compatibility; per-provider policy replaces global demo names (S2/D2).
 DEFAULT_WRITE_TOOLS: frozenset[str] = frozenset()
@@ -209,6 +229,10 @@ class UpstreamError(Exception):
         self.detail = detail
 
 
+class StepUpRequiredError(NeedsAuthError):
+    """NeedsAuthError for an upstream `403 insufficient_scope` (U20/C11)."""
+
+
 class ProviderOAuthCallbackError(OAuthError):
     """OAuth callback error preserving the associated provider name when known."""
 
@@ -223,6 +247,14 @@ class ProviderExistsError(ValueError):
 
 class SavePendingError(OAuthError):
     """Raised when reloading credentials while a rotated token save is pending (HTTP 409, T13)."""
+
+
+class _AccountLockUnavailable(TimeoutError):
+    """V2/V5: an account lock could not be had within its deadline (nothing was changed)."""
+
+
+class ProviderBusyError(RuntimeError):
+    """Raised when an admin change could not get a provider's refresh lock in time (HTTP 503; nothing changed)."""
 
 
 @dataclass(frozen=True)
@@ -289,13 +321,25 @@ class ProviderConfig:
             allow_unverified_pkce=entry.allow_unverified_pkce,
             allow_missing_iss=entry.allow_missing_iss,
             transport=entry.transport,
-            command=entry.command,
+            command=(
+                _resolve_stdio_command_abs(entry.command) if entry.transport == "stdio" else entry.command
+            ),
             args=tuple(entry.args),
             env=dict(entry.env),
             secret_env=dict(getattr(entry, "secret_env", {}) or {}),
             cwd=entry.cwd,
             revocation_endpoint=existing.revocation_endpoint if existing is not None else None,
         )
+
+
+def _resolve_stdio_command_abs(command: str | None) -> str | None:
+    """U19: resolve a stdio command to `abspath(which(cmd))` (not realpath); unresolvable stays as given."""
+    if not command:
+        return command
+    import shutil
+
+    found = shutil.which(os.path.expanduser(command))
+    return os.path.abspath(found) if found else command
 
 
 @dataclass
@@ -311,7 +355,17 @@ class CredentialState:
     save_pending: bool = False
     save_error: str | None = None
     tombstone: int = 0
+    # U1: `_provider_credential_binding` of the provider this credential was registered for; checked before any send.
+    binding: str = ""
+    # U20 (C11): set by an upstream `403 insufficient_scope`: the scope the next sign-in must add ("" if the
+    # challenge named none). Cleared by a sign-in, which registers a new CredentialState.
+    step_up_scope: str | None = None
+    # V2: the pending save is a new login: it is saved above everything stored, never replaced by the store.
+    pending_login: bool = False
 
+
+def _step_up_reason(scope: str | None) -> str:
+    return f"needs sign-in with more scope ({scope})" if scope else "needs sign-in with more scope"
 
 @dataclass
 class _LoginCodeEntry:
@@ -415,12 +469,31 @@ def _normalize_url_binding(url: str) -> str:
     return f"{scheme}://{netloc}{path}"
 
 
+def _stdio_credential_binding(name: str) -> str:
+    """Binding written into the `mcp_url` of a stdio provider's stored record (U1); never a valid http URL."""
+    return f"stdio:{name}"
+
+
+def _provider_credential_binding(pcfg: ProviderConfig) -> str:
+    """The address a credential registered for `pcfg` is bound to (U1): `stdio:<name>` or the normalized URL."""
+    if pcfg.transport == "stdio":
+        return _stdio_credential_binding(pcfg.name)
+    return _normalize_url_binding(pcfg.mcp_url)
+
+
 def _credential_matches_provider(pcfg: ProviderConfig, record: OAuthTokenRecord) -> bool:
-    """Verify stored credential's `mcp_url` and `resource` match `pcfg.mcp_url` (T2)."""
+    """Verify stored credential's `mcp_url` matches `pcfg.mcp_url` and its `resource` covers it (T2, P1).
+
+    U1: for an http provider a record with no binding at all matches nothing, and a `stdio:<name>`
+    binding matches only the stdio provider of that name. A stdio record written before U1 (empty
+    binding) still attaches to the stdio provider of that name, so existing set-ups keep working.
+    """
     rec_mcp = (record.mcp_url or "").strip()
     rec_res = (record.resource or "").strip()
     if pcfg.transport == "stdio":
         if not rec_mcp and not rec_res:
+            return True
+        if rec_mcp == _stdio_credential_binding(pcfg.name) and not rec_res:
             return True
         if not pcfg.mcp_url.strip():
             return False
@@ -433,21 +506,28 @@ def _credential_matches_provider(pcfg: ProviderConfig, record: OAuthTokenRecord)
             return False
         return True
 
-    expected = _normalize_url_binding(pcfg.mcp_url)
-    if not expected:
-        return False
-    if rec_mcp and _normalize_url_binding(rec_mcp) != expected:
-        return False
-    if rec_res and _normalize_url_binding(rec_res) != expected:
-        return False
-    return True
+    # P1: one rule, shared with `discover_oauth`: the record's own URL equals the provider URL and its
+    # `resource` covers it (same origin, the URL or a whole-segment parent path). Empty bindings match nothing.
+    from .oauth import record_bound_to_mcp_url
+
+    return record_bound_to_mcp_url(record, pcfg.mcp_url)
+
+
+def _signed_in_later(other: OAuthTokenRecord, login: OAuthTokenRecord) -> bool:
+    """V2: `other` comes from a sign-in made at or after `login`'s (a refresh keeps `obtained_at`); equal: True."""
+    return bool(other.access_token) and other.access_token != login.access_token and (
+        (other.obtained_at or 0.0) >= (login.obtained_at or 0.0)
+    )
+
+
+_TOOL_NAME_RE = re.compile(r"[A-Za-z0-9_.-]+")
 
 
 def _validate_tool_name(name: Any) -> bool:
-    """Validate upstream MCP tool name: non-empty str, <=128 chars, no ASCII/C1 control chars (T28)."""
+    """Validate upstream MCP tool name: 1..128 chars of `[A-Za-z0-9_.-]` (T28/U21, MCP tool naming)."""
     if not isinstance(name, str) or not (1 <= len(name) <= _MAX_TOOL_NAME_LEN):
         return False
-    return not any(ord(ch) < 32 or (127 <= ord(ch) <= 159) for ch in name)
+    return _TOOL_NAME_RE.fullmatch(name) is not None
 
 
 def _is_valid_jsonrpc_id(value: Any) -> bool:
@@ -478,31 +558,25 @@ def _is_socket_closed(sock: socket.socket) -> bool:
         return True
 
 
+def _refuse_invisible(value: str, what: str) -> None:
+    """U18: refuse invisible and direction-changing characters with a 400-worthy ValueError."""
+    from .config import refuse_invisible_chars
+
+    refuse_invisible_chars(value, what)
+
+
 def _validate_grant_name(name: str | None) -> str | None:
-    if name is None:
-        return None
-    if not isinstance(name, str):
-        raise ValueError("grant name must be a string")
-    cleaned = name.strip()
-    if not cleaned:
-        return None
-    if _GRANT_NAME_RE.fullmatch(cleaned) is None:
-        raise ValueError(
-            f"Invalid grant name {name!r}: must match ^[A-Za-z0-9][A-Za-z0-9._-]{{0,63}}$"
-        )
-    return cleaned
+    # U24: shared with the offline `bouncer grant add` path.
+    from .policy import validate_grant_name
+
+    return validate_grant_name(name)
 
 
 def _validate_ttl_seconds(ttl_seconds: Any) -> float | None:
     """Validate optional TTL (S7): None (no expiry) or finite positive float."""
-    if ttl_seconds is None:
-        return None
-    if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, (int, float)):
-        raise ValueError("ttl_seconds must be a positive finite number or null")
-    val = float(ttl_seconds)
-    if not math.isfinite(val) or val <= 0:
-        raise ValueError("ttl_seconds must be a positive finite number or null")
-    return val
+    from .policy import validate_grant_ttl  # U24: shared with the offline CLI
+
+    return validate_grant_ttl(ttl_seconds)
 
 
 def _coerce_error_code(raw_code: Any, default: int = ERR_UPSTREAM) -> int:
@@ -545,19 +619,9 @@ def _normalize_policy_rules(
     policy_rules: Sequence[PolicyRule | Mapping[str, Any]] | None,
 ) -> tuple[PolicyRule, ...]:
     """Validate and normalize grant-level ordered policy rules (A4)."""
-    if policy_rules is None:
-        return ()
-    if isinstance(policy_rules, (str, bytes)) or not isinstance(policy_rules, Sequence):
-        raise ValueError("policy_rules must be a list of {match, mode} objects")
-    out: list[PolicyRule] = []
-    for item in policy_rules:
-        if isinstance(item, PolicyRule):
-            out.append(item)
-        elif isinstance(item, Mapping):
-            out.append(PolicyRule.from_dict(item))
-        else:
-            raise ValueError("each entry in policy_rules must be an object with 'match' and 'mode'")
-    return tuple(out)
+    from .policy import normalize_grant_policy_rules  # U24: shared with the offline CLI
+
+    return normalize_grant_policy_rules(policy_rules)
 
 
 def _normalize_allowed_providers(
@@ -566,31 +630,9 @@ def _normalize_allowed_providers(
     known_providers: set[str],
 ) -> tuple[str, ...]:
     """Normalize and validate grant-level provider scoping (`('*',)` or ordered provider names)."""
-    if allowed_providers is None:
-        return ("*",)
-    if isinstance(allowed_providers, (str, bytes)) or not isinstance(allowed_providers, Sequence):
-        raise ValueError("allowed_providers must be a list of non-empty strings")
-    if len(allowed_providers) == 0:
-        raise ValueError("allowed_providers must not be empty")
-    cleaned: list[str] = []
-    seen: set[str] = set()
-    has_wildcard = False
-    for item in allowed_providers:
-        if not isinstance(item, str) or not item.strip():
-            raise ValueError("allowed_providers must be a list of non-empty strings")
-        val = item.strip()
-        if val == "*":
-            has_wildcard = True
-        elif val not in seen:
-            seen.add(val)
-            cleaned.append(val)
-    if has_wildcard:
-        return ("*",)
-    if known_providers:
-        unknown = [p for p in cleaned if p not in known_providers]
-        if unknown:
-            raise ValueError(f"Unknown provider(s): {', '.join(unknown)}")
-    return tuple(cleaned)
+    from .policy import normalize_grant_allowed_providers  # U24: shared with the offline CLI
+
+    return normalize_grant_allowed_providers(allowed_providers, known_providers=known_providers)
 
 
 def _render_login_required_fallback(
@@ -779,6 +821,33 @@ def _parse_mcp_route(path: str) -> tuple[bool, str | None]:
     return False, None
 
 
+class _KnownToolsIndex:
+    """Tool names per `(owner_key, provider)` for one tool-cache generation, with a memo of sorted unions (U11)."""
+
+    __slots__ = ("source", "size", "names", "_unions", "_lock")
+
+    def __init__(self, source: Mapping[Any, Any], names: dict[tuple[str, str], tuple[str, ...]]) -> None:
+        self.source = source
+        self.size = len(source)
+        self.names = names
+        self._unions: dict[tuple[tuple[str, str], ...], tuple[str, ...]] = {}
+        self._lock = threading.Lock()
+
+    def union_sorted(self, parts: tuple[tuple[str, str], ...]) -> list[str]:
+        with self._lock:
+            hit = self._unions.get(parts)
+        if hit is None:
+            merged: set[str] = set()
+            for key in parts:
+                merged.update(self.names.get(key, ()))
+            hit = tuple(sorted(merged))
+            with self._lock:
+                if len(self._unions) >= 256:
+                    self._unions.clear()
+                self._unions[parts] = hit
+        return list(hit)
+
+
 class BouncerCore:
     """Thread-safe core enforcing grants, shadow mode, dynamic providers, single-flight refresh, and redaction."""
 
@@ -812,6 +881,11 @@ class BouncerCore:
         self._providers: dict[str, ProviderConfig] = {p.name: p for p in (providers or [])}
         self._write_tools_override = write_tools_override
         self._upstream_timeout_s = upstream_timeout_s
+        # U7: a waiter outlasts a holder, which keeps a refresh lock for at most one token deadline plus a save.
+        self._refresh_lock_timeout_s = max(REFRESH_LOCK_TIMEOUT_S, float(upstream_timeout_s) + 30.0)
+        # An admin change (logout, removal, reload, set token) waits for a refresh in progress: twice the
+        # refresh's own lock wait, so it gives up only when a holder is stuck, never behind a slow refresh.
+        self._admin_refresh_lock_timeout_s = 2.0 * self._refresh_lock_timeout_s
         self._log_requests = log_requests
         self._log_stream = log_stream
         self._ssl_context = ssl_context
@@ -825,6 +899,11 @@ class BouncerCore:
         self._max_audit_entries = max(1, int(max_audit_entries))
         self._socket_path: Path | None = (
             Path(socket_path).expanduser() if socket_path is not None and str(socket_path).strip() else None
+        )
+        self._explicit_refresh_lock_path: Path | None = (
+            Path(refresh_lock_path).expanduser()
+            if refresh_lock_path is not None and str(refresh_lock_path).strip()
+            else None
         )
         self._refresh_lock_path: Path | None = self._resolve_refresh_lock_path(
             token_store=token_store,
@@ -847,6 +926,9 @@ class BouncerCore:
         self._grant_id_by_hash: dict[str, str] = {}
         self._grants_load_error: str | None = None
         self._last_seen_persisted: dict[str, tuple[float, str | None]] = {}
+        self._grant_mutation_lock = threading.Lock()
+        self._pending_store_revokes: set[str] = set()
+        self._mcp_ended_sessions: dict[str, dict[str, None]] = {}
         self._credentials: dict[tuple[str, str], CredentialState] = {}
         self._refresh_locks: dict[str, threading.Lock] = {}
         self._credential_tombstones: dict[str, int] = {}
@@ -884,6 +966,7 @@ class BouncerCore:
         self._provider_revocation_endpoints: dict[str, str] = {}
         self._login_codes: dict[str, _LoginCodeEntry] = {}
         self._ui_sessions: dict[str, _AdminSessionEntry] = {}
+        self._evicted_ui_sessions: dict[str, float] = {}
         self._oauth_flashes: dict[str, _OAuthFlashEntry] = {}
         self._sse_subscribers: dict[str, set[queue.Queue[str | None]]] = {}
         self._sse_meta: dict[queue.Queue[str | None], tuple[str, tuple[str, ...]]] = {}
@@ -911,6 +994,100 @@ class BouncerCore:
                 with contextlib.suppress(Exception):
                     self._grants_store.release_owner_lock()
                 raise
+            # U16: learn of revokes written by another process, and keep the owner lock ours.
+            # Weak references only, so a core dropped without shutdown() still releases its
+            # owner lock as before.
+            import weakref
+
+            core_ref = weakref.ref(self)
+
+            def _observer(ids: set[str]) -> None:
+                core = core_ref()
+                if core is not None:
+                    core._adopt_store_revokes(ids)
+
+            self._grants_store.revoked_observer = _observer
+            self._grants_watch_stop = threading.Event()
+            self._grants_watch_thread = threading.Thread(
+                target=BouncerCore._grants_watch_loop,
+                args=(core_ref, self._grants_watch_stop),
+                name="bouncer-grants-watch",
+                daemon=True,
+            )
+            self._grants_watch_thread.start()
+            self._warn_unmatchable_grant_patterns(list(self._grants_by_id.values()))
+        self._warn_unmatchable_provider_patterns(list(self._providers.values()))
+
+    @staticmethod
+    def _unmatchable_pattern_warning(pattern: str, what: str) -> str | None:
+        """V8: short load-time text for a pattern no tool name can match (key facts first: logs cap at 512)."""
+        import unicodedata
+
+        from .config import shown_with_escapes
+        from .policy import unmatchable_pattern_char
+
+        found = unmatchable_pattern_char(pattern)
+        if found is None:
+            return None
+        ch = found[0]
+        return (
+            f"{what} matches nothing: it contains U+{ord(ch):04X} ({unicodedata.name(ch, 'unnamed')}), "
+            f"which no tool name can contain: {shown_with_escapes(pattern)}"
+        )
+
+    def _warn_unmatchable_grant_patterns(self, grants: Sequence[Grant]) -> None:
+        """V8: a grant saved by an earlier version may hold a pattern no tool name can match.
+
+        It still loads (validate on change, warn on load); each such pattern is named once here.
+        """
+        for grant in grants:
+            if grant.revoked:
+                continue
+            checks = [(p, "allowed_tools pattern") for p in grant.allowed_tools]
+            checks += [(r.match, f"policy rule ({r.mode})") for r in grant.policy_rules]
+            for pattern, what in checks:
+                problem = self._unmatchable_pattern_warning(pattern, what)
+                if problem is not None:
+                    self._emit_warning(
+                        f"grant {grant.name or grant.grant_id!r} ({grant.grant_id}): {problem}; "
+                        "loaded as saved, fix it with `bouncer grant update`"
+                    )
+
+    def _warn_unmatchable_provider_patterns(self, providers: Sequence[Any]) -> None:
+        """V8: the same for a provider's `read_tools`/`write_tools` read from bouncer.toml."""
+        for pcfg in providers:
+            for field_name in ("read_tools", "write_tools"):
+                for pattern in getattr(pcfg, field_name, ()) or ():
+                    problem = self._unmatchable_pattern_warning(str(pattern), f"{field_name} pattern")
+                    if problem is not None:
+                        self._emit_warning(f"provider {pcfg.name!r}: {problem}; loaded as saved")
+
+    _GRANTS_WATCH_INTERVAL_S = 1.0
+
+    @staticmethod
+    def _grants_watch_loop(core_ref: Any, stop: threading.Event) -> None:
+        while not stop.wait(BouncerCore._GRANTS_WATCH_INTERVAL_S):
+            core = core_ref()
+            store = core._grants_store if core is not None else None
+            del core
+            if store is None:
+                return
+            with contextlib.suppress(Exception):
+                store.poll_external_changes()
+            del store
+
+    def _adopt_store_revokes(self, grant_ids: set[str]) -> None:
+        """U16: mark grants revoked in memory when the grants file says so (never un-revokes)."""
+        newly: list[str] = []
+        with self._state_lock:
+            for gid in grant_ids:
+                grant = self._grants_by_id.get(gid)
+                if grant is not None and grant.persistent and not grant.revoked:
+                    grant.revoked = True
+                    newly.append(gid)
+        for gid in newly:
+            with contextlib.suppress(Exception):
+                self.close_grant_sse_streams(gid)
 
     @staticmethod
     def _resolve_refresh_lock_path(
@@ -938,6 +1115,67 @@ class BouncerCore:
         if token_store is not None and getattr(token_store, "backend_name", None) == "keychain":
             return default_refresh_lock_path()
         return None
+
+    def _refresh_lock_file(
+        self, provider: str, *, store: OAuthTokenStore | None = None, account: str | None = None
+    ) -> Path | None:
+        """U7: the per-account cross-process refresh lock for `provider` (same resolver as the CLI)."""
+        with self._state_lock:
+            pcfg = self._providers.get(provider)
+            store = store or (pcfg.token_store if pcfg is not None else None) or self._token_store
+            account = account or (pcfg.store_account if pcfg is not None else None) or provider
+            base = self._refresh_lock_path
+        if self._explicit_refresh_lock_path is not None:
+            p = self._explicit_refresh_lock_path
+            return p.with_name(f"{p.stem}.{_lock_account_tag(account)}{p.suffix or '.lock'}")
+        return refresh_lock_path_for(store, account, fallback_dir=base.parent if base is not None else None)
+
+    def _recovery_dir(
+        self, provider: str, *, store: OAuthTokenStore | None = None, account: str | None = None
+    ) -> Path | None:
+        """U9: the provider's `recovery/` folder, next to its refresh lock (the CLI uses the same one)."""
+        lock_file = self._refresh_lock_file(provider, store=store, account=account)
+        return lock_file.parent / "recovery" if lock_file is not None else None
+
+    def import_recovery_at_startup(self, owner: str, provider: str) -> bool:
+        """U9 (G5): import the newest recovery file into the store before credentials are loaded.
+
+        Returns True when the recovered record was registered here (the store refused it: it stays in
+        memory with a pending save and the file is kept); False when the caller should load the store.
+        """
+        with self._state_lock:
+            pcfg = self._providers.get(provider)
+            store = (pcfg.token_store if pcfg is not None else None) or self._token_store
+            account = (pcfg.store_account if pcfg is not None else None) or provider
+        rdir = self._recovery_dir(provider)
+        if store is None or rdir is None:
+            return False
+        try:
+            # A lock file that cannot be opened is reported and the in-process lock alone is held (as for
+            # admin changes); only a lock held by another process past the deadline skips the import.
+            with self._account_lock(
+                provider, _STARTUP_RECOVERY_LOCK_TIMEOUT_S, store=store, account=account, xproc_required=False
+            ):
+                status, rec, err = import_recovery_file(
+                    store,
+                    account,
+                    recovery_dir=rdir,
+                    # V2: the binding check a stored record gets; a record bound elsewhere is deleted.
+                    matches=(lambda r: _credential_matches_provider(pcfg, r)) if pcfg is not None else None,
+                    warn=self._emit_warning,
+                )
+        except (TimeoutError, OAuthStoreError) as exc:  # _AccountLockUnavailable is a TimeoutError
+            self._emit_warning(f"could not check recovery files for provider={provider}: {type(exc).__name__}")
+            return False
+        if status == "imported":
+            self._emit_warning(f"imported a recovery file for provider={provider} into the token store")
+        if status == "failed" and rec is not None:
+            self._emit_warning(
+                f"a recovery file for provider={provider} could not be saved to the token store ({err}); "
+                "keeping it in memory and retrying"
+            )
+            return self.register_oauth_record(owner, provider, rec, save_pending=True, save_error=err)
+        return False
 
     def set_admin_socket_path(self, socket_path: Path | str | None) -> None:
         """Record the active Unix admin socket path in the GrantStore owner lock (T5)."""
@@ -974,10 +1212,12 @@ class BouncerCore:
             retry_thread.join(timeout=2.0)
 
         # T13: Wait for any in-flight refresh per provider before final pending-save flush.
+        # U7: one total deadline for all providers, not one wait per provider one after another.
         wait_limit = min(max(self._upstream_timeout_s + 2.0, 2.0), _REFRESH_LOCK_TIMEOUT_S)
+        wait_deadline = time.monotonic() + wait_limit
         for pname in lock_names:
             lock = self._get_refresh_lock(pname)
-            if lock.acquire(timeout=wait_limit):
+            if lock.acquire(timeout=max(0.0, wait_deadline - time.monotonic())):
                 lock.release()
 
         self.flush_pending_saves()
@@ -990,9 +1230,16 @@ class BouncerCore:
         for client in stdio_clients:
             with contextlib.suppress(Exception):
                 client.close()
+        with contextlib.suppress(Exception):
+            self._audit_store.flush()  # U13: write counted summaries still held in memory
 
         self._discovery_pool.shutdown(wait=False, cancel_futures=True)
         if self._grants_store is not None:
+            self._flush_pending_store_revokes_at_shutdown()  # V10: while the owner lock is still ours
+            watch_stop = getattr(self, "_grants_watch_stop", None)
+            if watch_stop is not None:
+                watch_stop.set()
+                self._grants_watch_thread.join(timeout=2.0)
             with contextlib.suppress(Exception):
                 self._grants_store.release_owner_lock()
 
@@ -1219,6 +1466,7 @@ class BouncerCore:
 
         code_hash = _hash_token(cleaned)
         sid: str | None = None
+        evicted_count = 0
         with self._state_lock:
             expired_codes = [k for k, e in self._login_codes.items() if now >= e.expires_at]
             for k in expired_codes:
@@ -1234,6 +1482,11 @@ class BouncerCore:
                         key=lambda k: self._ui_sessions[k].created_at,
                     )
                     self._ui_sessions.pop(oldest_sid, None)
+                    # Remember (bounded) who was pushed out, so that tab can be told why it lost access.
+                    self._evicted_ui_sessions[oldest_sid] = now
+                    evicted_count += 1
+                    while len(self._evicted_ui_sessions) > 64:
+                        self._evicted_ui_sessions.pop(next(iter(self._evicted_ui_sessions)), None)
                 sid = secrets.token_urlsafe(32)
                 self._ui_sessions[_hash_token(sid)] = _AdminSessionEntry(
                     created_at=now,
@@ -1251,6 +1504,14 @@ class BouncerCore:
             )
             return None
 
+        for _ in range(evicted_count):
+            self._record_audit(
+                decision="allowed",
+                method="admin/session_evicted",
+                latency_ms=0.0,
+                auth_method="login_code",
+                reason=f"oldest UI session evicted: {_MAX_ADMIN_SESSIONS}-session limit reached",
+            )
         self._record_audit(
             decision="allowed",
             method="admin/login",
@@ -1259,6 +1520,13 @@ class BouncerCore:
             reason="UI session created via single-use login code",
         )
         return sid
+
+    def ui_session_was_evicted(self, sid: str | None) -> bool:
+        """True when this (now invalid) session token was pushed out by the session limit."""
+        if not sid or not isinstance(sid, str):
+            return False
+        with self._state_lock:
+            return _hash_token(sid) in self._evicted_ui_sessions
 
     def verify_admin_session(self, sid: str | None) -> bool:
         if not sid or not isinstance(sid, str):
@@ -1286,6 +1554,14 @@ class BouncerCore:
         with self._state_lock:
             count = len(self._ui_sessions)
             self._ui_sessions.clear()
+            self._evicted_ui_sessions.clear()
+            return count
+
+    def cancel_pending_login_codes(self) -> int:
+        """Drop every unused login code (used by "sign out everywhere")."""
+        with self._state_lock:
+            count = len(self._login_codes)
+            self._login_codes.clear()
             return count
 
     # ------------------------------------------------------------------
@@ -1353,6 +1629,7 @@ class BouncerCore:
                 refresh_token=refresh_token,
                 expires_at=expires_at,
                 tombstone=tomb,
+                binding=_provider_credential_binding(self._providers[provider]),
             )
             self._register_secret_locked(access_token)
             self._register_secret_locked(refresh_token)
@@ -1365,6 +1642,7 @@ class BouncerCore:
         *,
         save_pending: bool = False,
         save_error: str | None = None,
+        pending_login: bool = False,
     ) -> bool:
         """Register a URL-bound OAuthTokenRecord (or static record) for a provider (T2)."""
         expires_at = record.expires_at if record.expires_at is not None else float("inf")
@@ -1382,6 +1660,7 @@ class BouncerCore:
             else:
                 tomb = self._credential_tombstones.get(provider, 0) + 1
                 self._credential_tombstones[provider] = tomb
+                prev = self._credentials.get((owner, provider))
                 self._credentials[(owner, provider)] = CredentialState(
                     access_token=record.access_token,
                     refresh_token=record.refresh_token or "",
@@ -1389,7 +1668,15 @@ class BouncerCore:
                     oauth_record=record,
                     save_pending=save_pending,
                     save_error=save_error,
+                    pending_login=save_pending and pending_login,
                     tombstone=tomb,
+                    binding=_provider_credential_binding(pcfg),
+                    # U20 (C11): a reload of the same token keeps the step-up state; a new sign-in clears it.
+                    step_up_scope=(
+                        prev.step_up_scope
+                        if prev is not None and prev.access_token == record.access_token
+                        else None
+                    ),
                 )
                 self._register_secret_locked(record.access_token)
                 self._register_secret_locked(record.refresh_token)
@@ -1452,9 +1739,18 @@ class BouncerCore:
         for k in [k for k in self._unknown_tool_rediscover_after if k[1] == pname]:
             self._unknown_tool_rediscover_after.pop(k, None)
 
+    @staticmethod
+    def _credential_bound_to(pcfg: ProviderConfig, cred: CredentialState) -> bool:
+        """U1: True only if `cred` was registered for `pcfg`'s current address and its record still matches."""
+        if not cred.binding or cred.binding != _provider_credential_binding(pcfg):
+            return False
+        return cred.oauth_record is None or _credential_matches_provider(pcfg, cred.oauth_record)
+
     def _stdio_secret_env_locked(self, owner: str, pname: str, pcfg: ProviderConfig) -> dict[str, str]:
         cred = self._credentials.get((owner, pname))
         if cred is None or not cred.access_token or cred.revoked:
+            return {}
+        if not self._credential_bound_to(pcfg, cred):
             return {}
         oauth_rec = cred.oauth_record
         eff_header = (
@@ -1563,7 +1859,16 @@ class BouncerCore:
             )
             self._stdio_clients[pname] = client
             self._stdio_owner_keys[pname] = owner_key
-            return client
+            from .config import loader_env_keys
+
+            loader_keys = loader_env_keys(pcfg.env)
+        if loader_keys:
+            # G4/U18: allowed (only the owner can set env), but say so once per child start.
+            self._emit_warning(
+                f"stdio provider={pname} env sets loader variable(s) {', '.join(loader_keys)}; "
+                "they change which code the child runs"
+            )
+        return client
 
     def forward_cancellation(self, grant: Grant, params: Any) -> None:
         """Forward MCP `notifications/cancelled` strictly scoped to `(grant.grant_id, requestId)` (T7)."""
@@ -1749,6 +2054,8 @@ class BouncerCore:
         else:
             status = "healthy"
             needs_auth = False
+        if cred.step_up_scope is not None and not cred.revoked:
+            status, needs_auth = "needs_scope", True
         effective_scope = (
             oauth_rec.scope if (oauth_rec is not None and oauth_rec.scope) else pcfg.scope
         )
@@ -1777,7 +2084,11 @@ class BouncerCore:
             "can_refresh": can_ref,
             "last_refreshed_at": cred.last_refreshed_at,
             "login_url": pcfg.reauth_url if (needs_auth or status == "expired") and pcfg.reauth_url else None,
-            "reason": redact_secrets(cred.last_error or "", secrets_snap),
+            "reason": redact_secrets(
+                _step_up_reason(cred.step_up_scope) if status == "needs_scope" else (cred.last_error or ""),
+                secrets_snap,
+            ),
+            "required_scope": cred.step_up_scope or None,
             "save_pending": cred.save_pending,
             "save_error": redact_secrets(cred.save_error, secrets_snap) if cred.save_error else None,
             "discovery_error": safe_disc_err,
@@ -1799,9 +2110,7 @@ class BouncerCore:
         counts = {"total": 0, "read_only": 0, "write": 0}
         details: list[dict[str, Any]] = []
         seen_names: set[str] = set()
-        for (ok_key, prov, _raw), ct in self._tool_cache.items():
-            if prov != pname:
-                continue
+        for ok_key, ct in self._tool_cache_by_provider_locked().get(pname, ()):
             if owner_key is not None and ok_key != owner_key:
                 continue
             if ct.exposed_name in seen_names:
@@ -1822,6 +2131,22 @@ class BouncerCore:
             )
         details.sort(key=lambda item: item["name"])
         return counts, details
+
+    def _tool_cache_by_provider_locked(self) -> dict[str, list[tuple[str, CachedTool]]]:
+        """Tool-cache entries grouped by provider, in cache order; rebuilt when the cache changes (U11).
+
+        `_tool_cache` is only ever replaced (by `_rebuild_tool_cache_locked`), never changed in place,
+        so identity plus size detects a change, as in `_known_tools_index_locked`.
+        """
+        cache = self._tool_cache
+        memo = getattr(self, "_tool_cache_by_provider_memo", None)
+        if memo is not None and memo[0] is cache and memo[1] == len(cache):
+            return memo[2]
+        grouped: dict[str, list[tuple[str, CachedTool]]] = {}
+        for (ok_key, prov, _raw), ct in cache.items():
+            grouped.setdefault(prov, []).append((ok_key, ct))
+        self._tool_cache_by_provider_memo = (cache, len(cache), grouped)
+        return grouped
 
     def get_provider_tools(self, provider: str, *, owner: str | None = None) -> dict[str, Any]:
         """Return cached tools for a single provider for lazy Web UI drawer loading (T22)."""
@@ -1852,6 +2177,79 @@ class BouncerCore:
             "discovery_error": safe_disc_err,
         }
 
+    def _drop_stale_credentials_locked(
+        self, name: str, removed_pcfg: ProviderConfig | None = None
+    ) -> list[tuple[str, ProviderConfig, OAuthTokenRecord]]:
+        """U1: pop every in-memory credential for `name`, bump its tombstone and drop pending save retries.
+
+        Returns the rotated records whose save was still pending, so the caller can persist them outside the lock.
+        """
+        self._credential_tombstones[name] = self._credential_tombstones.get(name, 0) + 1
+        for k in [k for k in self._save_retry_backoffs if k[1] == name]:
+            self._save_retry_backoffs.pop(k, None)
+        pending: list[tuple[str, ProviderConfig, OAuthTokenRecord]] = []
+        for key in [k for k in self._credentials if k[1] == name]:
+            cred = self._credentials.pop(key, None)
+            if cred is not None and cred.save_pending and cred.oauth_record is not None:
+                # `removed_pcfg` is the config the record belonged to; it is only used to find the store account.
+                if removed_pcfg is not None:
+                    pending.append((key[0], removed_pcfg, cred.oauth_record))
+        return pending
+
+    def _persist_dropped_pending_saves(
+        self, pending: list[tuple[str, ProviderConfig, OAuthTokenRecord]]
+    ) -> None:
+        """U1/U9/V2: save a rotated record whose provider a reload removed (called with no lock held).
+
+        Under the account lock (one bounded wait for all), and only if it supersedes the stored record; when
+        the save fails or the lock is busy it goes to a recovery file instead (imported later only if newer).
+        """
+        deadline = time.monotonic() + _SAVE_RETRY_LOCK_TIMEOUT_S
+        for _owner, pcfg, record in pending:
+            store = pcfg.token_store or self._token_store
+            if store is None:
+                continue
+            account = pcfg.store_account or pcfg.name
+            rdir = self._recovery_dir(pcfg.name, store=store, account=account)
+            problem: str | None = None
+            try:
+                with self._account_lock(
+                    pcfg.name, max(0.05, deadline - time.monotonic()), store=store, account=account
+                ):
+                    try:
+                        stored = store.load(account)
+                        if stored is not None and not _record_supersedes(record, stored):
+                            continue  # the store already holds something at least as new
+                        store.save(account, record)
+                    except Exception as exc:  # noqa: BLE001 - reported, never raised out of reload
+                        problem = f"save failed ({type(exc).__name__})"
+                    else:
+                        discard_recovery_files(rdir, account, up_to_generation=record.generation, warn=self._emit_warning)
+                        continue
+                    self._write_dropped_recovery_file(pcfg.name, account, record, rdir, problem)
+                    continue
+            except _AccountLockUnavailable:
+                problem = "its account lock is busy"
+            self._write_dropped_recovery_file(pcfg.name, account, record, rdir, problem)
+
+    def _write_dropped_recovery_file(
+        self, name: str, account: str, record: OAuthTokenRecord, rdir: Path | None, problem: str | None
+    ) -> None:
+        if rdir is None:
+            self._emit_warning(f"could not persist the rotated credential of removed provider={name}: {problem}")
+            return
+        try:
+            write_recovery_file(account, record, recovery_dir=rdir)
+        except Exception as exc:  # noqa: BLE001 - reported
+            self._emit_warning(
+                f"could not persist the rotated credential of removed provider={name}: {problem}; "
+                f"recovery file failed ({type(exc).__name__})"
+            )
+            return
+        self._emit_warning(
+            f"the rotated credential of removed provider={name} went to a recovery file ({problem})"
+        )
+
     def add_provider(
         self,
         entry: ProviderEntry,
@@ -1864,6 +2262,12 @@ class BouncerCore:
     ) -> dict[str, Any]:
         """Dynamically register a NEW provider (refuses duplicates with 409/ProviderExistsError, T2/T33)."""
         t0 = time.perf_counter()
+        from .policy import refuse_unmatchable_tool_pattern  # V8: validate on change
+
+        for field_name in ("read_tools", "write_tools"):
+            for pattern in getattr(entry, field_name, None) or ():
+                if isinstance(pattern, str):
+                    refuse_unmatchable_tool_pattern(pattern, f"{field_name} pattern")
         clean_entry = ProviderEntry(
             name=entry.name,
             url=entry.url,
@@ -1880,7 +2284,10 @@ class BouncerCore:
             allow_unverified_pkce=entry.allow_unverified_pkce,
             allow_missing_iss=entry.allow_missing_iss,
             transport=entry.transport,
-            command=entry.command,
+            command=(
+                # U19: pin a socket-added stdio command to an absolute path, as the CLI does.
+                _resolve_stdio_command_abs(entry.command) if entry.transport == "stdio" else entry.command
+            ),
             args=list(entry.args),
             env=dict(entry.env),
             secret_env=dict(getattr(entry, "secret_env", {}) or {}),
@@ -1900,12 +2307,19 @@ class BouncerCore:
             else None
         )
 
+        if persist and self._config_path is not None:
+            # U14: validate bouncer.toml (owner, mode, symlink, syntax) before registering anything in memory,
+            # so a refused file cannot leave the provider live after a 400.
+            with self._config_lock:
+                load_config(self._config_path)
+
         with self._state_lock:
             if clean_entry.name in self._providers:
                 raise ProviderExistsError(
                     f"Provider {clean_entry.name!r} already exists. Remove it first before adding a new one."
                 )
             self._providers[clean_entry.name] = pcfg
+            self._drop_stale_credentials_locked(clean_entry.name)
             self._clear_provider_discovery_state_locked(clean_entry.name)
             self._register_provider_env_secrets_locked(pcfg)
             if clean_secret:
@@ -1914,33 +2328,21 @@ class BouncerCore:
             if clean_token:
                 self._register_secret_locked(clean_token)
 
-        now = time.time()
-        if (clean_entry.auth == "static" or clean_entry.transport == "stdio") and clean_token:
-            rec = OAuthTokenRecord(
-                mcp_url=clean_entry.url,
-                access_token=clean_token,
-                token_type=clean_entry.auth_scheme or "Static",
-                obtained_at=now,
-                updated_at=now,
-                auth_header=clean_entry.auth_header,
-                auth_scheme=clean_entry.auth_scheme,
-            )
-            if self._token_store is not None:
-                self._token_store.save(clean_entry.name, rec)
-            self.register_oauth_record(ow, clean_entry.name, rec)
-        elif self._token_store is not None:
-            existing: OAuthTokenRecord | None = None
-            with contextlib.suppress(OAuthStoreError, OSError):
-                existing = self._token_store.load(clean_entry.name)
-            if existing is not None:
-                # T2: register_oauth_record refuses mismatched mcp_url/resource and logs a warning.
-                self.register_oauth_record(ow, clean_entry.name, existing)
-
-        if persist and self._config_path is not None:
-            with self._config_lock:
-                cfg = load_config(self._config_path)
-                cfg.providers[clean_entry.name] = clean_entry
-                save_config(cfg, self._config_path)
+        try:
+            self._add_provider_persist(clean_entry, ow=ow, clean_token=clean_token, persist=persist)
+        except ProviderBusyError:
+            # The account lock was busy, so this call wrote nothing to the store: undo only what it did in
+            # memory and leave the store and the recovery files to whoever holds the lock.
+            self._rollback_add_provider(clean_entry.name, pcfg, delete_token=False)
+            raise
+        except BaseException:
+            # A failed token or config save must not leave the provider half-added (live in memory,
+            # its token in the store): undo what this call did and let the caller report the error.
+            # The token record is deleted whenever this call wrote (or tried to write) one: the account
+            # belongs to a provider that is not configured, so nothing of value can be lost.
+            wrote_token = (clean_entry.auth == "static" or clean_entry.transport == "stdio") and bool(clean_token)
+            self._rollback_add_provider(clean_entry.name, pcfg, delete_token=wrote_token)
+            raise
 
         self.notify_tools_list_changed(provider=clean_entry.name)
 
@@ -1973,6 +2375,79 @@ class BouncerCore:
             )
         return summary
 
+    def _add_provider_persist(
+        self, clean_entry: ProviderEntry, *, ow: str, clean_token: str | None, persist: bool
+    ) -> None:
+        """The store and config writes of `add_provider` (no lock held)."""
+        now = time.time()
+        if (clean_entry.auth == "static" or clean_entry.transport == "stdio") and clean_token:
+            rec = OAuthTokenRecord(
+                mcp_url=(
+                    _stdio_credential_binding(clean_entry.name)
+                    if clean_entry.transport == "stdio"
+                    else clean_entry.url
+                ),
+                access_token=clean_token,
+                token_type=clean_entry.auth_scheme or "Static",
+                obtained_at=now,
+                updated_at=now,
+                auth_header=clean_entry.auth_header,
+                auth_scheme=clean_entry.auth_scheme,
+            )
+            # V2: saved under the account lock, above any stored or leftover recovery generation.
+            with self._admin_refresh_lock(clean_entry.name):
+                rec = self._save_new_credential_locked(clean_entry.name, self._token_store, clean_entry.name, rec)
+                self.register_oauth_record(ow, clean_entry.name, rec)
+        elif self._token_store is not None:
+            existing: OAuthTokenRecord | None = None
+            with contextlib.suppress(OAuthStoreError, OSError):
+                existing = self._token_store.load(clean_entry.name)
+            if existing is not None:
+                # T2: register_oauth_record refuses mismatched mcp_url/resource and logs a warning.
+                self.register_oauth_record(ow, clean_entry.name, existing)
+
+        if persist and self._config_path is not None:
+            with self._config_lock:
+                cfg = load_config(self._config_path)
+                cfg.providers[clean_entry.name] = clean_entry
+                save_config(cfg, self._config_path)
+
+    def _rollback_add_provider(self, name: str, pcfg: ProviderConfig, *, delete_token: bool) -> None:
+        """Undo a failed `add_provider`: drop the provider, its credential, discovery state, client secret and saved token."""
+        with self._state_lock:
+            if self._providers.get(name) is pcfg:
+                self._providers.pop(name, None)
+            self._drop_stale_credentials_locked(name)
+            self._clear_provider_discovery_state_locked(name)
+            self._provider_client_secrets.pop(name, None)
+            for k in [k for k in self._provider_tools if k[1] == name]:
+                self._provider_tools.pop(k, None)
+            old_stdio = self._stdio_clients.pop(name, None)
+            self._stdio_owner_keys.pop(name, None)
+            self._active_stdio_secrets.pop(name, None)
+            self._rebuild_tool_cache_locked()
+        if old_stdio is not None:
+            with contextlib.suppress(Exception):
+                old_stdio.close()
+        if delete_token:
+            store = pcfg.token_store or self._token_store
+            if store is not None:
+                try:
+                    # Under the account lock, like every other delete of a credential.
+                    with self._admin_refresh_lock(name):
+                        store.delete(pcfg.store_account or name)
+                        # V2: no recovery file may bring a token of this account back.
+                        discard_recovery_files(
+                            self._recovery_dir(name, store=store, account=pcfg.store_account or name),
+                            pcfg.store_account or name,
+                            warn=self._emit_warning,
+                        )
+                except Exception as exc:  # noqa: BLE001 - reported; the original error is re-raised
+                    self._emit_warning(
+                        f"provider {name!r} was not added, but its token could not be deleted from the store "
+                        f"({type(exc).__name__}); remove it with `bouncer auth logout {name}`"
+                    )
+
     def remove_provider(
         self,
         name: str,
@@ -1984,27 +2459,28 @@ class BouncerCore:
     ) -> bool:
         """Remove a provider under refresh lock, tombstone credentials, delete store record, and revoke (T2/T6)."""
         t0 = time.perf_counter()
-        # T6: Bump tombstone and clear pending save retries BEFORE waiting on refresh lock.
+        if persist and self._config_path is not None:
+            # U14: refuse before deleting anything if bouncer.toml cannot be loaded (raises ValueError).
+            with self._config_lock:
+                load_config(self._config_path)
+        # V5: nothing changes before the account lock is held, so a removal that gives up waiting (503)
+        # leaves no trace; the tombstone is bumped when it commits, under the lock every save also holds.
         with self._state_lock:
             if name not in self._providers:
                 return False
-            self._credential_tombstones[name] = self._credential_tombstones.get(name, 0) + 1
-            for k in [k for k in self._save_retry_backoffs if k[1] == name]:
-                self._save_retry_backoffs.pop(k, None)
-            for (ow_k, p_k), cred in self._credentials.items():
-                if p_k == name:
-                    cred.save_pending = False
 
         lock = self._get_refresh_lock(name)
         records_to_revoke: list[tuple[OAuthTokenRecord, str | None]] = []
         old_stdio: StdioMcpClient | None = None
         removed_owners: list[str] = []
-        with lock:
+        with self._admin_refresh_lock(name, lock):
             with self._state_lock:
                 pcfg = self._providers.pop(name, None)
                 if pcfg is None:
                     return False
                 self._credential_tombstones[name] = self._credential_tombstones.get(name, 0) + 1
+                for k in [k for k in self._save_retry_backoffs if k[1] == name]:
+                    self._save_retry_backoffs.pop(k, None)
                 for k in [k for k in self._provider_tools if k[1] == name]:
                     self._provider_tools.pop(k, None)
                 self._clear_provider_discovery_state_locked(name)
@@ -2033,6 +2509,10 @@ class BouncerCore:
                             records_to_revoke.append((disk_rec, fallback_rev_ep))
                 with contextlib.suppress(OAuthStoreError, OSError):
                     store.delete(account)
+                with contextlib.suppress(OSError):
+                    discard_recovery_files(
+                        self._recovery_dir(name, store=store, account=account), account, warn=self._emit_warning
+                    )
 
         if old_stdio is not None:
             with contextlib.suppress(Exception):
@@ -2072,6 +2552,7 @@ class BouncerCore:
 
         with self._config_lock:
             cfg = load_config(self._config_path)
+        self._warn_unmatchable_provider_patterns(list(cfg.providers.values()))  # V8: warn on load
 
         added: list[str] = []
         updated: list[str] = []
@@ -2080,6 +2561,7 @@ class BouncerCore:
         stdio_to_close: list[StdioMcpClient] = []
         sessions_to_invalidate: list[tuple[str, str]] = []
         new_providers_to_load: list[tuple[str, ProviderConfig]] = []
+        removed_pending_saves: list[tuple[str, ProviderConfig, OAuthTokenRecord]] = []
 
         with self._state_lock:
             self._allow_dynamic_providers = bool(cfg.server.allow_dynamic_providers)
@@ -2088,7 +2570,7 @@ class BouncerCore:
             new_names = set(cfg.providers.keys())
 
             for pname in sorted(existing_names - new_names):
-                self._providers.pop(pname, None)
+                removed_pcfg = self._providers.pop(pname, None)
                 for k in [k for k in self._provider_tools if k[1] == pname]:
                     self._provider_tools.pop(k, None)
                 self._clear_provider_discovery_state_locked(pname)
@@ -2100,6 +2582,8 @@ class BouncerCore:
                 for (ow_k, p_k) in list(self._credentials):
                     if p_k == pname:
                         sessions_to_invalidate.append((ow_k, pname))
+                # U1: a removed provider keeps no credential in memory, so a later add cannot inherit it.
+                removed_pending_saves.extend(self._drop_stale_credentials_locked(pname, removed_pcfg))
                 removed.append(pname)
 
             for pname, entry in cfg.providers.items():
@@ -2129,6 +2613,8 @@ class BouncerCore:
                         or old_cfg.env != new_cfg.env
                         or old_cfg.secret_env != new_cfg.secret_env
                         or old_cfg.cwd != new_cfg.cwd
+                        # U18: the stdio token is injected under auth_header's name; restart on change.
+                        or (new_cfg.transport == "stdio" and old_cfg.auth_header != new_cfg.auth_header)
                     )
                     if url_changed or old_cfg.transport != new_cfg.transport:
                         # T2: Evict any in-memory credentials that no longer match the provider URL.
@@ -2177,6 +2663,7 @@ class BouncerCore:
                 client.close()
         for ow_k, p_k in sessions_to_invalidate:
             self._upstream.invalidate_session(ow_k, p_k)
+        self._persist_dropped_pending_saves(removed_pending_saves)
 
         for pname, pcfg in new_providers_to_load:
             store = pcfg.token_store or self._token_store
@@ -2235,7 +2722,7 @@ class BouncerCore:
 
         lock = self._get_refresh_lock(provider)
         old_stdio: StdioMcpClient | None = None
-        with lock:
+        with self._admin_refresh_lock(provider, lock):
             with self._state_lock:
                 pcfg = self._providers.get(provider)
                 if pcfg is None:
@@ -2306,25 +2793,15 @@ class BouncerCore:
             if pcfg is None:
                 raise KeyError(provider)
             ow = owner.strip() if isinstance(owner, str) and owner.strip() else self._default_owner
-            # T6: Increment tombstone and cancel pending saves BEFORE waiting on refresh lock.
-            self._credential_tombstones[provider] = self._credential_tombstones.get(provider, 0) + 1
-            for k in [k for k in self._save_retry_backoffs if k[1] == provider]:
-                self._save_retry_backoffs.pop(k, None)
-            if owner and owner.strip():
-                pre_owners = [ow]
-            else:
-                pre_owners = list({ow} | {o for (o, p) in self._credentials if p == provider})
-            for ev_ow in pre_owners:
-                existing_cred = self._credentials.get((ev_ow, provider))
-                if existing_cred is not None:
-                    existing_cred.save_pending = False
+            # V5: nothing changes before the account lock is held, so a logout that gives up waiting (503)
+            # leaves no trace; the tombstone is bumped when it commits, under the lock every save also holds.
 
         lock = self._get_refresh_lock(provider)
         records_to_revoke: list[tuple[OAuthTokenRecord, str | None]] = []
         old_stdio: StdioMcpClient | None = None
         deleted = False
         evict_owners: list[str] = []
-        with lock:
+        with self._admin_refresh_lock(provider, lock):
             with self._state_lock:
                 pcfg = self._providers.get(provider)
                 if pcfg is None:
@@ -2334,6 +2811,8 @@ class BouncerCore:
                     evict_owners = [ow]
                 else:
                     evict_owners = list({ow} | {o for (o, p) in self._credentials if p == provider})
+                for k in [k for k in self._save_retry_backoffs if k[1] == provider and k[0] in evict_owners]:
+                    self._save_retry_backoffs.pop(k, None)
                 store = pcfg.token_store or self._token_store
                 account = pcfg.store_account or provider
                 fallback_rev_ep = self._provider_revocation_endpoints.get(provider) or pcfg.revocation_endpoint
@@ -2357,6 +2836,11 @@ class BouncerCore:
                             records_to_revoke.append((disk_rec, fallback_rev_ep))
                 with contextlib.suppress(OAuthStoreError, OSError):
                     deleted = store.delete(account)
+                # U9/U20: a recovery file would bring the logged-out token back at the next start or refresh.
+                with contextlib.suppress(OSError):
+                    discard_recovery_files(
+                        self._recovery_dir(provider, store=store, account=account), account, warn=self._emit_warning
+                    )
 
             with self._state_lock:
                 self._provider_revocation_endpoints.pop(provider, None)
@@ -2434,7 +2918,7 @@ class BouncerCore:
         eff_scheme = validate_auth_scheme(auth_scheme) if auth_scheme is not None else pcfg.auth_scheme
         now = time.time()
         rec = OAuthTokenRecord(
-            mcp_url=pcfg.mcp_url,
+            mcp_url=_stdio_credential_binding(provider) if pcfg.transport == "stdio" else pcfg.mcp_url,
             access_token=clean_token,
             token_type=eff_scheme or "Static",
             obtained_at=now,
@@ -2444,9 +2928,9 @@ class BouncerCore:
         )
         lock = self._get_refresh_lock(provider)
         old_stdio_restart: StdioMcpClient | None = None
-        with lock:
-            if store is not None:
-                store.save(account, rec)
+        with self._admin_refresh_lock(provider, lock):
+            # V2: a new static token outranks every stored and recovery generation of the account.
+            rec = self._save_new_credential_locked(provider, store, account, rec)
             self.register_oauth_record(ow, provider, rec, save_pending=False, save_error=None)
             with self._state_lock:
                 self._clear_provider_discovery_state_locked(provider)
@@ -2505,10 +2989,23 @@ class BouncerCore:
                 self._provider_client_secrets[provider] = explicit_secret
                 self._register_secret_locked(explicit_secret)
             effective_secret = explicit_secret or self._provider_client_secrets.get(provider)
+            existing_cred = self._credentials.get((ow, provider))
+            # V10 (U1): nothing from a credential bound to another address (its client secret, its
+            # step-up scope, its registered client) is carried into a sign-in at this provider's URL.
+            if existing_cred is not None and not self._credential_bound_to(pcfg, existing_cred):
+                existing_cred = None
             if effective_secret is None:
-                existing_cred = self._credentials.get((ow, provider))
                 if existing_cred and existing_cred.oauth_record and existing_cred.oauth_record.client_secret:
                     effective_secret = existing_cred.oauth_record.client_secret
+            step_up_scope = existing_cred.step_up_scope if existing_cred is not None else None
+            # U20 (C10): reuse the client registered at the last login (only if bound to this provider).
+            registered_client = (
+                existing_cred.oauth_record
+                if existing_cred is not None
+                and existing_cred.oauth_record is not None
+                and self._credential_bound_to(pcfg, existing_cred)
+                else None
+            )
 
         authorize_url, flow = start_oauth_flow(
             provider,
@@ -2525,6 +3022,8 @@ class BouncerCore:
             flow_ttl=_PENDING_OAUTH_TTL_S,
             timeout=self._upstream_timeout_s,
             ssl_context=self._ssl_context,
+            registered_client=registered_client,
+            extra_scope=step_up_scope or None,  # U20 (C11): configured scope plus what the upstream asked for
         )
 
         now = time.time()
@@ -2552,6 +3051,92 @@ class BouncerCore:
             "provider": provider,
             "owner": ow,
         }
+
+    def _save_new_credential_locked(
+        self, provider: str, store: OAuthTokenStore | None, account: str, record: OAuthTokenRecord, *, min_generation: int = 0
+    ) -> OAuthTokenRecord:
+        """V2: give a new login or static token the generation 1 + the highest stored or recovery one, save it,
+        then delete the recovery files it supersedes. The caller holds the account lock. Raises the save error."""
+        from dataclasses import replace
+
+        from .oauth import new_login_generation
+
+        rdir = self._recovery_dir(provider, store=store, account=account)
+        gen = new_login_generation(
+            store, account, recovery_dir=rdir, min_generation=max(min_generation, record.generation), warn=self._emit_warning
+        )
+        record = replace(record, generation=gen)
+        if store is not None:
+            store.save(account, record)
+            discard_recovery_files(rdir, account, up_to_generation=gen, warn=self._emit_warning)
+        return record
+
+    def _persist_new_login(
+        self, owner: str, provider: str, record: OAuthTokenRecord, *, min_generation: int
+    ) -> tuple[OAuthTokenRecord, bool, str | None]:
+        """V2: save and register a new OAuth login under the account lock (bounded wait like a refresh).
+
+        Returns `(record, save_pending, save_error)`. If the lock cannot be had in time, the login is kept in
+        memory with a pending save (retried under the lock later) and a generation above everything seen.
+        """
+        from dataclasses import replace
+
+        from .oauth import new_login_generation
+
+        with self._state_lock:
+            pcfg = self._providers.get(provider)
+        if pcfg is None:
+            raise ProviderOAuthCallbackError(f"Provider '{provider}' no longer exists.", provider=provider)
+        store = pcfg.token_store or self._token_store
+        account = pcfg.store_account or provider
+        try:
+            # A lock file that cannot be opened is reported and the in-process lock alone is held, as for the
+            # admin changes; only a lock held by another process past the deadline defers the save.
+            with self._account_lock(
+                provider, self._refresh_lock_timeout_s, store=store, account=account, xproc_required=False
+            ):
+                with self._state_lock:
+                    cur = self._providers.get(provider)
+                if cur is None:
+                    raise ProviderOAuthCallbackError(f"Provider '{provider}' no longer exists.", provider=provider)
+                if not _credential_matches_provider(cur, record):
+                    raise ProviderOAuthCallbackError(
+                        f"The address of provider '{provider}' changed during sign-in; sign in again.", provider=provider
+                    )
+                save_err: str | None = None
+                try:
+                    record = self._save_new_credential_locked(
+                        provider, store, account, record, min_generation=min_generation
+                    )
+                except Exception as exc:  # noqa: BLE001 - C1: kept in memory, retried
+                    save_err = redact_secrets(
+                        sanitize_secret_text(
+                            str(exc) or type(exc).__name__,
+                            secrets_to_redact=(record.access_token, record.refresh_token, record.client_secret),
+                            scrub_b64_slices=True,
+                        ),
+                        self._secrets_snapshot(),
+                    )
+                self.register_oauth_record(
+                    owner, provider, record, save_pending=save_err is not None, save_error=save_err, pending_login=True
+                )
+                return record, save_err is not None, save_err
+        except _AccountLockUnavailable as exc:
+            record = replace(
+                record,
+                generation=new_login_generation(
+                    store,
+                    account,
+                    recovery_dir=self._recovery_dir(provider, store=store, account=account),
+                    min_generation=max(min_generation, record.generation),
+                    warn=self._emit_warning,
+                ),
+            )
+            save_err = f"credential store save deferred: {exc}"
+            self.register_oauth_record(
+                owner, provider, record, save_pending=True, save_error=save_err, pending_login=True
+            )
+            return record, True, save_err
 
     def complete_provider_oauth(
         self,
@@ -2642,26 +3227,26 @@ class BouncerCore:
                 provider=flow.provider,
             )
 
-        store = pcfg.token_store or self._token_store
-        account = pcfg.store_account or flow.provider
         save_pending = False
         save_err: str | None = None
+        with self._state_lock:
+            mem_cred = self._credentials.get((flow.owner, flow.provider))
+            mem_gen = mem_cred.oauth_record.generation if mem_cred is not None and mem_cred.oauth_record else -1
         try:
+            # V2: exchange the code without saving; the save happens below under the account lock.
             record = complete_oauth_flow(
                 flow,
                 cleaned_code,
                 iss=iss,
                 allow_missing_iss=pcfg.allow_missing_iss,
-                store=store,
-                account=account,
+                store=None,
                 timeout=self._upstream_timeout_s,
                 ssl_context=self._ssl_context,
             )
-        except OAuthStoreSaveError as exc:
-            # C1: Keep freshly issued tokens in memory even if store persistence failed.
-            record = exc.record
-            save_pending = True
-            save_err = redact_secrets(str(exc), self._secrets_snapshot())
+            # U9: a new login supersedes the stored and the in-memory record (and every recovery file).
+            record, save_pending, save_err = self._persist_new_login(
+                flow.owner, flow.provider, record, min_generation=mem_gen + 1
+            )
         except OAuthError as exc:
             safe_reason = redact_secrets(str(exc), self._secrets_snapshot())
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -2675,13 +3260,6 @@ class BouncerCore:
             )
             raise ProviderOAuthCallbackError(safe_reason, provider=flow.provider) from None
 
-        self.register_oauth_record(
-            flow.owner,
-            flow.provider,
-            record,
-            save_pending=save_pending,
-            save_error=save_err,
-        )
         old_stdio_restart: StdioMcpClient | None = None
         with self._state_lock:
             for k in [k for k in self._provider_tools if k[1] == flow.provider]:
@@ -2718,20 +3296,48 @@ class BouncerCore:
     # Grants (ephemeral + named persistent grants, A3 / D4)
     # ------------------------------------------------------------------
 
-    def _known_tool_names_for_grant_locked(self, grant: Grant) -> list[str]:
+    def _known_tools_index_locked(self) -> _KnownToolsIndex:
+        """Exposed tool names grouped by `(owner_key, provider)`, rebuilt only when the tool cache changes (U11).
+
+        `_rebuild_tool_cache_locked` replaces `_tool_cache` with a new dict, so identity plus size detects a
+        change. The index is never changed after it is built (only its result memo grows), so it can be read
+        outside `_state_lock`.
+        """
+        cache = self._tool_cache
+        memo = getattr(self, "_known_tools_index_memo", None)
+        if memo is not None and memo.source is cache and memo.size == len(cache):
+            return memo
+        grouped: dict[tuple[str, str], list[str]] = {}
+        for (k_owner, k_prov, _k_raw), ct in cache.items():
+            grouped.setdefault((k_owner, k_prov), []).append(ct.exposed_name)
+        memo = _KnownToolsIndex(cache, {k: tuple(v) for k, v in grouped.items()})
+        self._known_tools_index_memo = memo
+        return memo
+
+    @staticmethod
+    def _known_tool_names_from_index(
+        grant: Grant,
+        provider_names: Iterable[str],
+        owner_key_for: Callable[[str], str],
+        index: _KnownToolsIndex,
+    ) -> list[str]:
         allow_all = "*" in grant.allowed_providers
-        names: list[str] = []
-        seen: set[str] = set()
-        for pname in self._providers:
+        parts: list[tuple[str, str]] = []
+        for pname in provider_names:
             if not (allow_all or pname in grant.allowed_providers):
                 continue
-            ok_key = self._provider_owner_key_locked(grant.owner, pname)
-            for (k_owner, k_prov, _k_raw), ct in self._tool_cache.items():
-                if k_prov == pname and k_owner == ok_key and ct.exposed_name not in seen:
-                    seen.add(ct.exposed_name)
-                    names.append(ct.exposed_name)
-        names.sort()
-        return names
+            key = (owner_key_for(pname), pname)
+            if key in index.names:
+                parts.append(key)
+        return index.union_sorted(tuple(parts))
+
+    def _known_tool_names_for_grant_locked(self, grant: Grant) -> list[str]:
+        return self._known_tool_names_from_index(
+            grant,
+            self._providers,
+            lambda pname: self._provider_owner_key_locked(grant.owner, pname),
+            self._known_tools_index_locked(),
+        )
 
     def _find_grant_locked(self, identifier: str, *, now: float | None = None) -> Grant | None:
         if not isinstance(identifier, str) or not identifier:
@@ -2764,6 +3370,7 @@ class BouncerCore:
         ]
         for gid in to_remove:
             removed = self._grants_by_id.pop(gid, None)
+            self._mcp_ended_sessions.pop(gid, None)
             if removed is not None:
                 if self._grant_id_by_hash.get(removed.token_hash) == gid:
                     self._grant_id_by_hash.pop(removed.token_hash, None)
@@ -2774,6 +3381,72 @@ class BouncerCore:
         with self._state_lock:
             return self._prune_expired_grants_locked(time.time(), grace_seconds=grace_seconds)
 
+    # U5: grant changes (mint, rotate, update) are serialized by `_grant_mutation_lock`, and
+    # the grants file is written outside `_state_lock`, so a grants file lock held by another
+    # process never blocks authentication, other grants' calls or /health. Revokes skip this
+    # lock: they mark the grant revoked in memory at once and write the file afterwards.
+    _GRANT_MUTATION_TIMEOUT_S = 6.0
+
+    def _serialized_grant_change(method: Any) -> Any:  # type: ignore[misc]  # noqa: N805
+        def wrapper(self: BouncerCore, *args: Any, **kwargs: Any) -> Any:
+            if not self._grant_mutation_lock.acquire(timeout=self._GRANT_MUTATION_TIMEOUT_S):
+                raise GrantStoreBusyError("another grant change is still in progress; try again")
+            try:
+                self._flush_pending_store_revokes()
+                return method(self, *args, **kwargs)
+            finally:
+                self._grant_mutation_lock.release()
+
+        wrapper.__name__ = method.__name__
+        wrapper.__doc__ = method.__doc__
+        return wrapper
+
+    def _flush_pending_store_revokes(self) -> bool:
+        """Retry writing revokes whose earlier file write failed (U4/U5); never un-revokes.
+
+        Never called under `_state_lock`; each store write is bounded by the store's lock budget.
+        Returns True when no revoke is left unwritten.
+        """
+        if self._grants_store is None:
+            return True
+        with self._state_lock:
+            pending = sorted(self._pending_store_revokes)
+        for gid in pending:
+            try:
+                self._grants_store.revoke(gid)
+            except (GrantStoreError, ValueError, OSError):
+                return False
+            with self._state_lock:
+                self._pending_store_revokes.discard(gid)
+        return True
+
+    # V10: at shutdown, retry unwritten revokes for at most this long (plus one store lock budget).
+    _PENDING_REVOKE_SHUTDOWN_WAIT_S = 2.0
+
+    def _flush_pending_store_revokes_at_shutdown(self) -> None:
+        """V10: a revoke whose file write failed must not be lost silently when the server stops."""
+        if self._grants_store is None:
+            return
+        deadline = time.monotonic() + self._PENDING_REVOKE_SHUTDOWN_WAIT_S
+        while True:
+            try:
+                done = self._flush_pending_store_revokes()
+            except Exception:  # noqa: BLE001 - never let this abort the rest of shutdown()
+                done = False
+            if done or time.monotonic() >= deadline:
+                break
+            time.sleep(0.1)
+        with self._state_lock:
+            left = sorted(self._pending_store_revokes)
+        if left:
+            self._emit_warning(
+                "REVOKE NOT SAVED: grant(s) " + ", ".join(left) + " were revoked in this server, but the "
+                "revoke could not be written to the grants file before shutdown; they will be VALID AGAIN "
+                "when Bouncer restarts. Revoke them again (`bouncer grant revoke <id>`) once the grants "
+                "file is writable."
+            )
+
+    @_serialized_grant_change
     def mint_grant(
         self,
         *,
@@ -2793,12 +3466,24 @@ class BouncerCore:
         auth_method: str | None = None,
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
-        if mode not in VALID_GRANT_MODES:
-            raise ValueError("mode must be 'readonly', 'shadow', or 'live'")
         if not isinstance(persistent, bool):
             raise ValueError("persistent must be a boolean")
-        clean_name = _validate_grant_name(name)
-        normalized_rules = _normalize_policy_rules(policy_rules)
+        # U24: one validation shared with the offline `bouncer grant add` path (policy.validate_grant_spec).
+        from .policy import validate_grant_spec
+
+        with self._state_lock:
+            known_providers = set(self._providers.keys())
+        spec = validate_grant_spec(
+            name=name,
+            mode=mode,
+            allowed_tools=allowed_tools,
+            allowed_providers=allowed_providers,
+            policy_rules=policy_rules,
+            ttl_seconds=ttl_seconds,
+            known_providers=known_providers,
+        )
+        clean_name = spec.name
+        normalized_rules = spec.policy_rules
         eff_owner = owner.strip() if isinstance(owner, str) else ""
         eff_workflow = workflow.strip() if isinstance(workflow, str) else ""
         eff_lane = lane.strip() if isinstance(lane, str) else ""
@@ -2815,9 +3500,8 @@ class BouncerCore:
         elif not eff_owner or not eff_workflow or not eff_lane or not eff_run_id:
             raise ValueError("owner, workflow, lane, and run_id are required")
 
-        validated_ttl = _validate_ttl_seconds(ttl_seconds)
-        if not isinstance(allowed_tools, list) or not all(isinstance(t, str) and t for t in allowed_tools):
-            raise ValueError("allowed_tools must be a list of non-empty strings")
+        validated_ttl = spec.ttl_seconds
+        allowed_tools = list(spec.allowed_tools)
 
         if token is not None:
             if (
@@ -2839,10 +3523,7 @@ class BouncerCore:
 
         with self._state_lock:
             self._prune_expired_grants_locked(now)
-            normalized_providers = _normalize_allowed_providers(
-                allowed_providers,
-                known_providers=set(self._providers.keys()),
-            )
+            normalized_providers = spec.allowed_providers
             if token_hash in self._grant_id_by_hash:
                 raise ValueError("grant token already in use")
             if clean_name is not None:
@@ -2870,7 +3551,11 @@ class BouncerCore:
             # R13: Do NOT register grant tokens in _known_secrets (kept strictly for upstream/admin secrets).
             if persistent and self._grants_store is not None:
                 record_to_save = grant.to_persistent_record()
-                self._grants_store.upsert(record_to_save)
+        # U5: file I/O outside _state_lock; the name and token checks above stay valid because
+        # every grant change holds _grant_mutation_lock (see _serialized_grant_change).
+        if record_to_save is not None and self._grants_store is not None:
+            self._grants_store.upsert(record_to_save)
+        with self._state_lock:
             self._grants_by_id[grant_id] = grant
             self._grant_id_by_hash[token_hash] = grant_id
             known_tools = self._known_tool_names_for_grant_locked(grant)
@@ -2892,6 +3577,7 @@ class BouncerCore:
         out["token"] = raw_token
         return out
 
+    @_serialized_grant_change
     def rotate_grant(
         self,
         identifier: str,
@@ -2914,18 +3600,31 @@ class BouncerCore:
                 raise ValueError("Cannot rotate a revoked grant")
             if grant.expires_at is not None and grant.expires_at <= now:
                 raise ValueError("Cannot rotate an expired grant")
-            if grant.persistent and self._grants_store is not None:
+            write_store = grant.persistent and self._grants_store is not None
+        if write_store and self._grants_store is not None:
+            # U5: file I/O outside _state_lock.
+            try:
                 updated_rec = self._grants_store.rotate(
                     grant.grant_id,
                     new_token_hash=new_hash,
                     new_token_masked=new_masked,
                     now=now,
                 )
-                if updated_rec is None:
-                    return None
-                if updated_rec.revoked:
+            except GrantAlreadyRevokedError:
+                # U16: revoked on disk by someone else; refuse the token here too.
+                with self._state_lock:
                     grant.revoked = True
-                    raise ValueError("Cannot rotate a revoked grant")
+                raise
+            if updated_rec is None:
+                return None
+            if updated_rec.revoked:
+                with self._state_lock:
+                    grant.revoked = True
+                raise ValueError("Cannot rotate a revoked grant")
+        with self._state_lock:
+            if grant.revoked:
+                # A revoke that landed while the file was being written wins (R4/T5).
+                raise ValueError("Cannot rotate a revoked grant")
             old_hash = grant.token_hash
             self._grant_id_by_hash.pop(old_hash, None)
             grant.token_hash = new_hash
@@ -2950,6 +3649,7 @@ class BouncerCore:
         out["token"] = new_token
         return out
 
+    @_serialized_grant_change
     def update_grant(
         self,
         grant_id: str,
@@ -2964,10 +3664,10 @@ class BouncerCore:
         t0 = time.perf_counter()
         if mode is not None and mode not in VALID_GRANT_MODES:
             raise ValueError("mode must be 'readonly', 'shadow', or 'live'")
-        if allowed_tools is not None and (
-            not isinstance(allowed_tools, list) or not all(isinstance(t, str) and t for t in allowed_tools)
-        ):
-            raise ValueError("allowed_tools must be a list of non-empty strings")
+        if allowed_tools is not None:
+            from .policy import normalize_grant_allowed_tools  # shared with the offline CLI update path
+
+            allowed_tools = list(normalize_grant_allowed_tools(allowed_tools))
         normalized_rules: tuple[PolicyRule, ...] | None = None
         if policy_rules is not None:
             normalized_rules = _normalize_policy_rules(policy_rules)
@@ -2993,8 +3693,11 @@ class BouncerCore:
                 changes.append(f"allowed_providers={','.join(normalized_providers)}")
             if normalized_rules is not None:
                 changes.append(f"policy_rules={len(normalized_rules)}")
-            if grant.persistent and changes and self._grants_store is not None:
-                # T5: Update atomically via GrantStore.update_fields under _state_lock (never clobber revoked).
+            write_store = grant.persistent and bool(changes) and self._grants_store is not None
+        if write_store and self._grants_store is not None:
+            # T5: Update atomically via GrantStore.update_fields (never clobber revoked).
+            # U5: file I/O outside _state_lock.
+            try:
                 updated_rec = self._grants_store.update_fields(
                     grant.grant_id,
                     mode=mode,
@@ -3003,11 +3706,20 @@ class BouncerCore:
                     policy_rules=[r.to_dict() for r in normalized_rules] if normalized_rules is not None else None,
                     now=now,
                 )
-                if updated_rec is None:
-                    return None
-                if updated_rec.revoked:
+            except GrantAlreadyRevokedError:
+                # U16: revoked on disk by someone else; refuse the token here too.
+                with self._state_lock:
                     grant.revoked = True
-                    raise ValueError("Cannot update a revoked grant")
+                raise
+            if updated_rec is None:
+                return None
+            if updated_rec.revoked:
+                with self._state_lock:
+                    grant.revoked = True
+                raise ValueError("Cannot update a revoked grant")
+        with self._state_lock:
+            if grant.revoked:
+                raise ValueError("Cannot update a revoked grant")
             if mode is not None:
                 grant.mode = mode
             if allowed_tools is not None:
@@ -3044,31 +3756,43 @@ class BouncerCore:
         """Atomically revoke a grant by grant_id or unique active name and close SSE streams (T5/T19)."""
         t0 = time.perf_counter()
         now = time.time()
+        store_error: GrantStoreError | None = None
         with self._state_lock:
             grant = self._find_grant_locked(identifier, now=now)
             if grant is None:
                 return None
-            if grant.persistent and self._grants_store is not None:
-                revoked_rec = self._grants_store.revoke(grant.grant_id, now=now)
-                if revoked_rec is not None:
-                    real_grant_id = revoked_rec.grant_id
-                else:
-                    real_grant_id = grant.grant_id
-            else:
-                real_grant_id = grant.grant_id
+            # U4: refuse the token in memory first, so a failed file write can never leave it working.
             grant.revoked = True
+            real_grant_id = grant.grant_id
+            write_store = grant.persistent and self._grants_store is not None
+        if write_store and self._grants_store is not None:
+            # U5: file I/O outside _state_lock.
+            try:
+                self._grants_store.revoke(real_grant_id, now=now)
+            except GrantStoreError as exc:
+                store_error = exc
+                with self._state_lock:
+                    self._pending_store_revokes.add(real_grant_id)
+            else:
+                # V10: a revoke is also a grant change: write earlier revokes still waiting.
+                self._flush_pending_store_revokes()
 
         self.close_grant_sse_streams(real_grant_id)
 
         self._record_audit(
-            decision="allowed",
+            decision="allowed" if store_error is None else "error",
             method="admin/grant_revoke",
             latency_ms=(time.perf_counter() - t0) * 1000.0,
             grant=grant,
             mode=grant.mode,
             auth_method=auth_method,
-            reason="revoked grant",
+            reason="revoked grant" if store_error is None else f"revoked grant in memory; saving failed: {store_error}",
         )
+        if store_error is not None:
+            raise GrantStoreError(
+                f"grant {real_grant_id} is revoked in this server, but saving the revoke to the "
+                f"grants file failed ({store_error}); it may be valid again after a restart"
+            )
         return real_grant_id
 
     def revoke_grant(self, grant_id: str, *, auth_method: str | None = None) -> bool:
@@ -3099,22 +3823,96 @@ class BouncerCore:
 
         if should_persist and self._grants_store is not None:
             with contextlib.suppress(Exception):
-                self._grants_store.update_last_seen(grant_id, now, persist_client)
+                # U5: this runs on the request thread; never wait long for the file lock.
+                self._grants_store.update_last_seen(grant_id, now, persist_client, lock_timeout=0.1)
 
     def list_grants(self, *, base_url: str | None = None) -> list[dict[str, Any]]:
         now = time.time()
+        # U11: take a cheap snapshot under the lock; build the views (the costly part) outside it.
         with self._state_lock:
             self._prune_expired_grants_locked(now)
             grants = list(self._grants_by_id.values())
-            grants.sort(key=lambda g: (g.revoked, -g.created_at))
-            return [
-                g.public_view(
-                    now=now,
-                    base_url=base_url,
-                    known_tools=self._known_tool_names_for_grant_locked(g),
+            provider_names = list(self._providers)
+            index = self._known_tools_index_locked()
+            owner_keys: dict[tuple[str, str], str] = {}
+            for grant_owner in {g.owner for g in grants}:
+                for pname in provider_names:
+                    owner_keys[(grant_owner, pname)] = self._provider_owner_key_locked(grant_owner, pname)
+        grants.sort(key=lambda g: (g.revoked, -g.created_at))
+        known_memo: dict[tuple[str, tuple[str, ...]], list[str]] = {}
+        views: list[dict[str, Any]] = []
+        for g in grants:
+            memo_key = (g.owner, tuple(g.allowed_providers))
+            known = known_memo.get(memo_key)
+            if known is None:
+                known = self._known_tool_names_from_index(
+                    g,
+                    provider_names,
+                    lambda pname, ow=g.owner: owner_keys[(ow, pname)],
+                    index,
                 )
-                for g in grants
-            ]
+                known_memo[memo_key] = known
+            views.append(g.public_view(now=now, base_url=base_url, known_tools=list(known)))
+        return views
+
+    # U21: MCP session ids verify without server memory, so they survive a Bouncer restart.
+    # An id is `sess_<nonce>.<mac>`, the MAC a truncated HMAC-SHA256 over a fixed label and the
+    # nonce, keyed with the grant's token hash. It verifies for that grant only, and stops
+    # verifying when the token is rotated. A request carrying an id that does not verify gets
+    # 404 (MCP spec), so the client starts a new session with `initialize`. The grant token stays
+    # the access control; a session id grants nothing by itself.
+    _MCP_SESSION_MAC_LABEL = b"databeets-bouncer/mcp-session/v1\x00"
+    _MCP_SESSION_MAC_BYTES = 18
+    _MAX_ENDED_MCP_SESSIONS_PER_GRANT = 256
+
+    @classmethod
+    def _mcp_session_mac(cls, token_hash: str, nonce: str) -> str:
+        import base64
+
+        digest = hmac.new(
+            token_hash.encode("utf-8"),
+            cls._MCP_SESSION_MAC_LABEL + nonce.encode("utf-8"),
+            hashlib.sha256,
+        ).digest()[: cls._MCP_SESSION_MAC_BYTES]
+        return base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+
+    def _grant_token_hash(self, grant: Grant) -> str:
+        with self._state_lock:
+            return grant.token_hash
+
+    def issue_mcp_session_id(self, grant: Grant) -> str:
+        nonce = secrets.token_urlsafe(16)
+        return f"sess_{nonce}.{self._mcp_session_mac(self._grant_token_hash(grant), nonce)}"
+
+    def _mcp_session_verifies(self, grant: Grant, session_id: str) -> bool:
+        if not isinstance(session_id, str) or not session_id.startswith("sess_") or len(session_id) > 128:
+            return False
+        nonce, sep, mac = session_id[len("sess_") :].rpartition(".")
+        if not sep or not nonce or not mac or not mac.isascii():
+            return False
+        expected = self._mcp_session_mac(self._grant_token_hash(grant), nonce)
+        return hmac.compare_digest(mac, expected)
+
+    def mcp_session_known(self, grant: Grant, session_id: str) -> bool:
+        if not self._mcp_session_verifies(grant, session_id):
+            return False
+        with self._state_lock:
+            return session_id not in self._mcp_ended_sessions.get(grant.grant_id, {})
+
+    def end_mcp_session(self, grant: Grant, session_id: str) -> bool:
+        """End a session (DELETE /mcp). Returns False if the id does not verify for `grant`.
+
+        The ended set lives in memory only: an ended id verifies again after a restart. That is
+        harmless, because a session carries no server state; it only names a conversation.
+        """
+        if not self._mcp_session_verifies(grant, session_id):
+            return False
+        with self._state_lock:
+            ended = self._mcp_ended_sessions.setdefault(grant.grant_id, {})
+            ended[session_id] = None
+            while len(ended) > self._MAX_ENDED_MCP_SESSIONS_PER_GRANT:
+                ended.pop(next(iter(ended)))
+        return True
 
     def authenticate_grant(self, token: str | None) -> tuple[Grant | None, str]:
         if not token:
@@ -3235,7 +4033,7 @@ class BouncerCore:
             provider_count = len(self._providers)
             grants_load_error = self._grants_load_error is not None
         audit_stats = self._audit_store.stats()
-        audit_ok = bool(audit_stats.get("write_errors", 0) == 0)
+        audit_ok = bool(audit_stats.get("healthy", audit_stats.get("write_errors", 0) == 0))
         return {
             "ok": audit_ok and not grants_load_error,
             "version": BOUNCER_VERSION,
@@ -3323,6 +4121,8 @@ class BouncerCore:
                     else:
                         status = "healthy"
                         needs_auth = False
+                    if cred.step_up_scope is not None and not cred.revoked:
+                        status, needs_auth = "needs_scope", True
                     providers_report.append(
                         {
                             "owner": ow,
@@ -3336,7 +4136,13 @@ class BouncerCore:
                             "can_refresh": can_ref,
                             "last_refreshed_at": cred.last_refreshed_at,
                             "login_url": pcfg.reauth_url if needs_auth or status == "expired" else None,
-                            "reason": redact_secrets(cred.last_error or "", secrets_snap),
+                            "reason": redact_secrets(
+                                _step_up_reason(cred.step_up_scope)
+                                if status == "needs_scope"
+                                else (cred.last_error or ""),
+                                secrets_snap,
+                            ),
+                            "required_scope": cred.step_up_scope or None,
                             "save_pending": cred.save_pending,
                             "save_error": redact_secrets(cred.save_error, secrets_snap) if cred.save_error else None,
                             "discovery_error": safe_disc_err,
@@ -3346,7 +4152,7 @@ class BouncerCore:
 
         audit_stats = self._audit_store.stats()
         overall = "ok"
-        if any(p["status"] in ("revoked", "missing") for p in providers_report):
+        if any(p["status"] in ("revoked", "missing", "needs_scope") for p in providers_report):
             overall = "needs_auth"
         elif (
             any(
@@ -3355,7 +4161,7 @@ class BouncerCore:
                 or p.get("discovery_error")
                 for p in providers_report
             )
-            or audit_stats.get("write_errors", 0) > 0
+            or not audit_stats.get("healthy", audit_stats.get("write_errors", 0) == 0)
             or grants_load_error is not None
         ):
             overall = "warning"
@@ -3447,14 +4253,14 @@ class BouncerCore:
         latest_audit = list(reversed(audit_list[-eff_audit_limit:])) if eff_audit_limit > 0 else []
 
         overall = "ok"
-        if any(p["status"] in ("revoked", "missing") for p in providers_report):
+        if any(p["status"] in ("revoked", "missing", "needs_scope") for p in providers_report):
             overall = "needs_auth"
         elif any(
             p["status"] in ("expired", "expiring_soon")
             or p.get("save_pending")
             or p.get("discovery_error")
             for p in providers_report
-        ) or audit_stats.get("write_errors", 0) > 0:
+        ) or not audit_stats.get("healthy", audit_stats.get("write_errors", 0) == 0):
             overall = "warning"
 
         return {
@@ -3487,6 +4293,73 @@ class BouncerCore:
                 lock = threading.Lock()
                 self._refresh_locks[pname] = lock
             return lock
+
+    # Account lock (V2/V5). Lock order: the per-provider refresh lock (`_refresh_locks[p]`) first, then the
+    # account's cross-process lock (`oauth.cross_process_lock`: its in-process thread lock, then the flock),
+    # then `_state_lock` only for short in-memory updates (never store, file or network I/O under it). Every
+    # save or delete of an account's credential holds the first two: refresh, pending-save retry, login, set
+    # token, provider add with a token, logout, removal, credential reload, a reload's dropped pending saves.
+    # Start-up recovery import holds the cross-process lock (nothing else runs yet). Tombstones are bumped
+    # only by a change that commits (under the account lock, or by a reload that drops the provider), never
+    # before a wait, so a logout or removal that gives up waiting (503) leaves no trace.
+    @contextlib.contextmanager
+    def _account_lock(
+        self,
+        provider: str,
+        timeout_s: float,
+        *,
+        store: OAuthTokenStore | None = None,
+        account: str | None = None,
+        xproc_required: bool = True,
+    ) -> Iterator[None]:
+        """Hold `provider`'s refresh lock and its account's cross-process lock within one deadline.
+
+        Raises `_AccountLockUnavailable` when the deadline passes (or, with `xproc_required`, when the lock
+        file cannot be opened); nothing has been changed by then. Without `xproc_required` a lock file that
+        cannot be opened is reported and the in-process lock alone is held.
+        """
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        lock = self._get_refresh_lock(provider)
+        if not lock.acquire(timeout=max(0.0, float(timeout_s))):
+            raise _AccountLockUnavailable(f"timed out after {timeout_s:g} s waiting for the refresh lock of '{provider}'")
+        with contextlib.ExitStack() as held:
+            held.callback(lock.release)
+            lock_file = self._refresh_lock_file(provider, store=store, account=account)
+            if lock_file is not None:
+                remaining = deadline - time.monotonic()
+                try:
+                    if remaining <= 0:
+                        raise TimeoutError
+                    held.enter_context(cross_process_lock(lock_file, timeout_s=remaining))
+                except TimeoutError:
+                    raise _AccountLockUnavailable(
+                        f"timed out after {timeout_s:g} s waiting for the account lock of '{provider}'"
+                    ) from None
+                except OAuthStoreError as exc:
+                    if xproc_required:
+                        raise _AccountLockUnavailable(str(exc)) from None
+                    self._emit_warning(
+                        f"could not open the account lock file of provider={provider} ({exc}); "
+                        "holding the in-process lock only"
+                    )
+            yield
+
+    @contextlib.contextmanager
+    def _admin_refresh_lock(self, provider: str, lock: threading.Lock | None = None) -> Iterator[None]:
+        """Hold `provider`'s account lock for an admin change, or raise ProviderBusyError after a deadline.
+
+        `lock` is accepted for compatibility; the provider's own refresh lock is always the one taken.
+        """
+        budget = self._admin_refresh_lock_timeout_s
+        with contextlib.ExitStack() as held:
+            try:
+                held.enter_context(self._account_lock(provider, budget, xproc_required=False))
+            except _AccountLockUnavailable:
+                raise ProviderBusyError(
+                    f"Provider '{provider}' is busy: a token refresh has held its lock for more than {budget:g} s. "
+                    "Nothing was changed; try again."
+                ) from None
+            yield
 
     def _auth_hint(self, provider: str, pcfg: ProviderConfig | None = None) -> str:
         if pcfg is None:
@@ -3570,7 +4443,24 @@ class BouncerCore:
         Returns True if saved (or no longer pending/deleted), False if save still failed.
         """
         lock = self._get_refresh_lock(provider)
-        with lock:
+        # U7: short bounded waits (this also runs at shutdown); a busy lock just means "try again later",
+        # and at shutdown the record then goes to a recovery file.
+        if not lock.acquire(timeout=_SAVE_RETRY_LOCK_TIMEOUT_S):
+            return False
+        with contextlib.ExitStack() as held:
+            held.callback(lock.release)
+            lock_file = self._refresh_lock_file(provider)
+            if lock_file is not None:
+                try:
+                    held.enter_context(cross_process_lock(lock_file, timeout_s=_SAVE_RETRY_LOCK_TIMEOUT_S))
+                except TimeoutError:
+                    return False
+                except OAuthStoreError as exc:
+                    # V2: as for admin changes and logins: report it and go on under the in-process lock.
+                    self._emit_warning(
+                        f"could not open the account lock file of provider={provider} ({exc}); "
+                        "holding the in-process lock only"
+                    )
             with self._state_lock:
                 pcfg = self._providers.get(provider)
                 cred = self._credentials.get((owner, provider))
@@ -3591,6 +4481,108 @@ class BouncerCore:
                     return True
                 account = pcfg.store_account or provider
                 record = cred.oauth_record
+                is_login = cred.pending_login
+
+            newer_sign_in = False
+            if is_login:
+                # A sign-in made later elsewhere (e.g. `bouncer auth login` while this save waited) wins over
+                # this deferred one: bring a later one from a recovery file into the store, then adopt it.
+                from .oauth import _recovery_files_for
+
+                rdir_now = self._recovery_dir(provider)
+                if any(
+                    _signed_in_later(r, record) and _credential_matches_provider(pcfg, r)
+                    for r, _s, _p in _recovery_files_for(rdir_now, account, warn=self._emit_warning)
+                ):
+                    status, _r, _e = import_recovery_file(
+                        store, account, recovery_dir=rdir_now,
+                        matches=lambda r: _credential_matches_provider(pcfg, r), warn=self._emit_warning,
+                    )
+                    if status == "failed":
+                        return False
+                stored_now: OAuthTokenRecord | None = None
+                with contextlib.suppress(Exception):
+                    stored_now = store.load(account)
+                newer_sign_in = (
+                    stored_now is not None
+                    and _signed_in_later(stored_now, record)
+                    and _credential_matches_provider(pcfg, stored_now)
+                )
+
+            if is_login and not newer_sign_in:
+                # V2: a deferred login is never replaced by the stored record (which may be a refresh of the
+                # old login with the same generation): it is saved above everything stored or recovered.
+                from dataclasses import replace
+
+                from .oauth import new_login_generation
+
+                gen = new_login_generation(
+                    store,
+                    account,
+                    recovery_dir=self._recovery_dir(provider),
+                    min_generation=record.generation,
+                    warn=self._emit_warning,
+                )
+                to_save = replace(record, generation=gen) if gen != record.generation else record
+                try:
+                    store.save(account, to_save)
+                except Exception as exc:  # noqa: BLE001 - retried later
+                    err = redact_secrets(str(exc) or type(exc).__name__, self._secrets_snapshot())
+                    with self._state_lock:
+                        cred = self._credentials.get((owner, provider))
+                        if cred is not None and cred.oauth_record is record:
+                            cred.save_error = err
+                    return False
+                with self._state_lock:
+                    cred = self._credentials.get((owner, provider))
+                    if (
+                        cred is not None
+                        and cred.oauth_record is record
+                        and self._credential_tombstones.get(provider, 0) == expected_tomb
+                    ):
+                        cred.oauth_record = to_save
+                        cred.save_pending = False
+                        cred.save_error = None
+                        cred.pending_login = False
+                with contextlib.suppress(OSError):
+                    discard_recovery_files(
+                        self._recovery_dir(provider), account, up_to_generation=gen, warn=self._emit_warning
+                    )
+                return True
+
+            # U9: compare before overwriting: a newer record written by another process (a new login,
+            # a CLI refresh) wins over this pending one, which is then dropped from memory in its favour.
+            stored: OAuthTokenRecord | None = None
+            with contextlib.suppress(Exception):
+                stored = store.load(account)
+            if (
+                stored is not None
+                and stored.access_token
+                and (newer_sign_in or _record_supersedes(stored, record))
+                and _credential_matches_provider(pcfg, stored)
+            ):
+                with self._state_lock:
+                    cred = self._credentials.get((owner, provider))
+                    if (
+                        cred is not None
+                        and cred.oauth_record is record
+                        and self._credential_tombstones.get(provider, 0) == expected_tomb
+                    ):
+                        cred.access_token = stored.access_token
+                        cred.refresh_token = stored.refresh_token or ""
+                        cred.expires_at = stored.expires_at if stored.expires_at is not None else float("inf")
+                        cred.oauth_record = stored
+                        cred.revoked = False
+                        cred.last_error = None
+                        cred.save_pending = False
+                        cred.save_error = None
+                        cred.pending_login = False
+                        self._register_secret_locked(stored.access_token)
+                        self._register_secret_locked(stored.refresh_token)
+                self._emit_warning(
+                    f"kept the newer stored credential for provider={provider} instead of a pending older one"
+                )
+                return True
 
             try:
                 store.save(account, record)
@@ -3615,6 +4607,11 @@ class BouncerCore:
                 ):
                     cred.save_pending = False
                     cred.save_error = None
+            # U9: an older recovery file for this account is now superseded by what was saved.
+            with contextlib.suppress(OSError):
+                discard_recovery_files(
+                    self._recovery_dir(provider), account, up_to_generation=record.generation, warn=self._emit_warning
+                )
             return True
 
     def flush_pending_saves(self) -> int:
@@ -3629,12 +4626,73 @@ class BouncerCore:
             self._retry_pending_save(ow, prov)
 
         still_pending: list[tuple[str, str, str | None]] = []
+        to_recover: list[tuple[str, str, str, OAuthTokenRecord]] = []
         with self._state_lock:
             secrets_snap = frozenset(self._known_secrets | self._active_secrets_locked())
             for (ow, prov), cred in self._credentials.items():
                 if cred.save_pending and cred.oauth_record is not None:
                     err = redact_secrets(cred.save_error or "unknown error", secrets_snap)
                     still_pending.append((ow, prov, err))
+                    pcfg = self._providers.get(prov)
+                    to_recover.append((ow, prov, (pcfg.store_account if pcfg else None) or prov, cred.oauth_record))
+        # U9 (G5): the rotated token must survive the exit: write a 0600 recovery file that the next
+        # start-up (or the next refresh, server or CLI) imports into the store.
+        recovery_notes: list[str] = []
+        for ow, prov, account, record in to_recover:
+            rdir = self._recovery_dir(prov)
+            if rdir is None:
+                recovery_notes.append(f"{escape_log_field(prov, max_len=64)}: no recovery folder (token lost)")
+                continue
+            try:
+                to_write = record
+                with self._state_lock:
+                    cred = self._credentials.get((ow, prov))
+                    is_login = cred is not None and cred.pending_login
+                    pcfg_now = self._providers.get(prov)
+                store_now = (pcfg_now.token_store if pcfg_now else None) or self._token_store
+                if is_login and store_now is not None:
+                    stored_now: OAuthTokenRecord | None = None
+                    with contextlib.suppress(Exception):
+                        stored_now = store_now.load(account)
+                    if (
+                        stored_now is not None
+                        and _signed_in_later(stored_now, record)
+                        and pcfg_now is not None
+                        and _credential_matches_provider(pcfg_now, stored_now)
+                    ):
+                        # A later sign-in is already stored: this older deferred one must not outrank it.
+                        recovery_notes.append(f"{escape_log_field(prov, max_len=64)}: a newer sign-in is stored")
+                        continue
+                if is_login:
+                    # V2: a deferred login must outrank whatever the store holds when it is imported.
+                    from dataclasses import replace
+
+                    from .oauth import new_login_generation
+
+                    gen = new_login_generation(
+                        store_now,
+                        account,
+                        recovery_dir=rdir,
+                        min_generation=record.generation,
+                        warn=self._emit_warning,
+                    )
+                    to_write = replace(record, generation=gen)
+                path = write_recovery_file(account, to_write, recovery_dir=rdir)
+                # V2: a logout or removal that committed meanwhile already deleted this account's files;
+                # take this one back too, or it would bring the token back at the next start.
+                with self._state_lock:
+                    cred = self._credentials.get((ow, prov))
+                    gone = cred is None or cred.oauth_record is not record or not cred.save_pending
+                if gone:
+                    with contextlib.suppress(OSError):
+                        path.unlink()
+                    recovery_notes.append(f"{escape_log_field(prov, max_len=64)}: logged out or saved meanwhile")
+                    continue
+                recovery_notes.append(f"{escape_log_field(prov, max_len=64)}: wrote recovery file {path}")
+            except Exception as exc:  # noqa: BLE001 - reported below
+                recovery_notes.append(
+                    f"{escape_log_field(prov, max_len=64)}: recovery file failed ({type(exc).__name__})"
+                )
         if still_pending:
             summary = ", ".join(
                 f"{escape_log_field(prov, max_len=64)} ({escape_log_field(err, max_len=256)})"
@@ -3643,12 +4701,12 @@ class BouncerCore:
             with contextlib.suppress(OSError):
                 sys.stderr.write(
                     f"[bouncer] warning: {len(still_pending)} rotated credential(s) could not be "
-                    f"persisted before shutdown: {summary}\n"
+                    f"persisted before shutdown: {summary}; " + "; ".join(recovery_notes) + "\n"
                 )
                 sys.stderr.flush()
         return len(still_pending)
 
-    def _current_access_token(self, owner: str, provider: str) -> str:
+    def _current_access_token(self, owner: str, provider: str, *, target_url: str | None = None) -> str:
         need_proactive_refresh: str | None = None
         with self._state_lock:
             pcfg = self._providers.get(provider)
@@ -3677,6 +4735,17 @@ class BouncerCore:
                     f"Missing access token for '{provider}'.",
                     hint=hint,
                 )
+            # U1: never send a credential to an address it was not registered for.
+            if not self._credential_bound_to(pcfg, cred) or (
+                target_url is not None
+                and _normalize_url_binding(target_url) != _normalize_url_binding(pcfg.mcp_url)
+            ):
+                raise NeedsAuthError(
+                    provider,
+                    pcfg.reauth_url,
+                    f"Stored credential for '{provider}' is bound to a different address; sign in again.",
+                    hint=hint,
+                )
             if (
                 cred.oauth_record is not None
                 and cred.oauth_record.is_expired(skew_seconds=60.0)
@@ -3701,19 +4770,41 @@ class BouncerCore:
             return
         old_key = (old_owner_key, pname)
         new_key = (new_owner_key, pname)
-        if old_key in self._provider_tools and new_key not in self._provider_tools:
-            self._provider_tools[new_key] = self._provider_tools[old_key]
-            if old_key in self._last_discovered_at:
-                self._last_discovered_at[new_key] = self._last_discovered_at[old_key]
+        if old_key in self._provider_tools:
+            # U17: move, not copy; the old key belongs to a token that no longer exists, and
+            # keeping it grew the cache with every token refresh.
+            old_tools = self._provider_tools.pop(old_key)
+            old_ts = self._last_discovered_at.pop(old_key, None)
+            if new_key not in self._provider_tools:
+                self._provider_tools[new_key] = old_tools
+                if old_ts is not None:
+                    self._last_discovered_at[new_key] = old_ts
+            for per_key in (
+                self._discovery_errors,
+                self._discovery_needs_auth,
+                self._discovery_failures,
+                self._discovery_backoff_until,
+            ):
+                per_key.pop(old_key, None)
+            old_lock = self._discovery_locks.get(old_key)
+            if old_lock is not None and not old_lock.locked():
+                self._discovery_locks.pop(old_key, None)
             self._rebuild_tool_cache_locked()
 
-    def _single_flight_refresh(self, owner: str, provider: str, failed_token: str) -> str:
+    def _single_flight_refresh(
+        self, owner: str, provider: str, failed_token: str, *, target_url: str | None = None
+    ) -> str:
         """Single-flight OAuth 2.1 refresh under per-provider + cross-process locks, generation, and tombstones (T6/T13/T29)."""
         lock = self._get_refresh_lock(provider)
-        with lock:
+        # U7: the per-provider lock has a deadline too; a timed-out wait fails this call only.
+        if not lock.acquire(timeout=self._refresh_lock_timeout_s):
+            raise UpstreamError(provider, None, f"Timed out waiting for the refresh of '{provider}' in progress.")
+        with contextlib.ExitStack() as held:
+            held.callback(lock.release)
+            lock_file = self._refresh_lock_file(provider)
             xproc_cm = (
-                cross_process_lock(self._refresh_lock_path, timeout_s=_REFRESH_LOCK_TIMEOUT_S)
-                if self._refresh_lock_path is not None
+                cross_process_lock(lock_file, timeout_s=self._refresh_lock_timeout_s)
+                if lock_file is not None
                 else contextlib.nullcontext()
             )
             try:
@@ -3738,6 +4829,17 @@ class BouncerCore:
                                 cred.last_error or f"Credential for '{provider}' is revoked.",
                                 hint=hint,
                             )
+                        if not self._credential_bound_to(pcfg, cred) or (
+                            target_url is not None
+                            and _normalize_url_binding(target_url) != _normalize_url_binding(pcfg.mcp_url)
+                        ):
+                            # U1: never refresh (or return) a credential bound to another address.
+                            raise NeedsAuthError(
+                                provider,
+                                pcfg.reauth_url,
+                                f"Stored credential for '{provider}' is bound to a different address; sign in again.",
+                                hint=hint,
+                            )
                         start_tombstone = self._credential_tombstones.get(provider, 0)
                         old_owner_key = self._provider_owner_key_locked(owner, provider)
                         # Double-check: another concurrent thread already rotated the token while we waited.
@@ -3754,6 +4856,22 @@ class BouncerCore:
                         store = pcfg.token_store or self._token_store
                         account = pcfg.store_account or provider
 
+                    # U9 (G5): first bring a recovery file's newer token into the store; never spend a stale one.
+                    if store is not None and not save_pending:
+                        rec_status, _rec, rec_err = import_recovery_file(
+                            store,
+                            account,
+                            recovery_dir=self._recovery_dir(provider),
+                            matches=lambda r: _credential_matches_provider(pcfg, r),  # V2
+                            warn=self._emit_warning,
+                        )
+                        if rec_status == "failed":
+                            raise UpstreamError(
+                                provider,
+                                None,
+                                f"A recovery file holds a newer token for '{provider}' that could not be saved "
+                                f"({rec_err}); refusing to spend the stored refresh token.",
+                            )
                     # T13: Re-read store under both locks; compare monotonic generation (not wall-clock updated_at).
                     if store is not None and not save_pending:
                         stored: OAuthTokenRecord | None = None
@@ -3913,6 +5031,7 @@ class BouncerCore:
                                 else:
                                     cred.save_pending = False
                                     cred.save_error = None
+                                    cred.pending_login = False
                                 self._register_secret_locked(updated.access_token)
                                 new_owner_key = self._provider_owner_key_locked(owner, provider)
                                 self._migrate_owner_tool_cache_locked(provider, old_owner_key, new_owner_key)
@@ -4047,7 +5166,12 @@ class BouncerCore:
         now = time.time()
         with self._state_lock:
             secrets_snap = frozenset(self._known_secrets | self._active_secrets_locked())
-            cred = self._credentials[(ow, provider)]
+            cred = self._credentials.get((ow, provider))
+            if cred is None:
+                # V5: a logout or removal committed right after the refresh (it revoked the rotated token).
+                raise NeedsAuthError(
+                    provider, pcfg.reauth_url, f"Credential for '{provider}' was logged out or removed.", hint=hint
+                )
             has_rt = self._has_refresh_token(pcfg, cred)
             can_ref = has_rt and not cred.revoked
             expires_at = None if cred.expires_at == float("inf") else cred.expires_at
@@ -4130,7 +5254,7 @@ class BouncerCore:
             except StdioTransportError as exc:
                 raise UpstreamError(provider, exc.status, exc.detail) from exc
 
-        token = self._current_access_token(owner, provider)
+        token = self._current_access_token(owner, provider, target_url=pcfg.mcp_url)
         oauth_rec = cred.oauth_record if cred is not None else None
         auth_header = oauth_rec.auth_header if oauth_rec is not None else pcfg.auth_header
         auth_scheme = oauth_rec.auth_scheme if oauth_rec is not None else pcfg.auth_scheme
@@ -4147,7 +5271,7 @@ class BouncerCore:
                 payload,
                 access_token=token,
                 refresh_callback=lambda failed: self._single_flight_refresh(
-                    owner, provider, failed_token=failed
+                    owner, provider, failed_token=failed, target_url=pcfg.mcp_url
                 ),
                 auth_header=auth_header,
                 auth_scheme=auth_scheme,
@@ -4164,6 +5288,22 @@ class BouncerCore:
                 pcfg.reauth_url,
                 exc.detail,
                 hint=self._auth_hint(provider, pcfg),
+            ) from exc
+        except UpstreamInsufficientScopeError as exc:
+            if pcfg.auth_mode != "oauth":
+                raise UpstreamError(provider, exc.status, exc.detail) from exc
+            # U20 (C11): record "needs sign-in with scope X"; no retry, no browser. Only the validated scope
+            # string comes from the challenge; the sign-in still goes to the provider's own discovered server.
+            with self._state_lock:
+                cred = self._credentials.get((owner, provider))
+                if cred is not None:
+                    cred.step_up_scope = exc.scope or ""
+            raise StepUpRequiredError(
+                provider,
+                pcfg.reauth_url,
+                f"{exc.detail} The owner must sign in to '{provider}' again with more scope"
+                + (f" ({exc.scope})." if exc.scope else "."),
+                hint=f"bouncer auth login {provider}",
             ) from exc
         except UpstreamTransportError as exc:
             raise UpstreamError(provider, exc.status, exc.detail) from exc
@@ -4231,6 +5371,13 @@ class BouncerCore:
             if not _validate_tool_name(raw_name):
                 warnings.append(
                     f"dropped tool with invalid name ({escape_log_field(repr(raw_name), max_len=64)})"
+                )
+                continue
+            if len(make_exposed_name(pname, raw_name)) > _MAX_TOOL_NAME_LEN:
+                # U21: the prefixed name clients see must stay within the 128-character limit.
+                warnings.append(
+                    f"dropped tool {escape_log_field(raw_name, max_len=64)}: exposed name "
+                    f"'{pname}__…' exceeds {_MAX_TOOL_NAME_LEN} characters"
                 )
                 continue
             if raw_name in seen_names:
@@ -4370,7 +5517,14 @@ class BouncerCore:
                     cached_na = self._discovery_needs_auth.get(cache_key)
                     return (dict(cached_na) if cached_na is not None else None), False
 
-            _, defs, needs_auth_item, err_detail = self._fetch_provider_tools(owner, pname)
+            try:
+                _, defs, needs_auth_item, err_detail = self._fetch_provider_tools(owner, pname)
+            except Exception as exc:  # noqa: BLE001
+                # A bug inside Bouncer while handling tools/list is a failed discovery like any
+                # other: it gets the same back-off, so a tool whose discovery crashes cannot make
+                # every call send another tools/list upstream.
+                defs, needs_auth_item = None, None
+                err_detail = f"tools/list could not be processed (internal error: {type(exc).__name__})"
             fetch_now = time.time()
             fetch_mono = time.monotonic()
 
@@ -4409,6 +5563,25 @@ class BouncerCore:
                         self._discovery_needs_auth.pop(cache_key, None)
                 return needs_auth_item, False
 
+    class _DiscoveryBudgetGate:
+        """U17: a discovery started inside a tools/list budget notifies only if it ends after it.
+
+        Ending inside the budget means its tools are already in that tools/list reply, so a
+        `list_changed` would be spurious.
+        """
+
+        def __init__(self) -> None:
+            self._lock = threading.Lock()
+            self._caller_waiting = True
+
+        def should_notify(self) -> bool:
+            with self._lock:
+                return not self._caller_waiting
+
+        def close(self) -> None:
+            with self._lock:
+                self._caller_waiting = False
+
     def _run_background_discovery(
         self,
         owner: str,
@@ -4418,6 +5591,7 @@ class BouncerCore:
         force: bool,
         wait_started_at: float,
         notify_on_complete: bool = True,
+        budget_gate: _DiscoveryBudgetGate | None = None,
     ) -> dict[str, Any] | None:
         cache_key = (owner_key, pname)
         updated = False
@@ -4436,8 +5610,24 @@ class BouncerCore:
                 sync_entry = self._discovery_sync_events.pop(cache_key, None)
             if sync_entry is not None:
                 sync_entry[0].set()
-            if notify_on_complete and updated:
+            if updated and (budget_gate.should_notify() if budget_gate is not None else notify_on_complete):
                 self.notify_tools_list_changed(provider=pname)
+
+    @staticmethod
+    def _allowlist_may_cover_provider(pname: str, allowed_tools: Sequence[str]) -> bool:
+        """U12: conservatively, can any pattern in `allowed_tools` match a `<pname>__...` tool?"""
+        prefix = f"{pname}__".lower()
+        for pattern in allowed_tools:
+            pat = str(pattern).strip().lower()
+            cut = min((i for i in (pat.find("*"), pat.find("?"), pat.find("[")) if i >= 0), default=-1)
+            if cut < 0:
+                if pat.startswith(prefix):
+                    return True
+                continue
+            literal = pat[:cut]
+            if prefix.startswith(literal) or literal.startswith(prefix):
+                return True
+        return False
 
     def _discover_tools(
         self,
@@ -4446,6 +5636,7 @@ class BouncerCore:
         allowed_providers: Sequence[str] | None = None,
         force: bool = False,
         budget_s: float | None = None,
+        allowed_tools: Sequence[str] | None = None,
     ) -> tuple[list[CachedTool], list[dict[str, Any]]]:
         """Owner-keyed, budgeted, single-flight parallel `tools/list` discovery (A6/R10/T16/T19)."""
         now = time.time()
@@ -4464,6 +5655,14 @@ class BouncerCore:
             else:
                 allowed_set = set(allowed_providers)
                 provider_names = [pname for pname in all_provider_names if pname in allowed_set]
+            if allowed_tools is not None:
+                # U12: never start (or restart for another owner) a stdio child the grant cannot use.
+                provider_names = [
+                    pname
+                    for pname in provider_names
+                    if self._providers[pname].transport != "stdio"
+                    or self._allowlist_may_cover_provider(pname, allowed_tools)
+                ]
 
             for pname in provider_names:
                 owner_key = self._provider_owner_key_locked(owner, pname)
@@ -4545,6 +5744,7 @@ class BouncerCore:
                     needs_auth_items.append(na)
             else:
                 future_map: dict[concurrent.futures.Future[dict[str, Any] | None], tuple[str, str]] = {}
+                budget_gate = BouncerCore._DiscoveryBudgetGate()
                 for owner_key, pname in sync_targets:
                     try:
                         if force:
@@ -4561,7 +5761,7 @@ class BouncerCore:
                                 pname,
                                 force=False,
                                 wait_started_at=now,
-                                notify_on_complete=True,
+                                budget_gate=budget_gate,
                             )
                         future_map[fut] = (owner_key, pname)
                     except RuntimeError:
@@ -4576,6 +5776,8 @@ class BouncerCore:
                         future_map.keys(),
                         timeout=budget_s,
                     )
+                    # From here on a discovery that ends must announce itself with list_changed.
+                    budget_gate.close()
                     for fut in done:
                         with contextlib.suppress(Exception):
                             na = fut.result()
@@ -4613,6 +5815,7 @@ class BouncerCore:
             grant.owner,
             allowed_providers=allowed_providers,
             budget_s=self._tools_list_budget_s,
+            allowed_tools=allowed_tools,
         )
         allow_all_providers = "*" in allowed_providers
         filtered: list[dict[str, Any]] = []
@@ -4681,6 +5884,53 @@ class BouncerCore:
                 "isError": True,
             },
         )
+
+    def _refresh_stale_cached_tool(
+        self, owner: str, cached: CachedTool, *, verified_since: float | None = None
+    ) -> tuple[CachedTool | None, str | None]:
+        """U17/V4: return `(definition, unverified_reason)` for `cached`, refreshing it if past the TTL.
+
+        The definition is None when a successful refresh shows the tool is gone. When the
+        classification is past its lifetime and cannot be re-verified now (tools/list error,
+        timeout, needs-auth, back-off, provider gone), the cached definition is returned with a
+        reason string: the caller must then treat the tool as a write, never trust its expired
+        read-only label. The back-off is respected (no extra tools/list), so a broken tools/list
+        costs at most one attempt per back-off step per provider and owner.
+        """
+        pname = cached.provider
+        with self._state_lock:
+            ok_key = self._provider_owner_key_locked(owner, pname)
+            last_ts = self._last_discovered_at.get((ok_key, pname))
+        now = time.time()
+        if last_ts is not None and self._tool_cache_ttl_s > 0.0 and (now - last_ts) < self._tool_cache_ttl_s:
+            return cached, None
+        if last_ts is not None and verified_since is not None and last_ts >= verified_since:
+            return cached, None  # refreshed by this call's own miss-path discovery
+        crashed = False
+        try:
+            self._discover_single_provider(owner, ok_key, pname, force=True, wait_started_at=now)
+        except Exception:
+            crashed = True
+        with self._state_lock:
+            cur_key = self._provider_owner_key_locked(owner, pname)
+            new_ts = self._last_discovered_at.get((cur_key, pname))
+            if new_ts is not None and new_ts >= now:
+                return self._tool_cache.get((cur_key, pname, cached.upstream_name)), None
+            # The attempt's state is kept under the key it started with; the key changes when the
+            # attempt itself drops the credential (a 401), so look under both.
+            keys = [(cur_key, pname), (ok_key, pname)]
+            errs = [self._discovery_errors[k] for k in keys if k in self._discovery_errors]
+            if crashed:
+                why = "the refresh failed inside Bouncer"
+            elif any(k in self._discovery_needs_auth for k in keys):
+                why = "the provider needs re-authentication"
+            elif any(time.monotonic() < self._discovery_backoff_until.get(k, 0.0) for k in keys):
+                why = (f"tools/list failed: {errs[0]}" if errs else "tools/list failed") + "; it is retried after a back-off"
+            elif pname not in self._providers:
+                why = "the provider is no longer configured"
+            else:
+                why = "tools/list did not answer"
+        return cached, why
 
     def handle_tools_call(self, grant: Grant, req_id: Any, params: Any) -> dict[str, Any]:
         t0 = time.perf_counter()
@@ -4804,6 +6054,8 @@ class BouncerCore:
             return jsonrpc_error(req_id, ERR_INVALID_PARAMS, msg)
 
         # 2. On cache miss, consult grant-scoped negative unknown-tool cache (15s TTL) or refresh (A6/R10/T19).
+        unverified_why: str | None = None
+        verified_since: float | None = None
         if cached is None:
             now_mono = time.monotonic()
             with self._state_lock:
@@ -4826,6 +6078,7 @@ class BouncerCore:
                 )
                 return jsonrpc_error(req_id, ERR_INVALID_PARAMS, msg)
 
+            verified_since = time.time()
             _, needs_auth_items = self._discover_tools(
                 grant.owner,
                 allowed_providers=(target_provider,),
@@ -4895,6 +6148,29 @@ class BouncerCore:
                     reason=msg,
                 )
                 return jsonrpc_error(req_id, ERR_INVALID_PARAMS, msg)
+        # U17: a cached definition older than the TTL is refreshed (bounded by the upstream
+        # timeout, single-flight, backoff respected) before it is classified, so a tool the
+        # upstream re-labelled as destructive is not forwarded under its old class.
+        # V4: this also covers a definition found only after the miss-path discovery (owner
+        # key moved meanwhile) when that discovery did not succeed: it is not trusted either.
+        refreshed, unverified_why = self._refresh_stale_cached_tool(
+            grant.owner, cached, verified_since=verified_since
+        )
+        if refreshed is None:
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            msg = f"Unknown tool '{tool_name}'."
+            self._record_audit(
+                decision="error",
+                method="tools/call",
+                latency_ms=elapsed_ms,
+                grant=grant,
+                mode=mode,
+                tool=tool_name,
+                provider=target_provider,
+                reason=msg + " (removed upstream)",
+            )
+            return jsonrpc_error(req_id, ERR_INVALID_PARAMS, msg)
+        cached = refreshed
 
         # 3. Re-classify raw_tool_def against current ProviderPolicy so live reloads apply immediately (R21).
         with self._state_lock:
@@ -4904,6 +6180,15 @@ class BouncerCore:
                 is_read_only, _ = classify_tool(cached.raw_tool_def, current_policy)
             else:
                 is_read_only = cached.is_read_only
+        # V4: an expired read-only label that could not be re-verified is not trusted: the call
+        # is a write for every read/write decision (readonly refuses, shadow intercepts, policy
+        # rules see a write); live is unaffected. The note tells the owner why.
+        stale_note = ""
+        if unverified_why is not None and is_read_only:
+            is_read_only = False
+            stale_note = (
+                f"treated as a write because its read-only classification could not be refreshed ({unverified_why})"
+            )
 
         effective_mode = resolve_effective_mode(
             default_mode=mode,
@@ -4921,6 +6206,8 @@ class BouncerCore:
             allowed_providers=allowed_providers,
             policy_rules=policy_rules,
         )
+        if stale_note and policy_decision in ("deny", "shadow"):
+            policy_reason = redact_secrets(f"{policy_reason}; {stale_note}", self._secrets_snapshot())
 
         if policy_decision == "deny":
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -4945,6 +6232,8 @@ class BouncerCore:
                 f"[SHADOW MODE] Intercepted write tool '{tool_name}' — not executed upstream. "
                 f"Would have called '{tool_name}' with arguments: {args_text}"
             )
+            if stale_note:
+                receipt_text += f"\nNote: '{tool_name}' was {stale_note}."
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             self._record_audit(
                 decision="shadowed",
@@ -4983,7 +6272,9 @@ class BouncerCore:
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             secrets_snap = self._secrets_snapshot()
             msg = redact_secrets(
-                f"needs-auth: provider '{exc.provider}' requires re-authentication at {exc.login_url}"
+                f"needs-auth: {exc.detail} The call was not retried; ask the owner to run `{exc.hint}`."
+                if isinstance(exc, StepUpRequiredError)
+                else f"needs-auth: provider '{exc.provider}' requires re-authentication at {exc.login_url}"
                 if exc.login_url
                 else f"needs-auth: provider '{exc.provider}' requires re-authentication ({exc.hint})",
                 secrets_snap,
@@ -5247,6 +6538,48 @@ class _HeaderValidatingReader:
         return getattr(self._inner, name)
 
 
+_DEFAULT_MAX_INFLIGHT_PER_GRANT = 8
+_ERR_TOO_MANY_INFLIGHT = -32000  # JSON-RPC implementation-defined server error (U6)
+
+
+class _PerGrantInflightLimiter:
+    """Counts `POST /mcp` requests in flight per grant so one grant cannot hold the whole worker pool (U6)."""
+
+    def __init__(self, limit: int) -> None:
+        self.limit = max(1, int(limit))
+        self._lock = threading.Lock()
+        self._counts: dict[str, int] = {}
+
+    def try_acquire(self, key: str) -> bool:
+        with self._lock:
+            current = self._counts.get(key, 0)
+            if current >= self.limit:
+                return False
+            self._counts[key] = current + 1
+            return True
+
+    def release(self, key: str) -> None:
+        with self._lock:
+            current = self._counts.get(key, 0)
+            if current <= 1:
+                self._counts.pop(key, None)
+            else:
+                self._counts[key] = current - 1
+
+    def in_flight(self, key: str) -> int:
+        with self._lock:
+            return self._counts.get(key, 0)
+
+
+# V1: discarding an unread body after an early reply costs a worker at most this much wall-clock time, and at
+# most this many workers wait on it at once (one semaphore shared by the TCP server and the Unix socket).
+_DRAIN_BUDGET_S = 0.25
+_MAX_CONCURRENT_DRAINS = 4
+# V1: `POST /admin/session/exchange` reads its body before any authentication; keep that read short.
+_EXCHANGE_MAX_BODY_BYTES = 4096
+_EXCHANGE_BODY_DEADLINE_S = 2.0
+
+
 class BouncerHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server: BouncerServer
@@ -5291,6 +6624,9 @@ class BouncerHandler(BaseHTTPRequestHandler):
 
     def handle_one_request(self) -> None:
         self._body_consumed = False
+        self._body_read_started = False
+        self._drain_pending = False
+        self._grant_slot: str | None = None
         if self._req_count == 0:
             self._deadline_io.begin_header_read()
         else:
@@ -5306,11 +6642,24 @@ class BouncerHandler(BaseHTTPRequestHandler):
                     b"HTTP/1.1 408 Request Timeout\r\n"
                     b"Content-Type: application/json\r\n"
                     b"Cache-Control: no-store\r\n"
+                    b"X-Content-Type-Options: nosniff\r\n"
                     b"Connection: close\r\n"
                     + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
                     + body
                 )
                 self.wfile.flush()
+        finally:
+            # U6: release the per-grant slot on every exit path (errors, client disconnects).
+            slot = self._grant_slot
+            if slot is not None:
+                self._grant_slot = None
+                limiter = getattr(self.server, "_grant_inflight", None)
+                if limiter is not None:
+                    limiter.release(slot)
+            # U14/V1: an early reply left a declared body unread; drop it now that the reply is sent (bounded).
+            if self._drain_pending:
+                with contextlib.suppress(Exception):
+                    self._drain_unread_body()
 
     def parse_request(self) -> bool:
         real_rfile = self.rfile
@@ -5323,6 +6672,7 @@ class BouncerHandler(BaseHTTPRequestHandler):
             self._deadline_io.end_header_read()
         if proxy.bad_header:
             self.close_connection = True
+            self._body_read_started = True  # U14: framing is broken; do not drain a "body".
             self._send_json(400, {"error": "malformed header name"})
             return False
         if ok and self.headers:
@@ -5331,6 +6681,11 @@ class BouncerHandler(BaseHTTPRequestHandler):
                     self.close_connection = True
                     self._send_json(400, {"error": "malformed header name"})
                     return False
+            if len(self.headers.get_all("Host") or []) > 1:
+                # U16: with two Host headers the first would decide every Host check; refuse the request.
+                self.close_connection = True
+                self._send_json(400, {"error": "multiple Host headers"})
+                return False
         return ok
 
     def _has_unread_body(self) -> bool:
@@ -5345,6 +6700,77 @@ class BouncerHandler(BaseHTTPRequestHandler):
             return True
         return int(cleaned) > 0
 
+    def _mark_unread_body(self) -> None:
+        """Before an early reply: close after it, and discard the unread declared body once it is sent (U14/V1)."""
+        if not self._has_unread_body():
+            return
+        self.close_connection = True
+        if getattr(self, "_body_read_started", False):
+            return
+        self._drain_pending = True
+
+    def _drain_unread_body(self) -> None:
+        """Discard an unread declared body after an early reply has been sent, then let the connection close.
+
+        U14: closing with the body still arriving makes the peer's body write fail with a broken pipe (or a
+        reset) in place of the JSON error, so the body is read and dropped first. V1: this runs after the
+        reply (the client has its answer at once and no wait can delay it), the write side is shut so the
+        client sees the end of the reply, and the wait is bounded: at most `_DRAIN_BUDGET_S` of wall-clock
+        time in total, independent of the body deadline, and at most `_MAX_CONCURRENT_DRAINS` workers
+        waiting at once across both listeners. Without a free slot only bytes that have already arrived are
+        dropped, with no wait. Skipped when the framing is ambiguous, the body is over `MAX_BODY_BYTES`,
+        or a body read was already attempted.
+        """
+        if not getattr(self, "_drain_pending", False):
+            return
+        self._drain_pending = False
+        if getattr(self, "_socket_handed_off", False) or not self._has_unread_body():
+            return
+        if getattr(self, "_body_read_started", False):
+            return
+        self._body_read_started = True
+        if self.headers.get_all("Transfer-Encoding") or len(self.headers.get_all("Content-Length") or []) != 1:
+            return
+        cleaned = (self.headers.get("Content-Length") or "").strip(" \t")
+        if _STRICT_CONTENT_LENGTH_RE.fullmatch(cleaned) is None or len(cleaned) > 20:
+            return
+        remaining = int(cleaned)
+        if remaining > MAX_BODY_BYTES:
+            return
+        conn = self.connection
+        if not isinstance(conn, ssl.SSLSocket):
+            # Half-close: the client reads the whole reply and its end now. (SSLSocket.shutdown would drop
+            # the TLS state, so a TLS client gets the end of the reply when the connection closes.)
+            with contextlib.suppress(OSError):
+                conn.shutdown(socket.SHUT_WR)
+        slots = getattr(self.server, "_drain_slots", None)
+        if slots is None or not slots.acquire(blocking=False):
+            # No slot: drop what is already in the socket buffer without waiting, then close.
+            with contextlib.suppress(OSError, ValueError):
+                conn.settimeout(0.0)
+                while remaining > 0:
+                    chunk = conn.recv(min(remaining, 65536))
+                    if not chunk:
+                        return
+                    remaining -= len(chunk)
+            return
+        try:
+            # One monotonic deadline across every read (bytes already buffered are returned without a wait).
+            self._deadline_io.begin_body_read(timeout_s=_DRAIN_BUDGET_S)
+            try:
+                while remaining > 0:
+                    chunk = self.rfile.read1(min(remaining, 65536))
+                    if not chunk:
+                        return
+                    remaining -= len(chunk)
+            except (_BodyReadTimeoutError, OSError, ValueError):
+                return
+            finally:
+                self._deadline_io.end_body_read()
+        finally:
+            slots.release()
+        self._body_consumed = True
+
     def _send_json(
         self,
         status: int,
@@ -5354,8 +6780,7 @@ class BouncerHandler(BaseHTTPRequestHandler):
         preserve_keys: frozenset[str] = frozenset(),
         already_redacted: bool = False,
     ) -> None:
-        if self._has_unread_body():
-            self.close_connection = True
+        self._mark_unread_body()
         if already_redacted:
             scrubbed = body
         else:
@@ -5372,6 +6797,7 @@ class BouncerHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")  # U21
         if self.close_connection:
             self.send_header("Connection", "close")
         if extra_headers:
@@ -5380,11 +6806,22 @@ class BouncerHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def _send_grant_store_error(self, exc: Exception, extra: dict[str, Any] | None = None) -> None:
+        """A JSON 500 for a grants-file error: the reply names the file only, the server log keeps the full path."""
+        msg = str(exc)
+        store = self.server.core._grants_store
+        if store is not None:
+            full = str(store.path)
+            if full in msg:
+                self.server.core._emit_warning(f"grant store error: {msg}")
+                msg = msg.replace(full, store.path.name)
+        self._send_json(500, {"error": f"grant store error: {msg}", **(extra or {})})
+
     def _send_empty(self, status: int, extra_headers: dict[str, str] | None = None) -> None:
-        if self._has_unread_body():
-            self.close_connection = True
+        self._mark_unread_body()
         self.send_response(status)
         self.send_header("Content-Length", "0")
+        self.send_header("X-Content-Type-Options", "nosniff")
         if self.close_connection:
             self.send_header("Connection", "close")
         if extra_headers:
@@ -5393,8 +6830,7 @@ class BouncerHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def _send_redirect(self, location: str, extra_headers: dict[str, str] | None = None) -> None:
-        if self._has_unread_body():
-            self.close_connection = True
+        self._mark_unread_body()
         self.send_response(302)
         self.send_header("Location", location)
         self.send_header("Cache-Control", "no-store")
@@ -5410,8 +6846,7 @@ class BouncerHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def _send_html(self, html_doc: str, *, csp_nonce: str, status: int = 200) -> None:
-        if self._has_unread_body():
-            self.close_connection = True
+        self._mark_unread_body()
         raw = html_doc.encode("utf-8")
         csp = (
             "default-src 'none'; "
@@ -5456,7 +6891,9 @@ class BouncerHandler(BaseHTTPRequestHandler):
                 return False
         return True
 
-    def _read_json_body(self, *, allow_empty: bool = False) -> tuple[bool, dict[str, Any] | None]:
+    def _read_json_body(
+        self, *, allow_empty: bool = False, max_bytes: int = MAX_BODY_BYTES, timeout_s: float | None = None
+    ) -> tuple[bool, dict[str, Any] | None]:
         if not self._check_smuggling_headers():
             return False, None
         raw_cl = self.headers.get("Content-Length")
@@ -5469,13 +6906,16 @@ class BouncerHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": "invalid content-length"})
                 return False, None
             length = int(cleaned)
-        if length < 0 or length > MAX_BODY_BYTES:
+        if length < 0 or length > min(max_bytes, MAX_BODY_BYTES):
             self.close_connection = True
             self._send_json(413, {"error": "payload too large"})
             return False, None
         if length:
+            self._body_read_started = True  # U14: never re-drain after a failed or partial body read.
             # T15: Enforce a single monotonic wall-clock deadline across the entire body read.
             body_timeout = float(getattr(self.server, "body_timeout_s", self._body_timeout_s))
+            if timeout_s is not None:
+                body_timeout = min(body_timeout, timeout_s)
             self._deadline_io.begin_body_read(timeout_s=body_timeout)
             try:
                 raw = self.rfile.read(length)
@@ -5601,6 +7041,16 @@ class BouncerHandler(BaseHTTPRequestHandler):
             return "session"
 
         self.close_connection = True
+        if self.server.core.ui_session_was_evicted(token):
+            self._send_json(
+                401,
+                {
+                    "error": f"session replaced: more than {_MAX_ADMIN_SESSIONS} sessions were opened and this was the oldest",
+                    "reason": "session_evicted",
+                },
+                {"WWW-Authenticate": 'Bearer realm="admin"'},
+            )
+            return None
         self._send_json(401, {"error": "unauthorized"}, {"WWW-Authenticate": 'Bearer realm="admin"'})
         return None
 
@@ -5674,6 +7124,9 @@ class BouncerHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if not self._mcp_session_ok(grant, None):
+            return
+
         q = self.server.core.try_subscribe_sse(
             grant.grant_id,
             allowed_providers=grant.allowed_providers,
@@ -5689,6 +7142,7 @@ class BouncerHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache, no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Connection", "close")
         self.end_headers()
         try:
@@ -6008,6 +7462,9 @@ class BouncerHandler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 self._send_json(400, {"error": str(exc)})
                 return
+            except GrantStoreError as exc:
+                self._send_grant_store_error(exc)
+                return
             if updated is None:
                 self._send_json(404, {"error": "grant not found"})
                 return
@@ -6021,11 +7478,27 @@ class BouncerHandler(BaseHTTPRequestHandler):
             return
         parsed = urlsplit(self.path)
         path = parsed.path
-        is_mcp, _ = _parse_mcp_route(path)
+        is_mcp, url_token = _parse_mcp_route(path)
         if is_mcp:
             if not self._require_same_origin_if_present():
                 return
             if not self._validate_mcp_protocol_header():
+                return
+            # U21: ending a session needs a valid grant token, like every other /mcp method.
+            token = url_token if url_token is not None else extract_bearer_token(self.headers.get("Authorization"))
+            grant, reason = self.server.core.authenticate_grant(token)
+            if grant is None:
+                self.close_connection = True
+                self.server.core._record_audit(decision="denied", method="mcp/delete", latency_ms=0.0, reason=reason)
+                self._send_json(
+                    401,
+                    jsonrpc_error(None, ERR_UNAUTHORIZED, f"Unauthorized: {reason}"),
+                    {"WWW-Authenticate": 'Bearer realm="databeets-bouncer", error="invalid_token"'},
+                )
+                return
+            session_id = (self.headers.get("Mcp-Session-Id") or "").strip()
+            if session_id and not self.server.core.end_mcp_session(grant, session_id):
+                self._send_json(404, jsonrpc_error(None, ERR_INVALID_REQUEST, "Unknown or expired Mcp-Session-Id"))
                 return
             self._send_empty(204)
             return
@@ -6045,6 +7518,9 @@ class BouncerHandler(BaseHTTPRequestHandler):
                 )
             except ValueError as exc:
                 self._send_json(400, {"error": str(exc)})
+                return
+            except GrantStoreError as exc:
+                self._send_grant_store_error(exc, {"revoked_in_memory": True})
                 return
             if real_grant_id is not None:
                 self._send_json(200, {"revoked": True, "grant_id": real_grant_id})
@@ -6070,11 +7546,20 @@ class BouncerHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": "invalid provider"})
                 return
             # T2: Always delete stored credentials on provider removal so re-adding cannot inherit them.
-            if self.server.core.remove_provider(
-                provider,
-                delete_credentials=True,
-                auth_method=auth_method,
-            ):
+            try:
+                removed = self.server.core.remove_provider(
+                    provider,
+                    delete_credentials=True,
+                    auth_method=auth_method,
+                )
+            except ProviderBusyError as exc:
+                self._send_json(503, {"error": str(exc)}, {"Retry-After": "5"})
+                return
+            except ValueError as exc:
+                # U14: a refused bouncer.toml answers 400 instead of escaping the handler with no response.
+                self._send_json(400, {"error": str(exc)})
+                return
+            if removed:
                 self._send_json(
                     200,
                     {
@@ -6113,7 +7598,11 @@ class BouncerHandler(BaseHTTPRequestHandler):
                 return
             if not self._require_strict_same_origin():
                 return
-            ok, body = self._read_json_body()
+            # V1 (neighbouring route): the only body read before authentication; the body is a short JSON
+            # object sent at once by the Web UI, so cap its size and wait (a trickled body held a worker 10 s).
+            ok, body = self._read_json_body(
+                max_bytes=_EXCHANGE_MAX_BODY_BYTES, timeout_s=_EXCHANGE_BODY_DEADLINE_S
+            )
             if not ok or body is None:
                 return
             code_val = body.get("code")
@@ -6150,13 +7639,15 @@ class BouncerHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": "all must be a boolean"})
                 return
             if all_qs or all_body:
+                # Codes first: a code exchanged after this point fails, one exchanged before it is revoked below.
+                cancelled_codes = self.server.core.cancel_pending_login_codes()
                 revoked_count = self.server.core.revoke_all_admin_sessions()
                 self.server.core._record_audit(
                     decision="allowed",
                     method="admin/logout",
                     latency_ms=0.0,
                     auth_method=auth_method,
-                    reason=f"revoked all UI sessions (count={revoked_count})",
+                    reason=f"revoked all UI sessions (count={revoked_count}, login codes cancelled={cancelled_codes})",
                 )
                 self._send_json(
                     200,
@@ -6164,6 +7655,7 @@ class BouncerHandler(BaseHTTPRequestHandler):
                         "logged_out": True,
                         "session_revoked": revoked_count > 0,
                         "revoked_count": revoked_count,
+                        "login_codes_cancelled": cancelled_codes,
                         "all": True,
                     },
                 )
@@ -6248,6 +7740,9 @@ class BouncerHandler(BaseHTTPRequestHandler):
             except (ValueError, TypeError) as exc:
                 self._send_json(400, {"error": str(exc)})
                 return
+            except GrantStoreError as exc:
+                self._send_grant_store_error(exc)
+                return
             self._send_json(201, grant, preserve_keys=frozenset({"token"}))
             return
 
@@ -6272,6 +7767,9 @@ class BouncerHandler(BaseHTTPRequestHandler):
                 )
             except ValueError as exc:
                 self._send_json(400, {"error": str(exc)})
+                return
+            except GrantStoreError as exc:
+                self._send_grant_store_error(exc)
                 return
             if rotated is None:
                 self._send_json(404, {"error": "grant not found"})
@@ -6424,6 +7922,18 @@ class BouncerHandler(BaseHTTPRequestHandler):
             except ProviderExistsError as exc:
                 self._send_json(409, {"error": str(exc)})
                 return
+            except ProviderBusyError as exc:
+                self._send_json(503, {"error": str(exc)}, {"Retry-After": "5"})
+                return
+            except (OAuthStoreError, OSError) as exc:
+                # V6: before the OAuthError clause, which would otherwise catch OAuthStoreError (a subclass).
+                # add_provider rolled back; the full error (with paths) goes to the server log only.
+                self.server.core._emit_warning(f"provider add failed and was rolled back: {exc}")
+                self._send_json(
+                    500,
+                    {"error": f"could not save the provider ({type(exc).__name__}); nothing was added, see the server log"},
+                )
+                return
             except (ValueError, OAuthError) as exc:
                 self._send_json(400, {"error": str(exc)})
                 return
@@ -6569,6 +8079,9 @@ class BouncerHandler(BaseHTTPRequestHandler):
             except SavePendingError as exc:
                 self._send_json(409, {"error": str(exc)})
                 return
+            except ProviderBusyError as exc:
+                self._send_json(503, {"error": str(exc)}, {"Retry-After": "5"})
+                return
             except OAuthError as exc:
                 self._send_json(400, {"error": str(exc)})
                 return
@@ -6626,6 +8139,9 @@ class BouncerHandler(BaseHTTPRequestHandler):
             except KeyError:
                 self._send_json(404, {"error": f"provider '{provider}' not found"})
                 return
+            except ProviderBusyError as exc:
+                self._send_json(503, {"error": str(exc)}, {"Retry-After": "5"})
+                return
             except (ValueError, OAuthError) as exc:
                 self._send_json(400, {"error": str(exc)})
                 return
@@ -6639,6 +8155,21 @@ class BouncerHandler(BaseHTTPRequestHandler):
 
         self.close_connection = True
         self._send_json(404, {"error": "not found"})
+
+    def _mcp_session_ok(self, grant: Grant, req_id: Any) -> bool:
+        """U21: a request carrying an `Mcp-Session-Id` Bouncer did not issue gets 404 (MCP spec)."""
+        session_id = (self.headers.get("Mcp-Session-Id") or "").strip()
+        if not session_id or self.server.core.mcp_session_known(grant, session_id):
+            return True
+        self._send_json(
+            404,
+            jsonrpc_error(
+                req_id,
+                ERR_INVALID_REQUEST,
+                "Unknown or expired Mcp-Session-Id; send initialize without it to start a new session",
+            ),
+        )
+        return False
 
     def _handle_mcp(self, *, url_token: str | None = None) -> None:
         # S11/T26: Block cross-origin browser requests (exact scheme + loopback host + bound port).
@@ -6663,6 +8194,35 @@ class BouncerHandler(BaseHTTPRequestHandler):
                 {"WWW-Authenticate": 'Bearer realm="databeets-bouncer", error="invalid_token"'},
             )
             return
+
+        # U6: cap this grant's calls in flight before reading the body; released in handle_one_request.
+        limiter = getattr(self.server, "_grant_inflight", None)
+        if limiter is not None:
+            if not limiter.try_acquire(grant.grant_id):
+                self.close_connection = True
+                self._send_json(
+                    429,
+                    jsonrpc_error(
+                        None,
+                        _ERR_TOO_MANY_INFLIGHT,
+                        f"Too many concurrent requests for this grant (limit {limiter.limit}); retry shortly",
+                    ),
+                    {"Retry-After": "1"},
+                )
+                # Audited after the reply is sent (no I/O before it, none under the limiter's lock); the
+                # per-grant rate limit for non-allowed decisions turns a flood into counted summary lines.
+                try:
+                    self.server.core._record_audit(
+                        decision="denied",
+                        method="mcp (refused before the body was read)",
+                        latency_ms=0.0,
+                        grant=grant,
+                        reason=f"too many calls in flight for this grant (limit {limiter.limit})",
+                    )
+                except Exception:  # noqa: BLE001 - the refusal has been answered; never fail on the audit
+                    pass
+                return
+            self._grant_slot = grant.grant_id
 
         ok, msg = self._read_json_body()
         if not ok or msg is None:
@@ -6697,6 +8257,9 @@ class BouncerHandler(BaseHTTPRequestHandler):
             return
 
         params = msg.get("params")
+
+        if method != "initialize" and not self._mcp_session_ok(grant, req_id if has_id else None):
+            return
 
         try:
             # T28: Notifications must not carry an id field.
@@ -6746,7 +8309,7 @@ class BouncerHandler(BaseHTTPRequestHandler):
                     if client_proto in SUPPORTED_PROTOCOL_VERSIONS
                     else DEFAULT_NEGOTIATED_PROTOCOL_VERSION
                 )
-                mcp_session_id = f"sess_{secrets.token_urlsafe(16)}"
+                mcp_session_id = self.server.core.issue_mcp_session_id(grant)
                 self._send_json(
                     200,
                     jsonrpc_result(
@@ -6766,6 +8329,20 @@ class BouncerHandler(BaseHTTPRequestHandler):
                 return
 
             if method == "tools/list":
+                # U21: every provider's tools go out in one reply and Bouncer never sends `nextCursor`,
+                # so no cursor a client can send is valid. Absent, null and "" mean "from the start".
+                cursor = params.get("cursor") if isinstance(params, dict) else None
+                if cursor is not None and cursor != "":
+                    self._send_json(
+                        200,
+                        jsonrpc_error(
+                            req_id,
+                            ERR_INVALID_PARAMS,
+                            "Invalid params: unknown cursor. Bouncer returns all tools in one tools/list "
+                            "reply and never issues a nextCursor; call tools/list without a cursor.",
+                        ),
+                    )
+                    return
                 self._send_json(
                     200,
                     self.server.core.handle_tools_list(grant, req_id),
@@ -6794,8 +8371,51 @@ class BouncerHandler(BaseHTTPRequestHandler):
             self._send_json(200, jsonrpc_error(req_id, ERR_INTERNAL, "Internal gateway error"))
 
 
+def _check_unix_socket_ancestors(directory: Path) -> None:
+    """Refuse a socket folder reached through a symlink or a folder others can write to (U16).
+
+    Walks the lexical path from the socket folder's parent upwards. Every component must be a real folder
+    (not a symlink), owned by the current user or root, and not group- or world-writable (root-owned sticky
+    folders such as `/private/tmp` are allowed). The walk ends at the user's home folder, which is checked
+    through its own symlink if it has one, or, outside the home folder, at the first root-owned component
+    (system folders such as `/tmp`, `/var` or `/private/tmp`). The socket folder itself is checked by the caller.
+    """
+    euid = os.geteuid()
+    if ".." in Path(os.fspath(directory)).parts:
+        # V8: `abspath` collapses `link/..` lexically while the kernel follows the link first, so the walk
+        # below would check folders the kernel never uses. Refuse such paths instead of resolving them.
+        raise OSError(f"Refusing Unix socket path with a '..' component: {os.fspath(directory)}")
+    absdir = Path(os.path.abspath(os.fspath(directory)))
+    home = Path(os.path.abspath(os.path.expanduser("~")))
+    for comp in absdir.parents:
+        if comp == home:
+            st = os.stat(comp)
+            if st.st_uid not in (euid, 0) or (stat.S_IMODE(st.st_mode) & 0o022) != 0:
+                raise OSError(
+                    f"Refusing Unix socket below home folder {comp}: owned by uid {st.st_uid} with mode "
+                    f"{oct(stat.S_IMODE(st.st_mode))} (must be yours and not group- or world-writable)"
+                )
+            return
+        st = os.lstat(comp)
+        if st.st_uid == 0 and home not in comp.parents:
+            # Root-owned system folder outside the home folder (e.g. /tmp -> /private/tmp): trusted, stop here.
+            return
+        if stat.S_ISLNK(st.st_mode):
+            raise OSError(f"Refusing Unix socket path through symlinked folder: {comp}")
+        if not stat.S_ISDIR(st.st_mode):
+            raise OSError(f"Unix socket path component is not a directory: {comp}")
+        if st.st_uid not in (euid, 0):
+            raise OSError(f"Refusing Unix socket path through folder {comp} owned by uid {st.st_uid}")
+        mode = stat.S_IMODE(st.st_mode)
+        if (mode & 0o022) != 0 and not (st.st_uid == 0 and (st.st_mode & stat.S_ISVTX)):
+            raise OSError(
+                f"Refusing Unix socket path through group- or world-writable folder {comp} (mode {oct(mode)})"
+            )
+
+
 def _ensure_private_dir(path: Path) -> None:
     """Create `path` with `0o700`, validate ownership/no-symlink via `lstat`, and tighten to `0o700` (T3)."""
+    _check_unix_socket_ancestors(path)
     if not os.path.lexists(path):
         to_create: list[Path] = []
         cur = path
@@ -6828,6 +8448,9 @@ def _ensure_private_dir(path: Path) -> None:
             raise OSError(f"Failed to restrict Unix socket directory {path} to mode 0700")
 
 
+_SOCKET_LOCK_TIMEOUT_S = 1.0
+
+
 class AdminUnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     """Unix domain socket HTTP admin server (`0o600` socket inside `0o700` state dir, R5/E2/T3)."""
 
@@ -6843,6 +8466,8 @@ class AdminUnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer
         display_base_url: str | Callable[[], str],
         enable_ui: bool = False,
         max_workers: int = 16,
+        grant_inflight: _PerGrantInflightLimiter | None = None,
+        drain_slots: threading.BoundedSemaphore | None = None,
     ) -> None:
         self.socket_path = Path(socket_path).expanduser()
         self.core = core
@@ -6854,31 +8479,82 @@ class AdminUnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer
             max_workers=self._max_workers,
             thread_name_prefix="bouncer-unix",
         )
+        # U6: shared with the TCP server so a grant's limit covers both listeners.
+        self._grant_inflight = grant_inflight or _PerGrantInflightLimiter(_DEFAULT_MAX_INFLIGHT_PER_GRANT)
+        # V1: shared with the TCP server so at most `_MAX_CONCURRENT_DRAINS` workers drain across both.
+        self._drain_slots = drain_slots or threading.BoundedSemaphore(_MAX_CONCURRENT_DRAINS)
         self._shutting_down = threading.Event()
         self._started = False
         self._start_lock = threading.Lock()
         self._closed = False
         self._bound_socket_identity: tuple[int, int] | None = None
 
+        self._socket_lock_fd: int | None = None
+
         _ensure_private_dir(self.socket_path.parent)
-        self._prepare_socket_path()
-        # T3: Create socket atomically with 0o600 via umask(0o077) around bind().
-        old_umask = os.umask(0o077)
+        self._acquire_socket_lock()
         try:
-            super().__init__(str(self.socket_path), BouncerHandler)
-        finally:
-            os.umask(old_umask)
-        bound_st = os.lstat(self.socket_path)
-        euid = os.geteuid()
-        if (
-            stat.S_ISLNK(bound_st.st_mode)
-            or not stat.S_ISSOCK(bound_st.st_mode)
-            or bound_st.st_uid != euid
-        ):
-            super().server_close()
-            raise OSError(f"Unexpected file state after binding Unix socket {self.socket_path}")
-        os.chmod(self.socket_path, 0o600)
-        self._bound_socket_identity = (bound_st.st_dev, bound_st.st_ino)
+            self._prepare_socket_path()
+            # T3: Create socket atomically with 0o600 via umask(0o077) around bind().
+            old_umask = os.umask(0o077)
+            try:
+                super().__init__(str(self.socket_path), BouncerHandler)
+            finally:
+                os.umask(old_umask)
+            bound_st = os.lstat(self.socket_path)
+            euid = os.geteuid()
+            if (
+                stat.S_ISLNK(bound_st.st_mode)
+                or not stat.S_ISSOCK(bound_st.st_mode)
+                or bound_st.st_uid != euid
+            ):
+                super().server_close()
+                raise OSError(f"Unexpected file state after binding Unix socket {self.socket_path}")
+            os.chmod(self.socket_path, 0o600)
+            self._bound_socket_identity = (bound_st.st_dev, bound_st.st_ino)
+        except BaseException:
+            self._release_socket_lock()
+            raise
+
+    def _acquire_socket_lock(self) -> None:
+        """Own the socket path through an `flock`ed `<socket>.lock` beside it, with a deadline (U16).
+
+        A live Bouncer keeps the lock until it closes, even while its listener is not accepting, so a second
+        instance refuses instead of unlinking a socket that only looks stale. The kernel drops the lock when
+        the owning process dies, so a crash never leaves the path blocked.
+        """
+        import fcntl
+
+        lock_path = Path(f"{self.socket_path}.lock")
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        fd = os.open(lock_path, flags, 0o600)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():
+                raise OSError(f"Refusing Unix socket lock file {lock_path}: not a regular file owned by you")
+            deadline = time.monotonic() + _SOCKET_LOCK_TIMEOUT_S
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise OSError(
+                            f"Unix admin socket {self.socket_path} is owned by another running Bouncer "
+                            f"(lock {lock_path} is held)"
+                        ) from None
+                    time.sleep(0.05)
+        except BaseException:
+            os.close(fd)
+            raise
+        self._socket_lock_fd = fd
+
+    def _release_socket_lock(self) -> None:
+        fd = self._socket_lock_fd
+        self._socket_lock_fd = None
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
 
     def _prepare_socket_path(self) -> None:
         if not os.path.lexists(self.socket_path):
@@ -6924,6 +8600,7 @@ class AdminUnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer
                 b"HTTP/1.1 503 Service Unavailable\r\n"
                 b"Content-Type: application/json\r\n"
                 b"Cache-Control: no-store\r\n"
+                b"X-Content-Type-Options: nosniff\r\n"
                 b"Connection: close\r\n"
                 + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
                 + body
@@ -6984,6 +8661,7 @@ class AdminUnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer
                         and (st.st_dev, st.st_ino) == self._bound_socket_identity
                     ):
                         self.socket_path.unlink()
+        self._release_socket_lock()
 
 
 class BouncerServer(ThreadingHTTPServer):
@@ -7021,6 +8699,7 @@ class BouncerServer(ThreadingHTTPServer):
         audit_retention_days: int = 30,
         body_timeout_s: float = _BODY_READ_DEADLINE_S,
         tools_list_budget_s: float = _TOOLS_LIST_BUDGET_S,
+        max_inflight_per_grant: int = _DEFAULT_MAX_INFLIGHT_PER_GRANT,
     ) -> None:
         if not allow_remote_bind and not _is_loopback_bind_host(host):
             raise ValueError(
@@ -7049,6 +8728,9 @@ class BouncerServer(ThreadingHTTPServer):
         )
         self._handoff_lock = threading.Lock()
         self._handed_off_sockets: set[int] = set()
+        # U6: per-grant cap on POST /mcp calls in flight (checked before the body is read).
+        self._grant_inflight = _PerGrantInflightLimiter(max_inflight_per_grant)
+        self._drain_slots = threading.BoundedSemaphore(_MAX_CONCURRENT_DRAINS)  # V1: shared with the Unix socket
         self._shutting_down = threading.Event()
         self._started = False
         self.unix_server: AdminUnixServer | None = None
@@ -7106,6 +8788,8 @@ class BouncerServer(ThreadingHTTPServer):
                     core=self.core,
                     display_base_url=lambda: self.display_base_url,
                     enable_ui=enable_ui,
+                    grant_inflight=self._grant_inflight,
+                    drain_slots=self._drain_slots,
                 )
                 self.core.set_admin_socket_path(self.unix_server.socket_path)
             except Exception:
@@ -7143,11 +8827,17 @@ class BouncerServer(ThreadingHTTPServer):
     def process_request(self, request: Any, client_address: Any) -> None:
         """Dispatch incoming connections onto a bounded worker pool (S9)."""
         if not self._worker_sem.acquire(blocking=False):
+            if isinstance(request, ssl.SSLSocket):
+                # V1 (neighbouring route): writing to a TLS socket here would run the handshake on the accept
+                # thread with no timeout, so one silent client would stop the listener. Close instead.
+                self.shutdown_request(request)
+                return
             body = b'{"error":"server overloaded"}'
             resp = (
                 b"HTTP/1.1 503 Service Unavailable\r\n"
                 b"Content-Type: application/json\r\n"
                 b"Cache-Control: no-store\r\n"
+                b"X-Content-Type-Options: nosniff\r\n"
                 b"Connection: close\r\n"
                 + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
                 + body

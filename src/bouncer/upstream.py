@@ -22,17 +22,16 @@ from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from typing import Any
 
-from .oauth import DEFAULT_USER_AGENT, default_ssl_context
+from . import __version__
+from .oauth import DEFAULT_USER_AGENT, default_ssl_context, normalize_challenge_scope, parse_www_authenticate
 from .protocol import DEFAULT_PROTOCOL_VERSION
+from .stdio_upstream import SUPPORTED_STDIO_PROTOCOL_VERSIONS
 
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 _MAX_RESPONSE_BYTES = MAX_RESPONSE_BYTES
 
-SUPPORTED_UPSTREAM_PROTOCOL_VERSIONS: tuple[str, ...] = (
-    "2025-11-25",
-    "2025-06-18",
-    "2025-03-26",
-)
+# P2: the HTTP upstream accepts the same versions as the stdio upstream (incl. "2024-11-05"); one tuple, no drift.
+SUPPORTED_UPSTREAM_PROTOCOL_VERSIONS: tuple[str, ...] = SUPPORTED_STDIO_PROTOCOL_VERSIONS
 _SUPPORTED_UPSTREAM_PROTOCOL_SET: frozenset[str] = frozenset(SUPPORTED_UPSTREAM_PROTOCOL_VERSIONS)
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -173,6 +172,32 @@ class UpstreamUnauthorizedError(UpstreamTransportError):
 
     def __init__(self, detail: str) -> None:
         super().__init__(401, detail)
+
+
+class UpstreamInsufficientScopeError(UpstreamTransportError):
+    """HTTP 403 with a Bearer `error="insufficient_scope"` challenge (RFC 6750 3.1, U20/C11).
+
+    `scope` is the challenge's validated scope string, or None. Nothing else is taken from the challenge.
+    """
+
+    def __init__(self, detail: str, scope: str | None) -> None:
+        super().__init__(403, detail)
+        self.scope = scope
+
+
+def _raise_if_insufficient_scope(provider: str, status: int, resp_headers: Mapping[str, str]) -> None:
+    if status != 403:
+        return
+    raw = resp_headers.get("www-authenticate")
+    if not isinstance(raw, str) or not raw:
+        return
+    params = parse_www_authenticate(raw[:8192])
+    if params.get("error") != "insufficient_scope":
+        return
+    raise UpstreamInsufficientScopeError(
+        f"Upstream '{provider}' refused the call: the token lacks a required scope (insufficient_scope).",
+        normalize_challenge_scope(params.get("scope")),
+    )
 
 
 def _extract_redirect_host(request_url: str, location: str | None) -> str:
@@ -891,7 +916,7 @@ class UpstreamMcpClient:
         timeout_s: float = 15.0,
         ssl_context: ssl.SSLContext | None = None,
         client_name: str = "databeets-bouncer",
-        client_version: str = "0.1.2",
+        client_version: str = __version__,  # U23: one source for the version
         validate_connect_host_fn: Callable[[str], Any] | None = None,
         validate_connect_host: Callable[[str], Any] | None = None,
         max_response_bytes: int = MAX_RESPONSE_BYTES,
@@ -1074,6 +1099,7 @@ class UpstreamMcpClient:
                     )
                 break
 
+            _raise_if_insufficient_scope(provider, status, resp_headers)
             if not 200 <= status < 300:
                 if status in (400, 406, 422) and idx < last_idx:
                     continue
@@ -1311,6 +1337,7 @@ class UpstreamMcpClient:
                 )
                 continue
 
+            _raise_if_insufficient_scope(provider, status, resp_headers)
             if not 200 <= status < 300:
                 raise UpstreamTransportError(
                     status,
@@ -1352,6 +1379,7 @@ __all__ = [
     "MAX_RESPONSE_BYTES",
     "SUPPORTED_UPSTREAM_PROTOCOL_VERSIONS",
     "UpstreamMcpClient",
+    "UpstreamInsufficientScopeError",
     "UpstreamTransportError",
     "UpstreamUnauthorizedError",
     "classify_tool_read_only",

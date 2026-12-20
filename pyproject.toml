@@ -19,3 +19,6 @@ bouncer = "bouncer.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/bouncer"]
+# U24: the demo and its mock upstream are development scaffolding (tests and `python -m bouncer.demo`
+# from a checkout); they stay in the source tree and the sdist but not in the installed package.
+exclude = ["src/bouncer/demo.py", "src/bouncer/mock_upstream.py"]

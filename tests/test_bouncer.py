@@ -17,8 +17,6 @@ from pathlib import Path
 from bouncer.mock_upstream import PROVIDERS, MockUpstreamServer
 from bouncer.oauth import InMemoryTokenStore, OAuthTokenRecord
 from bouncer.protocol import (
-    ERR_NEEDS_AUTH,
-    ERR_TOOL_DENIED,
     ERR_UNAUTHORIZED,
     http_json_request,
 )
@@ -268,12 +266,12 @@ class BrokerTestCase(unittest.TestCase):
         )
         self.assertEqual(st_notif, 202)
 
-        # Unauthenticated GET /mcp returns 401 (P1 SSE requires valid grant); DELETE /mcp returns 204.
+        # Unauthenticated GET /mcp returns 401 (P1 SSE requires valid grant); so does DELETE /mcp (U21).
         st_get, hdrs, _, _ = http_json_request("GET", f"{self.broker.base_url}/mcp")
         self.assertEqual(st_get, 401)
         self.assertIn("bearer", hdrs.get("www-authenticate", "").lower())
         st_del, _, _, _ = http_json_request("DELETE", f"{self.broker.base_url}/mcp")
-        self.assertEqual(st_del, 204)
+        self.assertEqual(st_del, 401)
 
         # Triage sees strictly its 5 allowed tools.
         st, list_body = self._mcp(triage["token"], "tools/list")
@@ -429,6 +427,8 @@ class BrokerTestCase(unittest.TestCase):
         self.assertEqual(st, 200)
 
         self.upstream.state.expire_access_token("slack")
+        # U6: this test fires 10 concurrent calls from one grant; raise the per-grant in-flight cap (default 8).
+        self.broker._grant_inflight.limit = 16
 
         def worker(i: int) -> tuple[int, dict | None]:
             return self._mcp(

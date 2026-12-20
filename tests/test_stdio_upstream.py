@@ -12,6 +12,8 @@ import time
 import unittest
 from typing import Any
 
+import bouncer
+
 from bouncer.stdio_upstream import (
     StdioMcpClient,
     StdioTransportError,
@@ -366,7 +368,7 @@ class TestStdioUpstream(unittest.TestCase):
             init_req = state["initialized_request"]
             self.assertEqual(init_req["protocolVersion"], "2025-11-25")
             self.assertEqual(init_req["capabilities"], {})
-            self.assertEqual(init_req["clientInfo"], {"name": "bouncer", "version": "0.1.2"})
+            self.assertEqual(init_req["clientInfo"], {"name": "bouncer", "version": bouncer.__version__})
 
             # JSON-RPC error response is returned intact (not turned into transport error).
             err_resp = client.call_tool("jsonrpc_error", {})

@@ -69,8 +69,10 @@ _FORBIDDEN_SECRET_KEYS = frozenset(
 )
 _STDIO_SECRET_ENV_RE = re.compile(r"^[A-Z][A-Z0-9_]*_(TOKEN|KEY)$")
 _KEYCHAIN_ACCOUNT_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
-_SECRET_ENV_SUBSTRINGS = ("token", "key", "secret", "password", "passwd")
-_SECRET_ENV_WORD_TOKENS = frozenset({"pat", "pass", "pwd", "bearer", "authorization"})
+_SECRET_ENV_SUBSTRINGS = ("token", "secret", "password", "passwd", "apikey", "privatekey", "credential")
+_SECRET_ENV_WORD_TOKENS = frozenset({"pat", "pass", "pwd", "bearer", "authorization", "key"})
+# U18: names ending in these words hold credentials (AUTH, NOTION_SESSION, ...); SSH_AUTH_SOCK does not.
+_SECRET_ENV_LAST_WORDS = frozenset({"auth", "session", "cookie", "credentials", "creds"})
 _SECRET_QUERY_WORD_TOKENS = frozenset(
     {
         "key",
@@ -167,6 +169,7 @@ def validate_provider_name(name: str) -> str:
     """Validate and return a provider identifier (`^[a-z0-9]+(-[a-z0-9]+)*$`, length 1..64)."""
     if not isinstance(name, str):
         raise ValueError("Provider name must be a string.")
+    refuse_invisible_chars(name, "provider name")
     cleaned = name.strip()
     if cleaned == "_admin":
         raise ValueError("Invalid provider name '_admin': reserved for internal use.")
@@ -181,6 +184,89 @@ def validate_provider_name(name: str) -> str:
     return cleaned
 
 
+# U18: header names that frame the request, are hop-by-hop, or that Bouncer sets itself on
+# upstream requests; carrying a credential in one of them breaks or smuggles the request.
+_RESERVED_AUTH_HEADERS = frozenset(
+    {
+        "host",
+        "content-length",
+        "transfer-encoding",
+        "connection",
+        "keep-alive",
+        "proxy-authorization",
+        "proxy-authenticate",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "upgrade",
+        "expect",
+        "content-type",
+        "accept",
+        "mcp-session-id",
+        "mcp-protocol-version",
+    }
+)
+
+
+# U18: characters that are invisible or change text direction. A deny rule containing U+200B
+# looked correct in the Web UI and matched nothing. Cc/Cf/Cs/Co/Zl/Zp, spaces other than
+# U+0020, and the Hangul and Braille blanks.
+_INVISIBLE_EXTRA_CHARS = frozenset("\u115f\u1160\u2800\u3164\uffa0")
+# V8: the Unicode default-ignorable code points (DerivedCoreProperties), some of which are Mn
+# (U+034F, U+17B4/5, the variation selectors) or unassigned and so escaped the category test.
+_DEFAULT_IGNORABLE_RANGES = (
+    (0x00AD, 0x00AD),
+    (0x034F, 0x034F),
+    (0x061C, 0x061C),
+    (0x115F, 0x1160),
+    (0x17B4, 0x17B5),
+    (0x180B, 0x180F),
+    (0x200B, 0x200F),
+    (0x202A, 0x202E),
+    (0x2060, 0x206F),
+    (0x3164, 0x3164),
+    (0xFE00, 0xFE0F),
+    (0xFEFF, 0xFEFF),
+    (0xFFA0, 0xFFA0),
+    (0xFFF0, 0xFFF8),
+    (0x1BCA0, 0x1BCA3),
+    (0x1D173, 0x1D17A),
+    (0xE0000, 0xE0FFF),
+)
+
+
+def is_invisible_char(ch: str) -> bool:
+    """True for a code point that is invisible or changes text direction (U18/V8)."""
+    import unicodedata
+
+    cat = unicodedata.category(ch)
+    if cat in ("Cc", "Cf", "Cs", "Co", "Zl", "Zp") or (cat == "Zs" and ch != " ") or ch in _INVISIBLE_EXTRA_CHARS:
+        return True
+    cp = ord(ch)
+    return any(lo <= cp <= hi for lo, hi in _DEFAULT_IGNORABLE_RANGES)
+
+
+def shown_with_escapes(value: str) -> str:
+    """`repr(value)` with every invisible code point written as an escape, so a message shows it."""
+    # repr() escapes the non-printable ones; printable invisibles (Mn such as U+034F) stay raw.
+    return "".join(
+        (f"\\u{ord(c):04x}" if ord(c) <= 0xFFFF else f"\\U{ord(c):08x}") if is_invisible_char(c) else c
+        for c in repr(value)
+    )
+
+
+def refuse_invisible_chars(value: str, what: str) -> None:
+    """Raise ValueError naming the first invisible or direction-changing code point in `value`."""
+    import unicodedata
+
+    for ch in value:
+        if is_invisible_char(ch):
+            raise ValueError(
+                f"{what} {shown_with_escapes(value)} contains invisible or direction-changing character "
+                f"U+{ord(ch):04X} ({unicodedata.name(ch, 'unnamed')}); remove it."
+            )
+
+
 def validate_auth_header(header: str) -> str:
     """Validate an HTTP auth header name (default: Authorization)."""
     if not isinstance(header, str):
@@ -188,6 +274,10 @@ def validate_auth_header(header: str) -> str:
     cleaned = header.strip()
     if not cleaned or _HEADER_NAME_RE.fullmatch(cleaned) is None:
         raise ValueError(f"Invalid auth_header {header!r}: must be a valid HTTP header token.")
+    if cleaned.lower() in _RESERVED_AUTH_HEADERS:
+        raise ValueError(
+            f"Invalid auth_header {header!r}: reserved HTTP header (framing, hop-by-hop or set by Bouncer)."
+        )
     return cleaned
 
 
@@ -240,8 +330,40 @@ def _is_secret_env_key(key: str) -> bool:
         return True
     if any(sub in norm for sub in _SECRET_ENV_SUBSTRINGS):
         return True
-    tokens = set(norm.split("_"))
-    return bool(tokens & _SECRET_ENV_WORD_TOKENS)
+    words = norm.split("_")
+    if words[-1] in _SECRET_ENV_LAST_WORDS:
+        return True
+    return bool(set(words) & _SECRET_ENV_WORD_TOKENS)
+
+
+# U18: plain stdio `env` names must be portable shell names; Popen refuses others ("A=B").
+_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_LOADER_ENV_EXACT = frozenset({"PATH", "NODE_OPTIONS", "BASH_ENV"})
+_LOADER_ENV_PREFIXES = ("DYLD_", "LD_", "PYTHON")
+
+
+def validate_env_name(name: str) -> str:
+    """Validate a plain stdio `env` variable name (`^[A-Za-z_][A-Za-z0-9_]*$`, U18)."""
+    if not isinstance(name, str):
+        raise ValueError("provider.env keys must be strings.")
+    cleaned = name.strip()
+    if _ENV_NAME_RE.fullmatch(cleaned) is None:
+        raise ValueError(
+            f"Invalid env name {name!r}: must match ^[A-Za-z_][A-Za-z0-9_]*$."
+        )
+    return cleaned
+
+
+def loader_env_keys(env: Any) -> list[str]:
+    """Return `env` names that change how the child's program is loaded (PATH, DYLD_*, ...), for a warning (G4)."""
+    if not isinstance(env, dict):
+        return []
+    found: list[str] = []
+    for key in env:
+        upper = str(key).strip().upper()
+        if upper in _LOADER_ENV_EXACT or upper.startswith(_LOADER_ENV_PREFIXES):
+            found.append(str(key).strip())
+    return sorted(found)
 
 
 def _is_secret_query_param(key: str) -> bool:
@@ -637,7 +759,7 @@ class ProviderEntry:
             raise ValueError("provider.env must be a table of string keys to string values.")
         cleaned_env: dict[str, str] = {}
         for raw_k, raw_v in self.env.items():
-            k = raw_k.strip()
+            k = validate_env_name(raw_k)
             if _is_secret_env_key(k):
                 raise ValueError(
                     f"Secret-like env key {k!r} is forbidden in [providers.{self.name}.env]; "

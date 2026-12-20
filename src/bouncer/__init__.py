@@ -11,8 +11,6 @@ __all__ = [
     "BrokerCore",
     "BrokerServer",
     "DEFAULT_PROTOCOL_VERSION",
-    "ERR_NEEDS_AUTH",
-    "ERR_TOOL_DENIED",
     "ERR_UNAUTHORIZED",
     "GrantStore",
     "PersistentGrantRecord",
@@ -30,8 +28,6 @@ from .grants_store import GrantStore, PersistentGrantRecord
 from .policy import PolicyRule, ProviderPolicy, make_exposed_name, split_exposed_name
 from .protocol import (
     DEFAULT_PROTOCOL_VERSION,
-    ERR_NEEDS_AUTH,
-    ERR_TOOL_DENIED,
     ERR_UNAUTHORIZED,
 )
 from .server import (

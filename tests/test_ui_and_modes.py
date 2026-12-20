@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 from bouncer.cli import build_parser
 from bouncer.mock_upstream import PROVIDERS, MockUpstreamServer
 from bouncer.oauth import InMemoryTokenStore, OAuthTokenRecord
-from bouncer.protocol import ERR_TOOL_DENIED, http_json_request
+from bouncer.protocol import http_json_request
 from bouncer.server import BouncerServer, ProviderConfig
 from tests.test_bouncer import _unix_json
 

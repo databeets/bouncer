@@ -15,8 +15,12 @@ import json
 import re
 import struct
 
+from . import __version__  # the footer follows the package version (U23)
+
 _UNSAFE_DISPLAY_RE = re.compile(
-    r"[\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]+"
+    r"[\x00-\x1f\x7f-\x9f\xad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f"
+    r"\u2028-\u202e\u2060-\u206f\u2800\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff0-\ufffb"
+    r"\U0001bca0-\U0001bca3\U0001d173-\U0001d17a\U000e0000-\U000e0fff]+"
 )
 
 
@@ -1363,6 +1367,21 @@ __AUTH_GATE_CSS__
       border-color: var(--ok-border);
     }
 
+    .paused-strip {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.5rem;
+      margin: 0 0 0.6rem;
+      padding: 0.4rem 0.7rem;
+      border-radius: 0.5rem;
+      border: 1px solid var(--warn-border);
+      background: var(--warn-bg);
+      color: var(--warn);
+      font-size: 0.78rem;
+      font-weight: 600;
+    }
+
     .provider-notice.warn {
       color: var(--warn);
       background: var(--warn-bg);
@@ -2532,7 +2551,7 @@ __AUTH_GATE_CSS__
     </main>
 
     <footer>
-      <span><span id="gateway-version">bouncer v0.1.2</span> &middot; Loopback-only control plane &middot; Zero external dependencies</span>
+      <span><span id="gateway-version">bouncer v__GATEWAY_VERSION__</span> &middot; Loopback-only control plane &middot; Zero external dependencies</span>
       <span>Tokens are masked and never returned by list/overview endpoints</span>
     </footer>
   </div>
@@ -2779,8 +2798,241 @@ __AUTH_GATE_CSS__
       const GRANT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
       const PROVIDER_NAME_RE = /^[a-z0-9]+(-[a-z0-9]+)*$/;
       const VALID_POLICY_RULE_MODES = new Set(["readonly", "shadow", "live", "deny"]);
-      const UNSAFE_TEXT_RE = /[\u0000-\u001F\u007F-\u009F\u061C\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]+/g;
-      const UNSAFE_MULTILINE_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u061C\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]+/g;
+      /* BOUNCER-PURE-BEGIN: helpers without DOM access; tests/test_r4_ui.py extracts and runs this block under node. */
+      const CONFIRM_GUARD_MS = 400;
+      const TOOLS_PAGE_SIZE = 100;
+      // Characters that are invisible or look like spaces. They are shown as a visible marker, never dropped.
+      // Includes every Unicode default-ignorable code point, listed explicitly so that unassigned ones
+      // (U+2065, U+FFF0-U+FFF8, most of U+E0000-U+E0FFF) are marked whatever the browser's Unicode version.
+      const INVISIBLE_CHAR_RE = /[\p{Cc}\p{Cf}\p{Co}\p{Cs}\p{Zl}\p{Zp}\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000\u2800\u00AD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180B-\u180F\u200B-\u200F\u202A-\u202E\u2060-\u206F\u3164\uFE00-\uFE0F\uFEFF\uFFA0\uFFF0-\uFFF8\u{1BCA0}-\u{1BCA3}\u{1D173}-\u{1D17A}\u{E0000}-\u{E0FFF}]/gu;
+      const INVISIBLE_MARKER_RE = /‹U\+[0-9A-F]{4,6}›/;
+
+      function invisibleMarker(ch) {
+        const hex = ch.codePointAt(0).toString(16).toUpperCase();
+        return "‹U+" + (hex.length < 4 ? ("0000" + hex).slice(-4) : hex) + "›";
+      }
+
+      // Replace each invisible character by its marker; keep \t \n \r as a plain space unless multiline.
+      // The cap is applied to the marked text and never cuts a marker in half.
+      function markText(value, maxLen, multiline) {
+        const limit = (typeof maxLen === "number" && maxLen > 0) ? maxLen : (multiline ? 4096 : 160);
+        if (value === null || value === undefined) return "";
+        const marked = String(value).replace(INVISIBLE_CHAR_RE, (ch) => {
+          if (ch === "\t" || ch === "\n" || ch === "\r") return multiline ? ch : " ";
+          return invisibleMarker(ch);
+        });
+        if (marked.length <= limit) return marked;
+        let end = Math.max(1, limit - 1);
+        const open = marked.lastIndexOf("‹", end - 1);
+        if (open >= 0 && marked.indexOf("›", open) >= end) end = open;
+        // Never cut a character above U+FFFF in half (that would leave a lone surrogate).
+        const last = marked.charCodeAt(end - 1);
+        if (end > 1 && last >= 0xD800 && last <= 0xDBFF) end -= 1;
+        return marked.slice(0, Math.max(1, end)) + "…";
+      }
+
+      function hasInvisibleChars(value) {
+        INVISIBLE_CHAR_RE.lastIndex = 0;
+        const found = INVISIBLE_CHAR_RE.test(String(value === null || value === undefined ? "" : value));
+        INVISIBLE_CHAR_RE.lastIndex = 0;
+        return found;
+      }
+
+      // Text typed or edited by the owner: refuse invisible characters and leftover markers.
+      function draftProblem(value) {
+        const s = String(value === null || value === undefined ? "" : value).replace(/[\t\n\r]/g, " ");
+        if (INVISIBLE_MARKER_RE.test(s)) {
+          return "The text still contains a marker for an invisible character (like \u2039U+200B\u203A). Delete the marker before saving.";
+        }
+        const found = [];
+        s.replace(INVISIBLE_CHAR_RE, (ch) => {
+          if (found.length < 5) found.push(invisibleMarker(ch));
+          return ch;
+        });
+        if (found.length > 0) {
+          return "The text contains invisible characters (" + found.join(" ") + "). Delete them before saving.";
+        }
+        return null;
+      }
+
+      // Double-activation guard for two-step confirmations.
+      // armedKey/key: what is armed and what was pressed; armedAt/now in ms.
+      function confirmClickDecision(armedKey, key, armedAt, now, guardMs) {
+        if (armedKey === null || armedKey === undefined || armedKey !== key) return "arm";
+        const guard = (typeof guardMs === "number") ? guardMs : CONFIRM_GUARD_MS;
+        if (!Number.isFinite(armedAt) || now - armedAt < guard) return "ignore";
+        return "confirm";
+      }
+
+      // Is a section frozen so a re-render would not steal the owner's focus or selection?
+      // info: { activeInside, activeTag, activeEditable, selectionText, selectionAnchorInside, selectionFocusInside }
+      function sectionFreezeDecision(info) {
+        if (!info) return false;
+        if (info.activeInside) {
+          const tag = String(info.activeTag || "").toLowerCase();
+          if (info.activeEditable || tag === "input" || tag === "textarea" || tag === "select" || tag === "button") {
+            return true;
+          }
+        }
+        // A selection freezes the section only when it starts and ends inside it.
+        // Select All, or a selection that merely reaches into the section, does not.
+        if (info.selectionText && info.selectionAnchorInside && info.selectionFocusInside) return true;
+        return false;
+      }
+
+      // What to do with a poll result. sameSnapshot: nothing changed in the rows.
+      function renderDecision(opts) {
+        if (opts.force) return "render";
+        if (opts.sameSnapshot) return "countdowns";
+        if (opts.frozen) return "defer";
+        return "render";
+      }
+
+      // Number of rows that differ between what is shown and what the server reported.
+      // Both arguments: arrays of [key, signature].
+      function pendingChangeCount(shownRows, nextRows) {
+        const shown = new Map();
+        for (const r of (shownRows || [])) shown.set(String(r[0]), String(r[1]));
+        const next = new Map();
+        for (const r of (nextRows || [])) next.set(String(r[0]), String(r[1]));
+        let n = 0;
+        for (const [k, sig] of next) {
+          if (!shown.has(k) || shown.get(k) !== sig) n += 1;
+        }
+        for (const k of shown.keys()) {
+          if (!next.has(k)) n += 1;
+        }
+        return n;
+      }
+
+      function pausedStripText(count) {
+        const n = Number.isFinite(count) && count > 0 ? Math.floor(count) : 0;
+        if (n === 0) return "Paused: updates held while you are editing here.";
+        return "Paused: " + n + (n === 1 ? " change" : " changes") + " pending. This list is not up to date.";
+      }
+
+      // Live-capable: the mode is live, or any rule has mode live, even one an earlier rule shadows.
+      // Deliberately broad: no reasoning about which globs reach which tools.
+      function grantIsLiveCapable(mode, rules) {
+        if (String(mode || "").trim().toLowerCase() === "live") return true;
+        return (Array.isArray(rules) ? rules : []).some((r) => r && String(r.mode || "").trim().toLowerCase() === "live");
+      }
+
+      // The grant fields the server uses to decide what a call may do, in a stable form for comparison.
+      const GRANT_DECISION_FIELDS = ["mode", "allowed_tools", "allowed_providers", "policy_rules"];
+      function grantDecisionView(g) {
+        const src = (g && typeof g === "object") ? g : {};
+        const list = (v) => (Array.isArray(v) ? v.map((x) => String(x)) : []);
+        const providers = list(src.allowed_providers);
+        return {
+          mode: String(src.mode || "").trim().toLowerCase(),
+          allowed_tools: list(src.allowed_tools),
+          allowed_providers: providers.length > 0 ? providers : ["*"],
+          policy_rules: (Array.isArray(src.policy_rules) ? src.policy_rules : []).map((r) => ({
+            match: String(r && r.match !== undefined && r.match !== null ? r.match : ""),
+            mode: String(r && r.mode ? r.mode : "").trim().toLowerCase(),
+          })),
+        };
+      }
+
+      // Does this change (a PATCH body applied to the stored grant) need the Live confirmation?
+      // Yes when the result is live-capable and any decision field differs from what is stored
+      // (rule order counts). A stored grant the page does not know counts as changed.
+      function liveSaveNeedsConfirm(stored, patch) {
+        if (!stored || typeof stored !== "object") return true;
+        const p = (patch && typeof patch === "object") ? patch : {};
+        const before = grantDecisionView(stored);
+        const merged = Object.assign({}, stored);
+        for (const k of GRANT_DECISION_FIELDS) {
+          if (Object.prototype.hasOwnProperty.call(p, k)) merged[k] = p[k];
+        }
+        const after = grantDecisionView(merged);
+        if (!grantIsLiveCapable(after.mode, after.policy_rules)) return false;
+        return GRANT_DECISION_FIELDS.some((k) => JSON.stringify(before[k]) !== JSON.stringify(after[k]));
+      }
+
+      const RULES_LIVE_WARNING = "After this save the grant can run tools in LIVE mode: writes will hit real tools. Press Confirm Live save to apply it.";
+      const CREATE_LIVE_NOTICE = "This grant can run tools in LIVE mode: writes will hit real tools. Press Confirm Live grant to create it.";
+
+      // Text of the confirmation bar in a grant row (mode buttons, provider pills).
+      function rowChangeConfirmLabel(patch) {
+        return (patch && patch.mode === "live") ? "Confirm Live" : "Confirm change";
+      }
+
+      function rowChangeConfirmText(patch) {
+        const p = patch || {};
+        if (p.mode === "live") return "Switch to LIVE? Writes will hit real tools.";
+        if (Object.prototype.hasOwnProperty.call(p, "mode")) {
+          const label = p.mode === "readonly" ? "Read-only" : (p.mode === "shadow" ? "Shadow" : markText(p.mode, 32, false));
+          return "Switch to " + label + "? Policy rules still let this grant run tools LIVE: writes will hit real tools.";
+        }
+        if (Object.prototype.hasOwnProperty.call(p, "allowed_providers")) {
+          const list = Array.isArray(p.allowed_providers) ? p.allowed_providers : [];
+          const scope = list.includes("*") ? "all providers" : list.map((x) => markText(x, 80, false)).join(", ");
+          return "Change providers to " + scope + "? This grant can run tools LIVE: writes will hit real tools.";
+        }
+        return "Apply this change? This grant can run tools LIVE: writes will hit real tools.";
+      }
+
+      // Creating a grant: nothing is stored yet, so any live-capable grant asks.
+      function newGrantNeedsLiveConfirm(mode, rules) {
+        return grantIsLiveCapable(mode, rules);
+      }
+
+      // Sign-out reply: only clear the local token when the server no longer honours it.
+      function signOutOutcome(status, networkError) {
+        if (networkError) return "keep";
+        if (typeof status === "number" && ((status >= 200 && status < 300) || status === 401)) return "clear";
+        return "keep";
+      }
+
+      function pageSlice(total, shown, pageSize) {
+        const size = pageSize > 0 ? pageSize : TOOLS_PAGE_SIZE;
+        const count = Math.max(size, Number.isFinite(shown) ? shown : 0);
+        const visible = Math.min(total, count);
+        return { visible, remaining: total - visible, nextShown: Math.min(total, visible + size) };
+      }
+
+      function discoveryPrefix(toolTotal, needsSignIn) {
+        if (toolTotal > 0) return "Tool discovery degraded (serving cached tools): ";
+        if (needsSignIn) return "Tool discovery unavailable (needs sign-in): ";
+        return "Tool discovery unavailable (no cached tools): ";
+      }
+
+      // Audit lines that summarise many calls ("decision": "summary"). Every field is untrusted.
+      const SUMMARY_REASON_LABELS = {
+        rate_limited: "rate limited",
+        day_share_exceeded: "daily share exceeded",
+        merged: "merged",
+      };
+      function formatSummaryEntry(e) {
+        if (!e || typeof e !== "object" || e.decision !== "summary") return null;
+        const rawCount = Number(e.count);
+        const count = (Number.isFinite(rawCount) && rawCount >= 0) ? Math.min(Math.floor(rawCount), 1e12) : null;
+        const kind = markText(e.summary_of === undefined || e.summary_of === null ? "" : e.summary_of, 40, false)
+          .trim();
+        const callWord = count === 1 ? "call" : "calls";
+        const noun = kind ? (kind + " " + callWord) : callWord;
+        const title = (count === null ? "Some" : String(count)) + " " + noun + " summarised";
+        const reasonRaw = typeof e.reason === "string" ? e.reason : "";
+        const reason = Object.prototype.hasOwnProperty.call(SUMMARY_REASON_LABELS, reasonRaw)
+          ? SUMMARY_REASON_LABELS[reasonRaw]
+          : markText(reasonRaw, 80, false);
+        let tools = "";
+        const rawTools = e.tools;
+        let names = [];
+        if (Array.isArray(rawTools)) names = rawTools.map((t) => (t && typeof t === "object" ? (t.name || t.tool || "") : t));
+        else if (rawTools && typeof rawTools === "object") names = Object.keys(rawTools);
+        else if (typeof rawTools === "string") names = [rawTools];
+        names = names.map((n) => markText(n, 80, false)).filter(Boolean);
+        if (names.length > 0) {
+          tools = names.slice(0, 5).join(", ") + (names.length > 5 ? (" and " + (names.length - 5) + " more") : "");
+        }
+        const first = Number.isFinite(Number(e.first_ts)) && e.first_ts !== null ? Number(e.first_ts) : null;
+        const last = Number.isFinite(Number(e.last_ts)) && e.last_ts !== null ? Number(e.last_ts) : null;
+        return { title, reason, tools, firstTs: first, lastTs: last, count };
+      }
+      /* BOUNCER-PURE-END */
       const LIVE_CONFIRM_TTL_MS = 6000;
 
       const state = {
@@ -2821,6 +3073,8 @@ __AUTH_GATE_CSS__
         armedRotateId: null,
         armedRotateTimer: null,
         armedLiveId: null,
+        armedLivePatch: null,
+        armedLiveBody: null,
         armedLiveTimer: null,
         armedRemoveProvider: null,
         armedRemoveTimer: null,
@@ -2837,28 +3091,31 @@ __AUTH_GATE_CSS__
         editingAllowlistError: null,
         mintedExpiresAtMs: 0,
         mintedCountdownTimer: null,
+        shownGrantRows: [],
+        shownProviderRows: [],
+        shownAuditRows: [],
+        armedRevokeAt: 0,
+        armedRotateAt: 0,
+        armedLiveAt: 0,
+        armedRemoveAt: 0,
+        armedRulesLiveKey: null,
+        armedRulesLiveAt: 0,
+        armedRulesLiveTimer: null,
+        armedCreateLiveKey: null,
+        armedCreateLiveAt: 0,
+        armedCreateLiveTimer: null,
+        toolsShown: new Map(),
+        signOutWarning: null,
       };
 
       const $ = (id) => document.getElementById(id);
 
       function cleanText(value, maxLen) {
-        const limit = (typeof maxLen === "number" && maxLen > 0) ? maxLen : 160;
-        if (value === null || value === undefined) return "";
-        const stripped = String(value).replace(UNSAFE_TEXT_RE, "");
-        if (stripped.length > limit) {
-          return stripped.slice(0, Math.max(1, limit - 1)) + "…";
-        }
-        return stripped;
+        return markText(value, (typeof maxLen === "number" && maxLen > 0) ? maxLen : 160, false);
       }
 
       function cleanMultilineText(value, maxLen) {
-        const limit = (typeof maxLen === "number" && maxLen > 0) ? maxLen : 4096;
-        if (value === null || value === undefined) return "";
-        const stripped = String(value).replace(UNSAFE_MULTILINE_RE, "");
-        if (stripped.length > limit) {
-          return stripped.slice(0, Math.max(1, limit - 1)) + "…";
-        }
-        return stripped;
+        return markText(value, (typeof maxLen === "number" && maxLen > 0) ? maxLen : 4096, true);
       }
 
       function shellQuote(value) {
@@ -2919,24 +3176,66 @@ __AUTH_GATE_CSS__
 
       function sectionHasFocusOrSelection(container) {
         if (!container) return false;
+        const info = {
+          activeInside: false,
+          activeTag: "",
+          activeEditable: false,
+          selectionText: false,
+          selectionAnchorInside: false,
+          selectionFocusInside: false,
+        };
         const active = document.activeElement;
         if (active && active !== document.body && active !== document.documentElement && container.contains(active)) {
-          const tag = active.tagName ? active.tagName.toLowerCase() : "";
-          if (tag === "input" || tag === "textarea" || tag === "select" || tag === "button" || tag === "summary" || active.isContentEditable) {
-            return true;
-          }
+          info.activeInside = true;
+          info.activeTag = active.tagName || "";
+          info.activeEditable = Boolean(active.isContentEditable);
         }
         try {
           const sel = window.getSelection ? window.getSelection() : null;
           if (sel && !sel.isCollapsed && sel.toString().length > 0) {
-            if (typeof sel.containsNode === "function" && sel.containsNode(container, true)) {
-              return true;
-            }
-            if (sel.anchorNode && container.contains(sel.anchorNode)) return true;
-            if (sel.focusNode && container.contains(sel.focusNode)) return true;
+            info.selectionText = true;
+            info.selectionAnchorInside = Boolean(sel.anchorNode && container.contains(sel.anchorNode));
+            info.selectionFocusInside = Boolean(sel.focusNode && container.contains(sel.focusNode));
           }
         } catch (_err) {}
-        return false;
+        return sectionFreezeDecision(info);
+      }
+
+      // A render that was held back because the owner is typing or selecting inside a section must say so.
+      function setPausedStrip(kind, anchorNode, pendingCount) {
+        const id = "paused-strip-" + kind;
+        let strip = document.getElementById(id);
+        if (pendingCount === null || pendingCount === undefined) {
+          if (strip) strip.remove();
+          return;
+        }
+        if (!anchorNode || !anchorNode.parentNode) return;
+        if (!strip) {
+          strip = el("div", { id, className: "paused-strip", role: "status" },
+            el("span", { className: "paused-strip-text" }),
+            el("button", {
+              type: "button",
+              className: "btn-xs",
+              text: "Apply now",
+              onclick: () => {
+                try {
+                  const sel = window.getSelection ? window.getSelection() : null;
+                  if (sel && !sel.isCollapsed) sel.removeAllRanges();
+                } catch (_err) {}
+                refreshNow(true);
+              },
+            })
+          );
+          anchorNode.parentNode.insertBefore(strip, anchorNode);
+        }
+        const textNode = strip.querySelector(".paused-strip-text");
+        const next = pausedStripText(pendingCount);
+        if (textNode && textNode.textContent !== next) textNode.textContent = next;
+      }
+
+      function flushDeferredRenders() {
+        if (!state.signedIn || state.sessionExpired) return;
+        if (state.dirtyProviders || state.dirtyGrants || state.dirtyAudit) refreshNow(false);
       }
 
       function el(tag, attrs, ...children) {
@@ -3053,6 +3352,7 @@ __AUTH_GATE_CSS__
         const cfg = opts || {};
         clearSessionToken();
         state.signedIn = false;
+        state.signOutWarning = null;
         state.sessionExpired = Boolean(cfg.expired);
         state.autoRefresh = false;
         syncAutoRefreshTimer();
@@ -3074,6 +3374,7 @@ __AUTH_GATE_CSS__
         state.dirtyProviders = false;
         state.dirtyGrants = false;
         state.dirtyAudit = false;
+        for (const kind of ["grants", "providers", "audit"]) setPausedStrip(kind, null, null);
         state.providerToolsCache.clear();
         const newGrantDlg = $("new-grant-dialog");
         if (newGrantDlg && newGrantDlg.open) newGrantDlg.close();
@@ -3105,13 +3406,16 @@ __AUTH_GATE_CSS__
         }
       }
 
-      function handleSessionExpired() {
-        const msg = "Session expired — run 'bouncer ui' in your terminal to sign in again.";
+      function handleSessionExpired(why) {
+        const evicted = why === "evicted";
+        const msg = evicted
+          ? "This session was replaced because more than 32 browser sessions were opened. Run 'bouncer ui' in your terminal to sign in again."
+          : "Session expired — run 'bouncer ui' in your terminal to sign in again.";
         showAuthGate({
           expired: true,
           badgeCls: "bad",
-          badgeLabel: "Session expired",
-          heading: "Session expired",
+          badgeLabel: evicted ? "Session replaced" : "Session expired",
+          heading: evicted ? "Session replaced" : "Session expired",
           errorMessage: msg,
         });
         announce(msg);
@@ -3153,7 +3457,11 @@ __AUTH_GATE_CSS__
             upErr.needsAuth = true;
             throw upErr;
           }
-          handleSessionExpired();
+          if (data && data.reason === "session_evicted") {
+            handleSessionExpired("evicted");
+          } else {
+            handleSessionExpired();
+          }
           const err401 = new Error("Session expired — run 'bouncer ui' in your terminal to sign in again.");
           err401.status = 401;
           err401.sessionExpired = true;
@@ -3240,6 +3548,8 @@ __AUTH_GATE_CSS__
             return { cls: "info", sym: "!", label: "Needs Auth" };
           case "error":
             return { cls: "bad", sym: "!", label: "Error" };
+          case "summary":
+            return { cls: "info", sym: "Σ", label: "Summary" };
           default:
             return { cls: "", sym: "•", label: String(decision || "unknown") };
         }
@@ -3250,7 +3560,7 @@ __AUTH_GATE_CSS__
         if (mode === "shadow") return "Shadow";
         if (mode === "live") return "Live";
         if (mode === "deny") return "Deny";
-        return String(mode || "—");
+        return markText(String(mode || "—"), 32, false);
       }
 
       function modeBadgeClass(mode) {
@@ -3460,14 +3770,18 @@ __AUTH_GATE_CSS__
       async function removeProvider(p) {
         const pname = String(p.provider || "");
         if (!pname || state.pendingRemoveProviders.has(pname)) return;
-        if (state.armedRemoveProvider !== pname) {
+        const removeDecision = confirmClickDecision(state.armedRemoveProvider, pname, state.armedRemoveAt, Date.now(), CONFIRM_GUARD_MS);
+        if (removeDecision === "ignore") return;
+        if (removeDecision === "arm") {
           state.armedRemoveProvider = pname;
+          state.armedRemoveAt = Date.now();
           if (state.armedRemoveTimer) window.clearTimeout(state.armedRemoveTimer);
           state.armedRemoveTimer = window.setTimeout(() => {
             state.armedRemoveProvider = null;
             if (state.lastOverview) renderProviders(state.lastOverview.providers, true);
           }, 4000);
           if (state.lastOverview) renderProviders(state.lastOverview.providers, true);
+          focusArmedControl('button[data-action="remove-provider"]', "provider", pname);
           announce("Press Confirm remove again to remove provider " + cleanText(pname, 80) + ".");
           return;
         }
@@ -3570,7 +3884,8 @@ __AUTH_GATE_CSS__
           frag.appendChild(el("div", { className: "count-note", text: "No cached tools available." }));
           return frag;
         }
-        const toolRows = toolsList.map((td) => {
+        const toolsPage = pageSlice(toolsList.length, state.toolsShown.get(key) || 0, TOOLS_PAGE_SIZE);
+        const toolRows = toolsList.slice(0, toolsPage.visible).map((td) => {
           const isRead = Boolean(td && td.is_read_only);
           const clsReason = cleanText((td && (td.reason || td.classification_reason)) || "default:fail_closed", 160);
           const toolName = cleanText(td && td.name ? td.name : "", 160);
@@ -3586,6 +3901,22 @@ __AUTH_GATE_CSS__
           );
         });
         frag.appendChild(el("ul", { className: "tools-detail-list", role: "list" }, ...toolRows));
+        if (toolsPage.remaining > 0) {
+          frag.appendChild(
+            el("div", { className: "tools-more-row" },
+              el("span", { className: "count-note", text: "Showing " + toolsPage.visible + " of " + toolsList.length + " tools. " }),
+              el("button", {
+                type: "button",
+                className: "btn-xs",
+                text: "Show " + Math.min(TOOLS_PAGE_SIZE, toolsPage.remaining) + " more",
+                onclick: () => {
+                  state.toolsShown.set(key, toolsPage.nextShown);
+                  paintToolsDrawerBody(p, sig);
+                },
+              })
+            )
+          );
+        }
         return frag;
       }
 
@@ -3667,34 +3998,40 @@ __AUTH_GATE_CSS__
           feedback: Array.from(state.providerFeedback.entries())
             .sort((a, b) => a[0].localeCompare(b[0]))
             .map(([k, v]) => [k, v.kind, v.message]),
-          providers: list.map((p) => {
-            const counts = providerToolCounts(p);
-            return {
-              provider: p.provider || "",
-              owner: p.owner || "",
-              transport: p.transport || "http",
-              mcp_url: p.mcp_url || "",
-              command: p.command || "",
-              auth_mode: p.auth_mode || "",
-              configured_auth: p.configured_auth || "",
-              status: p.status || "",
-              needs_auth: Boolean(p.needs_auth),
-              expires_at: p.expires_at === undefined ? null : p.expires_at,
-              scope: p.scope || "",
-              refresh_count: p.refresh_count || 0,
-              has_refresh_token: Boolean(p.has_refresh_token),
-              can_refresh: Boolean(p.can_refresh),
-              last_refreshed_at: p.last_refreshed_at || null,
-              reason: p.reason || "",
-              save_pending: Boolean(p.save_pending),
-              save_error: p.save_error || null,
-              discovery_error: p.discovery_error || null,
-              tool_count: counts.total,
-              read_count: counts.read_only,
-              write_count: counts.write,
-            };
-          }),
+          providers: list.map(providerSnapshotRow),
         });
+      }
+
+      function providerSnapshotRow(p) {
+        const counts = providerToolCounts(p);
+        return {
+          provider: p.provider || "",
+          owner: p.owner || "",
+          transport: p.transport || "http",
+          mcp_url: p.mcp_url || "",
+          command: p.command || "",
+          auth_mode: p.auth_mode || "",
+          configured_auth: p.configured_auth || "",
+          status: p.status || "",
+          needs_auth: Boolean(p.needs_auth),
+          expires_at: p.expires_at === undefined ? null : p.expires_at,
+          scope: p.scope || "",
+          refresh_count: p.refresh_count || 0,
+          has_refresh_token: Boolean(p.has_refresh_token),
+          can_refresh: Boolean(p.can_refresh),
+          last_refreshed_at: p.last_refreshed_at || null,
+          reason: p.reason || "",
+          save_pending: Boolean(p.save_pending),
+          save_error: p.save_error || null,
+          discovery_error: p.discovery_error || null,
+          tool_count: counts.total,
+          read_count: counts.read_only,
+          write_count: counts.write,
+        };
+      }
+
+      function providerRowSigs(list) {
+        return list.map((p) => [providerRefreshKey(p), JSON.stringify(providerSnapshotRow(p))]);
       }
 
       function updateProviderCountdownsInPlace(list) {
@@ -3721,12 +4058,21 @@ __AUTH_GATE_CSS__
         $("providers-count").textContent = list.length + (list.length === 1 ? " provider" : " providers");
 
         const snapshot = providersSnapshotJson(list);
-        if (!forceRender && snapshot === state.lastProvidersJson) {
+        const sameProviders = snapshot === state.lastProvidersJson;
+        const providersDecision = renderDecision({
+          force: Boolean(forceRender),
+          sameSnapshot: sameProviders,
+          frozen: (!forceRender && !sameProviders) ? sectionHasFocusOrSelection(container) : false,
+        });
+        if (providersDecision === "countdowns") {
           updateProviderCountdownsInPlace(list);
+          state.dirtyProviders = false;
+          setPausedStrip("providers", container, null);
           return;
         }
-        if (!forceRender && sectionHasFocusOrSelection(container)) {
+        if (providersDecision === "defer") {
           state.dirtyProviders = true;
+          setPausedStrip("providers", container, pendingChangeCount(state.shownProviderRows, providerRowSigs(list)));
           return;
         }
 
@@ -3740,7 +4086,9 @@ __AUTH_GATE_CSS__
         }
 
         state.lastProvidersJson = snapshot;
+        state.shownProviderRows = providerRowSigs(list);
         state.dirtyProviders = false;
+        setPausedStrip("providers", container, null);
 
         if (list.length === 0) {
           const emptyMsg = state.allowDynamicProviders
@@ -3914,7 +4262,7 @@ __AUTH_GATE_CSS__
                 type: "button",
                 className: "btn-xs btn-danger-ghost",
                 disabled: isCardBusy,
-                dataset: { armed: isRemoveArmed ? "true" : "false" },
+                dataset: { armed: isRemoveArmed ? "true" : "false", action: "remove-provider", provider: String(p.provider || "") },
                 "aria-label": isRemoveArmed
                   ? ("Confirm remove provider " + safeProvName)
                   : ("Remove provider " + safeProvName),
@@ -4009,14 +4357,10 @@ __AUTH_GATE_CSS__
             );
           }
           if (p.discovery_error) {
-            let discPrefix;
-            if (tools.total > 0) {
-              discPrefix = "Tool discovery degraded (serving cached tools): ";
-            } else if (p.needs_auth || p.status === "missing" || p.status === "revoked") {
-              discPrefix = "Tool discovery unavailable (needs sign-in): ";
-            } else {
-              discPrefix = "Tool discovery unavailable (no cached tools): ";
-            }
+            const discPrefix = discoveryPrefix(
+              tools.total,
+              Boolean(p.needs_auth || p.status === "missing" || p.status === "revoked")
+            );
             secondaryChildren.push(
               el("div", {
                 className: "provider-notice warn",
@@ -4050,7 +4394,22 @@ __AUTH_GATE_CSS__
 
           frag.appendChild(el("article", { className: "card provider-row" }, ...cardChildren));
         }
+        // A focused <summary> no longer freezes the section; put focus back on it after the rebuild.
+        let summaryRow = -1;
+        let summaryIdx = -1;
+        const activeNode = document.activeElement;
+        if (activeNode && activeNode.tagName === "SUMMARY" && container.contains(activeNode)) {
+          const rowNode = activeNode.closest(".provider-row");
+          if (rowNode) {
+            summaryRow = Array.prototype.indexOf.call(container.children, rowNode);
+            summaryIdx = Array.prototype.indexOf.call(rowNode.querySelectorAll("summary"), activeNode);
+          }
+        }
         container.replaceChildren(frag);
+        if (summaryRow >= 0 && summaryIdx >= 0 && container.children[summaryRow]) {
+          const sums = container.children[summaryRow].querySelectorAll("summary");
+          if (sums[summaryIdx]) sums[summaryIdx].focus();
+        }
 
         // Restore scroll positions of open tools drawers
         for (const [key, scrollTop] of savedToolScrolls.entries()) {
@@ -4084,25 +4443,83 @@ __AUTH_GATE_CSS__
         return cleanText((g && g.name) ? g.name : (g && g.grant_id ? g.grant_id : ""), 80);
       }
 
+      // After arming, the confirmation control replaces the button that was pressed; keep keyboard focus on it.
+      function focusArmedControl(selector, datasetKey, id) {
+        for (const node of document.querySelectorAll(selector)) {
+          if (node.dataset[datasetKey] === String(id)) {
+            node.focus();
+            return true;
+          }
+        }
+        return false;
+      }
+
       function clearArmedLive() {
         if (state.armedLiveTimer) {
           window.clearTimeout(state.armedLiveTimer);
           state.armedLiveTimer = null;
         }
         state.armedLiveId = null;
+        state.armedLivePatch = null;
+        state.armedLiveBody = null;
       }
 
-      function armLiveConfirmation(g) {
+      // The newest copy of a grant the page has (a frozen section may still show an older one).
+      function latestGrant(g) {
+        const id = g && g.grant_id;
+        const list = (state.lastOverview && Array.isArray(state.lastOverview.grants)) ? state.lastOverview.grants : [];
+        return list.find((x) => x && x.grant_id === id) || g;
+      }
+
+      // The armed row change, as "<grant id>|<exact PATCH body>": a Confirm button only confirms the body it shows.
+      function armedRowKey() {
+        return state.armedLiveId ? (state.armedLiveId + "|" + state.armedLiveBody) : null;
+      }
+
+      // Mode buttons and provider pills: one PATCH body, sent at once or only after Confirm.
+      function requestGrantRowChange(g, patch) {
+        if (liveSaveNeedsConfirm(latestGrant(g), patch)) {
+          armLiveConfirmation(g, patch);
+          return;
+        }
+        sendGrantRowChange(g.grant_id, patch);
+      }
+
+      function sendGrantRowChange(grantId, patch) {
+        if (Object.prototype.hasOwnProperty.call(patch, "mode")) {
+          switchGrantMode(grantId, patch.mode);
+        } else if (Object.prototype.hasOwnProperty.call(patch, "allowed_providers")) {
+          updateGrantProviders(grantId, patch.allowed_providers);
+        }
+      }
+
+      function confirmArmedRowChange(grantId, shownBody) {
+        const d = confirmClickDecision(armedRowKey(), grantId + "|" + shownBody, state.armedLiveAt, Date.now(), CONFIRM_GUARD_MS);
+        if (d === "ignore") return;
+        if (d === "arm") {
+          // What is shown is not what is armed (it changed since this was drawn): show the armed change, send nothing.
+          if (state.lastOverview) renderGrants(state.lastOverview.grants, true);
+          return;
+        }
+        sendGrantRowChange(grantId, state.armedLivePatch);
+      }
+
+      function armLiveConfirmation(g, patch) {
         const grantId = g.grant_id;
+        const armedPatch = (patch && typeof patch === "object") ? patch : { mode: "live" };
         clearArmedLive();
         state.armedLiveId = grantId;
+        state.armedLivePatch = armedPatch;
+        state.armedLiveBody = JSON.stringify(armedPatch);
+        state.armedLiveAt = Date.now();
         state.armedLiveTimer = window.setTimeout(() => {
-          state.armedLiveId = null;
           state.armedLiveTimer = null;
+          clearArmedLive();
           if (state.lastOverview) renderGrants(state.lastOverview.grants, true);
         }, LIVE_CONFIRM_TTL_MS);
         if (state.lastOverview) renderGrants(state.lastOverview.grants, true);
-        announce("Switch grant " + grantDisplayName(g) + " to LIVE? Writes will hit real tools. Press Confirm Live or Cancel.");
+        focusArmedControl(".confirm-live-btn", "grantId", grantId);
+        announce(rowChangeConfirmText(armedPatch) + " Grant " + grantDisplayName(g) + ". Press " + rowChangeConfirmLabel(armedPatch) + " or Cancel.");
       }
 
       async function switchGrantMode(grantId, newMode) {
@@ -4129,11 +4546,14 @@ __AUTH_GATE_CSS__
         }
       }
 
+      function providersPayload(nextProviders) {
+        return Array.isArray(nextProviders) && nextProviders.length > 0 ? nextProviders.slice() : ["*"];
+      }
+
       async function updateGrantProviders(grantId, nextProviders) {
         if (state.pendingGrantIds.has(grantId)) return;
-        const payloadProviders = Array.isArray(nextProviders) && nextProviders.length > 0
-          ? nextProviders.slice()
-          : ["*"];
+        if (state.armedLiveId === grantId) clearArmedLive();
+        const payloadProviders = providersPayload(nextProviders);
         state.pendingGrantIds.add(grantId);
         state.pendingGrantProviders.set(grantId, payloadProviders);
         if (state.lastOverview) renderGrants(state.lastOverview.grants, true);
@@ -4159,6 +4579,18 @@ __AUTH_GATE_CSS__
         }
       }
 
+      // An edit after arming disarms: the button goes back to Save and the next click is a new first click.
+      function disarmRulesLive(grantId) {
+        if (!state.armedRulesLiveKey || !state.armedRulesLiveKey.startsWith(grantId + "|")) return false;
+        if (state.armedRulesLiveTimer) {
+          window.clearTimeout(state.armedRulesLiveTimer);
+          state.armedRulesLiveTimer = null;
+        }
+        state.armedRulesLiveKey = null;
+        if (state.editingAllowlistError === RULES_LIVE_WARNING) state.editingAllowlistError = null;
+        return true;
+      }
+
       async function saveGrantAllowlistAndRules(grantId, rawTools, rawPolicyRules) {
         if (state.pendingGrantIds.has(grantId)) return;
         const parsedTools = String(rawTools || "")
@@ -4176,16 +4608,51 @@ __AUTH_GATE_CSS__
           if (state.lastOverview) renderGrants(state.lastOverview.grants, true);
           return;
         }
+        const draftIssue = draftProblem(rawTools) || draftProblem(rawPolicyRules);
+        if (draftIssue) {
+          state.editingAllowlistError = draftIssue;
+          if (state.lastOverview) renderGrants(state.lastOverview.grants, true);
+          return;
+        }
+        const grantNow = (state.lastOverview && Array.isArray(state.lastOverview.grants))
+          ? state.lastOverview.grants.find((x) => x && x.grant_id === grantId)
+          : null;
+        // The body is built once: the armed key is this exact body, so a confirming click sends what was armed.
+        const patchBody = { allowed_tools: parsedTools, policy_rules: parsedRules.rules };
+        const bodyText = JSON.stringify(patchBody);
+        if (liveSaveNeedsConfirm(grantNow, patchBody)) {
+          const liveKey = grantId + "|" + bodyText;
+          const liveDecision = confirmClickDecision(state.armedRulesLiveKey, liveKey, state.armedRulesLiveAt, Date.now(), CONFIRM_GUARD_MS);
+          if (liveDecision === "ignore") return;
+          if (liveDecision === "arm") {
+            state.armedRulesLiveKey = liveKey;
+            state.armedRulesLiveAt = Date.now();
+            if (state.armedRulesLiveTimer) window.clearTimeout(state.armedRulesLiveTimer);
+            state.armedRulesLiveTimer = window.setTimeout(() => {
+              state.armedRulesLiveKey = null;
+              state.armedRulesLiveTimer = null;
+              state.editingAllowlistError = null;
+              if (state.lastOverview) renderGrants(state.lastOverview.grants, true);
+            }, LIVE_CONFIRM_TTL_MS);
+            state.editingAllowlistError = RULES_LIVE_WARNING;
+            if (state.lastOverview) renderGrants(state.lastOverview.grants, true);
+            focusArmedControl("button.confirm-live-save", "grantId", grantId);
+            announce("These rules make grant " + grantDisplayName(grantNow) + " able to run LIVE. Press Confirm Live save to apply.");
+            return;
+          }
+        }
+        if (state.armedRulesLiveTimer) {
+          window.clearTimeout(state.armedRulesLiveTimer);
+          state.armedRulesLiveTimer = null;
+        }
+        state.armedRulesLiveKey = null;
         state.editingAllowlistError = null;
         state.pendingGrantIds.add(grantId);
         if (state.lastOverview) renderGrants(state.lastOverview.grants, true);
         try {
           await apiFetch("/admin/grants/" + encodeURIComponent(grantId), {
             method: "PATCH",
-            body: JSON.stringify({
-              allowed_tools: parsedTools,
-              policy_rules: parsedRules.rules,
-            }),
+            body: bodyText,
           });
           state.editingAllowlistId = null;
           state.editingAllowlistDraft = "";
@@ -4207,14 +4674,18 @@ __AUTH_GATE_CSS__
       async function rotateGrant(g) {
         const grantId = g.grant_id;
         if (state.pendingGrantIds.has(grantId)) return;
-        if (state.armedRotateId !== grantId) {
+        const rotateDecision = confirmClickDecision(state.armedRotateId, grantId, state.armedRotateAt, Date.now(), CONFIRM_GUARD_MS);
+        if (rotateDecision === "ignore") return;
+        if (rotateDecision === "arm") {
           state.armedRotateId = grantId;
+          state.armedRotateAt = Date.now();
           if (state.armedRotateTimer) window.clearTimeout(state.armedRotateTimer);
           state.armedRotateTimer = window.setTimeout(() => {
             state.armedRotateId = null;
             if (state.lastOverview) renderGrants(state.lastOverview.grants, true);
           }, 4000);
           if (state.lastOverview) renderGrants(state.lastOverview.grants, true);
+          focusArmedControl('button[data-action="rotate"]', "grantId", grantId);
           announce("Press Confirm rotate again to rotate grant " + grantDisplayName(g) + ".");
           return;
         }
@@ -4247,14 +4718,18 @@ __AUTH_GATE_CSS__
       }
 
       async function revokeGrant(grantId) {
-        if (state.armedRevokeId !== grantId) {
+        const revokeDecision = confirmClickDecision(state.armedRevokeId, grantId, state.armedRevokeAt, Date.now(), CONFIRM_GUARD_MS);
+        if (revokeDecision === "ignore") return;
+        if (revokeDecision === "arm") {
           state.armedRevokeId = grantId;
+          state.armedRevokeAt = Date.now();
           if (state.armedRevokeTimer) window.clearTimeout(state.armedRevokeTimer);
           state.armedRevokeTimer = window.setTimeout(() => {
             state.armedRevokeId = null;
             if (state.lastOverview) renderGrants(state.lastOverview.grants, true);
           }, 4000);
           if (state.lastOverview) renderGrants(state.lastOverview.grants, true);
+          focusArmedControl('button[data-action="revoke"]', "grantId", grantId);
           announce("Press Confirm revoke again to revoke grant " + grantId + ".");
           return;
         }
@@ -4294,32 +4769,42 @@ __AUTH_GATE_CSS__
           armedRevokeId: state.armedRevokeId,
           armedRotateId: state.armedRotateId,
           armedLiveId: state.armedLiveId,
+          armedLiveBody: state.armedLiveBody,
+          armedRulesLive: state.armedRulesLiveKey,
           editingAllowlistId: state.editingAllowlistId,
           editingAllowlistError: state.editingAllowlistError,
           pendingGrantIds: Array.from(state.pendingGrantIds).sort(),
           pendingRotateIds: Array.from(state.pendingRotateIds).sort(),
           pendingGrantProviders: Array.from(state.pendingGrantProviders.entries()).sort((a, b) => a[0].localeCompare(b[0])),
-          grants: list.map((g) => ({
-            grant_id: g.grant_id || "",
-            name: g.name || null,
-            persistent: Boolean(g.persistent),
-            owner: g.owner || "",
-            workflow: g.workflow || "",
-            lane: g.lane || "",
-            run_id: g.run_id || "",
-            mode: g.mode || "",
-            effective_mode: g.effective_mode || g.mode || "",
-            policy_warnings: Array.isArray(g.policy_warnings) ? g.policy_warnings : [],
-            allowed_tools: Array.isArray(g.allowed_tools) ? g.allowed_tools : [],
-            allowed_providers: Array.isArray(g.allowed_providers) ? g.allowed_providers : [],
-            policy_rules: Array.isArray(g.policy_rules) ? g.policy_rules : [],
-            expires_at: g.expires_at === undefined ? null : g.expires_at,
-            revoked: Boolean(g.revoked),
-            last_seen_at: g.last_seen_at || null,
-            last_seen_client: g.last_seen_client || null,
-            mcp_url_masked: g.mcp_url_masked || "",
-          })),
+          grants: list.map(grantSnapshotRow),
         });
+      }
+
+      function grantSnapshotRow(g) {
+        return {
+          grant_id: g.grant_id || "",
+          name: g.name || null,
+          persistent: Boolean(g.persistent),
+          owner: g.owner || "",
+          workflow: g.workflow || "",
+          lane: g.lane || "",
+          run_id: g.run_id || "",
+          mode: g.mode || "",
+          effective_mode: g.effective_mode || g.mode || "",
+          policy_warnings: Array.isArray(g.policy_warnings) ? g.policy_warnings : [],
+          allowed_tools: Array.isArray(g.allowed_tools) ? g.allowed_tools : [],
+          allowed_providers: Array.isArray(g.allowed_providers) ? g.allowed_providers : [],
+          policy_rules: Array.isArray(g.policy_rules) ? g.policy_rules : [],
+          expires_at: g.expires_at === undefined ? null : g.expires_at,
+          revoked: Boolean(g.revoked),
+          last_seen_at: g.last_seen_at || null,
+          last_seen_client: g.last_seen_client || null,
+          mcp_url_masked: g.mcp_url_masked || "",
+        };
+      }
+
+      function grantRowSigs(list) {
+        return list.map((g) => [String(g.grant_id || ""), JSON.stringify(grantSnapshotRow(g))]);
       }
 
       function updateGrantCountdownsInPlace(list) {
@@ -4353,17 +4838,28 @@ __AUTH_GATE_CSS__
         $("grants-count").textContent = activeCount + " active · " + list.length + " total";
 
         const snapshot = grantsSnapshotJson(list);
-        if (!forceRender && snapshot === state.lastGrantsJson) {
+        const sameGrants = snapshot === state.lastGrantsJson;
+        const grantsDecision = renderDecision({
+          force: Boolean(forceRender),
+          sameSnapshot: sameGrants,
+          frozen: (!forceRender && !sameGrants) ? sectionHasFocusOrSelection(container) : false,
+        });
+        if (grantsDecision === "countdowns") {
           updateGrantCountdownsInPlace(list);
+          state.dirtyGrants = false;
+          setPausedStrip("grants", container, null);
           return;
         }
-        if (!forceRender && sectionHasFocusOrSelection(container)) {
+        if (grantsDecision === "defer") {
           state.dirtyGrants = true;
+          setPausedStrip("grants", container, pendingChangeCount(state.shownGrantRows, grantRowSigs(list)));
           return;
         }
 
         state.lastGrantsJson = snapshot;
+        state.shownGrantRows = grantRowSigs(list);
         state.dirtyGrants = false;
+        setPausedStrip("grants", container, null);
 
         if (list.length === 0) {
           container.replaceChildren(el("div", { className: "card empty-state", text: "No grants minted yet. Use + New Grant to issue one." }));
@@ -4379,7 +4875,7 @@ __AUTH_GATE_CSS__
           const busy = state.pendingGrantIds.has(g.grant_id);
           const armed = state.armedRevokeId === g.grant_id;
           const rotateArmed = state.armedRotateId === g.grant_id;
-          const liveArmed = state.armedLiveId === g.grant_id && !inactive && g.mode !== "live";
+          const liveArmed = state.armedLiveId === g.grant_id && !inactive && Boolean(state.armedLivePatch);
           const isRotating = state.pendingRotateIds.has(g.grant_id);
           const isEditingAllowlist = state.editingAllowlistId === g.grant_id;
           const safeGrantDisplay = grantDisplayName(g);
@@ -4444,11 +4940,7 @@ __AUTH_GATE_CSS__
                 text: modeLabel(m),
                 onclick: () => {
                   if (g.mode === m) return;
-                  if (m === "live" && (g.mode === "readonly" || g.mode === "shadow")) {
-                    armLiveConfirmation(g);
-                    return;
-                  }
-                  switchGrantMode(g.grant_id, m);
+                  requestGrantRowChange(g, { mode: m });
                 },
               })
             )
@@ -4458,7 +4950,7 @@ __AUTH_GATE_CSS__
             type: "button",
             className: "btn-sm warn-action",
             disabled: inactive || busy,
-            dataset: { armed: rotateArmed ? "true" : "false" },
+            dataset: { armed: rotateArmed ? "true" : "false", action: "rotate", grantId: g.grant_id },
             "aria-label": rotateArmed
               ? ("Confirm rotate grant " + safeGrantDisplay)
               : ("Rotate grant " + safeGrantDisplay),
@@ -4470,7 +4962,7 @@ __AUTH_GATE_CSS__
             type: "button",
             className: "btn-sm danger",
             disabled: g.revoked || busy,
-            dataset: { armed: armed ? "true" : "false" },
+            dataset: { armed: armed ? "true" : "false", action: "revoke", grantId: g.grant_id },
             "aria-label": armed
               ? ("Confirm revoke grant " + safeGrantDisplay)
               : ("Revoke grant " + safeGrantDisplay),
@@ -4480,15 +4972,18 @@ __AUTH_GATE_CSS__
 
           let liveConfirmBar = null;
           if (liveArmed) {
+            const shownPatch = state.armedLivePatch;
+            const shownBody = state.armedLiveBody;
             liveConfirmBar = el("div", { className: "live-confirm-bar", role: "alert" },
-              el("span", { className: "live-confirm-text", text: "Switch to LIVE? Writes will hit real tools." }),
+              el("span", { className: "live-confirm-text", text: rowChangeConfirmText(shownPatch) }),
               el("div", { className: "live-confirm-actions" },
                 el("button", {
                   type: "button",
                   className: "btn-xs confirm-live-btn",
                   disabled: busy,
-                  text: "Confirm Live",
-                  onclick: () => switchGrantMode(g.grant_id, "live"),
+                  text: rowChangeConfirmLabel(shownPatch),
+                  dataset: { grantId: g.grant_id },
+                  onclick: () => confirmArmedRowChange(g.grant_id, shownBody),
                 }),
                 el("button", {
                   type: "button",
@@ -4526,8 +5021,10 @@ __AUTH_GATE_CSS__
                 text: "Edit rules",
                 onclick: () => {
                   state.editingAllowlistId = g.grant_id;
-                  state.editingAllowlistDraft = (Array.isArray(g.allowed_tools) ? g.allowed_tools : []).join(", ");
-                  state.editingPolicyRulesDraft = formatPolicyRulesText(g.policy_rules);
+                  // Invisible characters in stored values are shown as markers so the owner can see and remove them.
+                  state.editingAllowlistDraft = markText((Array.isArray(g.allowed_tools) ? g.allowed_tools : []).join(", "), 100000, false);
+                  state.editingPolicyRulesDraft = markText(formatPolicyRulesText(g.policy_rules), 100000, true);
+                  state.armedRulesLiveKey = null;
                   state.editingAllowlistError = null;
                   if (state.lastOverview) renderGrants(state.lastOverview.grants, true);
                   const inp = $("allowlist-input-" + g.grant_id);
@@ -4594,6 +5091,7 @@ __AUTH_GATE_CSS__
               autocomplete: "off",
               oninput: (ev) => {
                 state.editingAllowlistDraft = ev.target.value;
+                showRulesDisarmed();
               },
             });
             const rulesInput = el("textarea", {
@@ -4606,9 +5104,26 @@ __AUTH_GATE_CSS__
               spellcheck: "false",
               oninput: (ev) => {
                 state.editingPolicyRulesDraft = ev.target.value;
+                showRulesDisarmed();
               },
             });
             rulesInput.value = state.editingPolicyRulesDraft;
+            const rulesArmed = Boolean(state.armedRulesLiveKey && state.armedRulesLiveKey.startsWith(g.grant_id + "|"));
+            const saveBtn = el("button", {
+              type: "submit",
+              className: "btn-sm primary" + (rulesArmed ? " confirm-live-save" : ""),
+              disabled: busy,
+              dataset: { grantId: g.grant_id },
+              text: busy ? "Saving…" : (rulesArmed ? "Confirm Live save" : "Save"),
+            });
+            // Updated in place, so typing keeps its focus and caret.
+            const showRulesDisarmed = () => {
+              if (!disarmRulesLive(g.grant_id)) return;
+              saveBtn.className = "btn-sm primary";
+              if (!busy) saveBtn.textContent = "Save";
+              const warn = allowlistEditor ? allowlistEditor.querySelector(".allowlist-editor-error") : null;
+              if (warn && !state.editingAllowlistError) warn.remove();
+            };
 
             const editorChildren = [
               el("label", {
@@ -4624,12 +5139,7 @@ __AUTH_GATE_CSS__
               }),
               rulesInput,
               el("div", { className: "allowlist-editor-row" },
-                el("button", {
-                  type: "submit",
-                  className: "btn-sm primary",
-                  disabled: busy,
-                  text: busy ? "Saving…" : "Save",
-                }),
+                saveBtn,
                 el("button", {
                   type: "button",
                   className: "btn-sm",
@@ -4640,6 +5150,7 @@ __AUTH_GATE_CSS__
                     state.editingAllowlistDraft = "";
                     state.editingPolicyRulesDraft = "";
                     state.editingAllowlistError = null;
+                    state.armedRulesLiveKey = null;
                     if (state.lastOverview) renderGrants(state.lastOverview.grants, true);
                   },
                 })
@@ -4692,7 +5203,7 @@ __AUTH_GATE_CSS__
                 disabled: inactive || busy,
                 text: "All",
                 onclick: () => {
-                  if (!isAllProviders) updateGrantProviders(g.grant_id, ["*"]);
+                  if (!isAllProviders) requestGrantRowChange(g, { allowed_providers: providersPayload(["*"]) });
                 },
               }),
               ...pillNames.map((pname) => {
@@ -4713,7 +5224,7 @@ __AUTH_GATE_CSS__
                     } else {
                       next = effectiveProviders.concat([pname]);
                     }
-                    updateGrantProviders(g.grant_id, next);
+                    requestGrantRowChange(g, { allowed_providers: providersPayload(next) });
                   },
                 });
               }),
@@ -4939,13 +5450,25 @@ __AUTH_GATE_CSS__
         }
 
         const snapshot = JSON.stringify({ activeFilter, entries: filtered });
-        if (!forceRender && snapshot === state.lastAuditJson) {
+        const auditRows = () => filtered.map((e) => [auditRowKey(e), JSON.stringify(e)]);
+        const sameAudit = snapshot === state.lastAuditJson;
+        const auditDecision = renderDecision({
+          force: Boolean(forceRender),
+          sameSnapshot: sameAudit,
+          frozen: (!forceRender && !sameAudit && wrapper) ? sectionHasFocusOrSelection(wrapper) : false,
+        });
+        if (auditDecision === "countdowns") {
+          state.dirtyAudit = false;
+          setPausedStrip("audit", wrapper, null);
           return;
         }
-        if (!forceRender && wrapper && sectionHasFocusOrSelection(wrapper)) {
+        if (auditDecision === "defer") {
           state.dirtyAudit = true;
+          setPausedStrip("audit", wrapper, pendingChangeCount(state.shownAuditRows, auditRows()));
           return;
         }
+        state.shownAuditRows = auditRows();
+        setPausedStrip("audit", wrapper, null);
 
         const prevScrollTop = wrapper ? wrapper.scrollTop : 0;
         const prevScrollLeft = wrapper ? wrapper.scrollLeft : 0;
@@ -4994,6 +5517,32 @@ __AUTH_GATE_CSS__
           }
 
           const grantLabel = cleanText(e.grant_name || e.grant_id || "—", 100);
+          const summaryInfo = formatSummaryEntry(e);
+          if (summaryInfo) {
+            const rangeText = (summaryInfo.firstTs !== null && summaryInfo.lastTs !== null)
+              ? (formatClock(summaryInfo.firstTs) + "–" + formatClock(summaryInfo.lastTs))
+              : "";
+            const detailText = [summaryInfo.reason, rangeText, summaryInfo.tools ? ("tools: " + summaryInfo.tools) : ""]
+              .filter(Boolean)
+              .join(" · ");
+            frag.appendChild(el("tr", { className: "audit-summary-row" },
+              el("th", { scope: "row", text: formatClock(summaryInfo.lastTs !== null ? summaryInfo.lastTs : e.ts) }),
+              el("td", null,
+                el("span", { className: "badge " + badge.cls },
+                  el("span", { "aria-hidden": "true", text: badge.sym }),
+                  cleanText(badge.label, 40)
+                )
+              ),
+              el("td", null, "—"),
+              el("td", { className: "mono-cell", text: grantLabel }),
+              el("td", { className: "mono-cell", text: cleanText(e.provider || "—", 100) }),
+              el("td", { className: "mono-cell", text: summaryInfo.title }),
+              el("td", { className: "num-cell", text: "—" }),
+              el("td", { className: "reason-cell", text: cleanText(detailText || "—", 400) }),
+              el("td", null, el("span", { className: "count-note", text: "—" }))
+            ));
+            continue;
+          }
           const row = el("tr", null,
             el("th", { scope: "row", text: formatClock(e.ts) }),
             el("td", null,
@@ -5035,7 +5584,8 @@ __AUTH_GATE_CSS__
 
       function clearConnectionError(overallStatus) {
         state.sessionExpired = false;
-        $("conn-error").hidden = true;
+        // A failed sign-out leaves a live session behind: keep its warning visible until the next attempt.
+        if (!state.signOutWarning) $("conn-error").hidden = true;
         const pill = $("gateway-status");
         const safeHost = cleanText(HOST_LABEL, 80);
         if (overallStatus === "needs_auth") {
@@ -5167,9 +5717,10 @@ __AUTH_GATE_CSS__
         if (btn) btn.disabled = true;
         if (btnAll) btnAll.disabled = true;
         const tok = state.sessionToken || readStoredSessionToken();
+        const wasAutoRefresh = state.autoRefresh;
+        state.signOutWarning = null;
         state.autoRefresh = false;
         syncAutoRefreshTimer();
-        clearMintedBanner();
         let serverFailed = false;
         let errDetail = "";
         let revokedCount = null;
@@ -5193,31 +5744,31 @@ __AUTH_GATE_CSS__
             } catch (_jsonErr) {
               data = null;
             }
-            if (!resp.ok) {
+            if (signOutOutcome(resp.status, false) === "keep") {
               serverFailed = true;
-              errDetail = cleanText((data && data.error) ? data.error : ("HTTP " + resp.status), 200);
+              errDetail = cleanText((data && data.error) ? data.error : ("HTTP " + resp.status), 100);
             } else if (logoutAll && data && typeof data.revoked_count === "number") {
               revokedCount = data.revoked_count;
             }
           }
         } catch (netErr) {
           serverFailed = true;
-          errDetail = cleanText(netErr && netErr.message ? netErr.message : "network error", 200);
+          errDetail = cleanText(netErr && netErr.message ? netErr.message : "network error", 100);
         } finally {
           if (btn) btn.disabled = false;
           if (btnAll) btnAll.disabled = false;
           if (serverFailed) {
-            const warnMsg = "Server sign-out failed; local token cleared, retry or restart bouncer"
-              + (errDetail ? (" (" + errDetail + ").") : ".");
-            showAuthGate({
-              expired: false,
-              badgeCls: "warn",
-              badgeLabel: "Sign-out warning",
-              heading: "Local session cleared",
-              errorMessage: warnMsg,
-            });
+            // The server may still honour this token for hours: keep the session so the owner can retry.
+            const warnMsg = "Sign-out failed" + (errDetail ? (" (" + errDetail + ")") : "")
+              + ". This session is still active on the server. Press Sign out to try again; if that keeps failing,"
+              + " run 'bouncer ui' to sign in again and use Sign out everywhere.";
+            state.autoRefresh = wasAutoRefresh;
+            syncAutoRefreshTimer();
+            state.signOutWarning = warnMsg;
+            showConnectionError(warnMsg);
             announce(warnMsg);
           } else if (logoutAll) {
+            clearMintedBanner();
             const copyMsg = "All browser sessions were revoked"
               + (revokedCount !== null ? (" (" + revokedCount + " revoked).") : ".")
               + " Run this command in your terminal to open a new authenticated session:";
@@ -5231,6 +5782,7 @@ __AUTH_GATE_CSS__
             });
             announce("All browser sessions were revoked.");
           } else {
+            clearMintedBanner();
             showAuthGate({
               expired: false,
               badgeCls: "info",
@@ -5245,6 +5797,18 @@ __AUTH_GATE_CSS__
 
       $("btn-logout").addEventListener("click", () => performLogout(false));
       $("btn-logout-all").addEventListener("click", () => performLogout(true));
+
+      // Apply held-back updates as soon as focus or selection leaves the section.
+      let deferredFlushTimer = null;
+      function scheduleDeferredFlush(delayMs) {
+        if (deferredFlushTimer) window.clearTimeout(deferredFlushTimer);
+        deferredFlushTimer = window.setTimeout(() => {
+          deferredFlushTimer = null;
+          flushDeferredRenders();
+        }, delayMs);
+      }
+      document.addEventListener("focusout", () => scheduleDeferredFlush(0));
+      document.addEventListener("selectionchange", () => scheduleDeferredFlush(250));
 
       document.addEventListener("visibilitychange", () => {
         if (!document.hidden && state.autoRefresh && state.signedIn && !state.sessionExpired) {
@@ -5521,10 +6085,52 @@ __AUTH_GATE_CSS__
       $("btn-dialog-close").addEventListener("click", () => dialog.close());
       $("btn-dialog-cancel").addEventListener("click", () => dialog.close());
 
+      function disarmCreateLive() {
+        if (state.armedCreateLiveTimer) {
+          window.clearTimeout(state.armedCreateLiveTimer);
+          state.armedCreateLiveTimer = null;
+        }
+        state.armedCreateLiveKey = null;
+        $("btn-dialog-submit").textContent = "Create Grant";
+      }
+
       dialog.addEventListener("close", () => {
         dialog.returnValue = "";
         resetDialogError();
+        disarmCreateLive();
       });
+
+      // An edit after arming disarms: the button goes back to Create Grant and the next click is a new first click.
+      function disarmCreateLiveOnEdit() {
+        if (state.armedCreateLiveKey === null || state.armedCreateLiveKey === undefined) return;
+        disarmCreateLive();
+        if (formError.textContent === CREATE_LIVE_NOTICE) {
+          formError.textContent = "";
+          formError.hidden = true;
+        }
+      }
+      form.addEventListener("input", disarmCreateLiveOnEdit);
+      form.addEventListener("change", disarmCreateLiveOnEdit);
+
+      // A grant that can run Live needs the same second step as the Live button. Returns true when it may be created now.
+      function gateNewGrantLive(payload, mode, rules) {
+        if (!newGrantNeedsLiveConfirm(mode, rules)) return true;
+        const createKey = JSON.stringify(payload);
+        const createDecision = confirmClickDecision(state.armedCreateLiveKey, createKey, state.armedCreateLiveAt, Date.now(), CONFIRM_GUARD_MS);
+        if (createDecision === "confirm") return true;
+        if (createDecision === "ignore") return false;
+        const submitButton = $("btn-dialog-submit");
+        state.armedCreateLiveKey = createKey;
+        state.armedCreateLiveAt = Date.now();
+        if (state.armedCreateLiveTimer) window.clearTimeout(state.armedCreateLiveTimer);
+        state.armedCreateLiveTimer = window.setTimeout(disarmCreateLive, LIVE_CONFIRM_TTL_MS * 2);
+        formError.textContent = CREATE_LIVE_NOTICE;
+        formError.hidden = false;
+        submitButton.textContent = "Confirm Live grant";
+        submitButton.focus();
+        announce("This grant can run LIVE. Press Confirm Live grant to create it.");
+        return false;
+      }
 
       form.addEventListener("submit", async (e) => {
         e.preventDefault();
@@ -5579,6 +6185,14 @@ __AUTH_GATE_CSS__
           $("grant-policy-rules").focus();
           return;
         }
+        const toolsDraftIssue = draftProblem(toolsRaw);
+        const newDraftIssue = toolsDraftIssue || draftProblem(policyRulesRaw);
+        if (newDraftIssue) {
+          formError.textContent = newDraftIssue;
+          formError.hidden = false;
+          $(toolsDraftIssue ? "grant-tools" : "grant-policy-rules").focus();
+          return;
+        }
 
         const allBox = $("grant-provider-all");
         const checkedProviders = Array.from(
@@ -5615,6 +6229,8 @@ __AUTH_GATE_CSS__
         }
 
         const submitBtn = $("btn-dialog-submit");
+        if (!gateNewGrantLive(payload, mode, parsedRules.rules)) return;
+        disarmCreateLive();
         submitBtn.disabled = true;
         try {
           const created = await apiFetch("/admin/grants", {
@@ -6079,6 +6695,7 @@ def render_dashboard_html(
         .replace("__BRAND_DOOR_SVG__", _BRAND_DOOR_SVG)
         .replace("__HOST_LABEL_HTML__", host_label_html)
         .replace("__HOST_LABEL_JS__", host_label_js)
+        .replace("__GATEWAY_VERSION__", html.escape(__version__, quote=True))
     )
 
 

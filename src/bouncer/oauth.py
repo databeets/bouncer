@@ -29,6 +29,7 @@ import re
 import secrets
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
@@ -49,6 +50,7 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
 
+from . import __version__  # U23: one source for the version
 from .config import (
     is_loopback_url,
     resolve_and_validate_host,
@@ -60,7 +62,7 @@ from .config import (
 _is_loopback_url = is_loopback_url
 
 DEFAULT_KEYCHAIN_SERVICE = "databeets.bouncer"
-DEFAULT_USER_AGENT = "databeets-bouncer/0.1.2"
+DEFAULT_USER_AGENT = f"databeets-bouncer/{__version__}"
 
 
 def default_token_file() -> Path:
@@ -637,6 +639,9 @@ _KEYCHAIN_GC_LOCK = threading.Lock()
 _KEYCHAIN_TRACKED_CHUNKS: dict[tuple[str, str | None, str], set[tuple[str, str]]] = {}
 # Maps (service, keychain_path, safe_account) -> set of currently in-flight version tags.
 _KEYCHAIN_IN_FLIGHT_VERS: dict[tuple[str, str | None, str], set[str]] = {}
+# U8: per-account writer lock (in-process fallback when the store has no lock folder) and its deadline.
+_KEYCHAIN_ACCOUNT_TLOCKS: dict[tuple[str, str | None, str], threading.Lock] = {}
+_KEYCHAIN_LOCK_TIMEOUT_S = 30.0
 _KEYCHAIN_DUMP_ATTR_RE = re.compile(r'^\s*"(acct|svce)"<blob>="([^"]*)"\s*$')
 _KEYCHAIN_DUMP_CLASS_RE = re.compile(r'^\s*class:\s*"([^"]*)"\s*$')
 
@@ -702,6 +707,7 @@ class MacOSKeychainStore:
         security_bin: str = "/usr/bin/security",
         runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
         keychain: str | Path | None = None,
+        lock_dir: str | Path | None = None,
     ) -> None:
         self.service = _validate_keychain_identifier(service, "service")
         self.security_bin = security_bin
@@ -713,6 +719,18 @@ class MacOSKeychainStore:
             self._keychain: str | None = kc_str
         else:
             self._keychain = None
+        # U7/U8/U9: folder for the per-account lock files and recovery files. Production (no injected runner)
+        # uses the default config folder (where recovery files always lived); a custom keychain file uses its
+        # own folder; a test store with an injected runner and no folder gets in-process locking only, so no
+        # test writes to a default folder.
+        if lock_dir is not None and str(lock_dir).strip():
+            self.lock_dir: Path | None = Path(lock_dir).expanduser()
+        elif self._keychain is not None:
+            self.lock_dir = Path(self._keychain).expanduser().parent
+        elif runner is None:
+            self.lock_dir = default_token_file().parent  # ~/.config/databeets (XDG_CONFIG_HOME aware)
+        else:
+            self.lock_dir = None
 
     @staticmethod
     def _chunk_account(safe_account: str, index: int) -> str:
@@ -875,6 +893,92 @@ class MacOSKeychainStore:
     def _gc_key(self, safe_account: str) -> tuple[str, str | None, str]:
         return (self.service, self._keychain, safe_account)
 
+    def _account_file_tag(self, safe_account: str) -> str:
+        ident = f"{self.service}\x00{self._keychain or ''}\x00{safe_account}"
+        return hashlib.sha256(ident.encode("utf-8")).hexdigest()[:24]
+
+    @contextlib.contextmanager
+    def _account_lock(self, safe_account: str) -> Any:
+        """U8: serialise every writer of one Keychain account (server, retry loop, CLI) across processes.
+
+        Held for a whole save or delete, chunk collection included, so no process can collect the chunks
+        of another process's half-written record. Waits at most `_KEYCHAIN_LOCK_TIMEOUT_S`, then fails the
+        save with `OAuthStoreError` (callers keep the record in memory and retry). Without a lock folder
+        (a test store with an injected runner) the lock is in-process only.
+        """
+        if self.lock_dir is not None:
+            lock_file = self.lock_dir / f"bouncer-keychain.{self._account_file_tag(safe_account)}.lock"
+            try:
+                with cross_process_lock(lock_file, timeout_s=_KEYCHAIN_LOCK_TIMEOUT_S):
+                    yield
+            except TimeoutError:
+                raise OAuthStoreError(
+                    f"timed out after {_KEYCHAIN_LOCK_TIMEOUT_S:.0f}s waiting for the Keychain lock "
+                    f"of account {safe_account!r}"
+                ) from None
+            return
+        key = self._gc_key(safe_account)
+        with _KEYCHAIN_GC_LOCK:
+            tlock = _KEYCHAIN_ACCOUNT_TLOCKS.setdefault(key, threading.Lock())
+        if not tlock.acquire(timeout=_KEYCHAIN_LOCK_TIMEOUT_S):
+            raise OAuthStoreError(f"timed out waiting for the Keychain lock of account {safe_account!r}")
+        try:
+            yield
+        finally:
+            tlock.release()
+
+    def _journal_path(self, safe_account: str) -> Path | None:
+        if self.lock_dir is None:
+            return None
+        return self.lock_dir / f"bouncer-keychain.{self._account_file_tag(safe_account)}.inflight"
+
+    def _journal_read(self, safe_account: str) -> dict[str, int]:
+        """U8: chunk versions a writer started and has not finished (survives a crash; no secrets inside)."""
+        path = self._journal_path(safe_account)
+        if path is None:
+            return {}
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        out: dict[str, int] = {}
+        if isinstance(data, dict):
+            for ver, count in data.items():
+                if (
+                    isinstance(ver, str)
+                    and _KEYCHAIN_VER_RE.fullmatch(ver)
+                    and isinstance(count, int)
+                    and 0 < count <= MAX_KEYCHAIN_CHUNKS
+                ):
+                    out[ver] = count
+        return out
+
+    def _journal_write(self, safe_account: str, entries: dict[str, int]) -> None:
+        path = self._journal_path(safe_account)
+        if path is None:
+            return
+        with contextlib.suppress(OSError):
+            if not entries:
+                path.unlink(missing_ok=True)
+                return
+            _ensure_private_parent_dir(path.parent)
+            tmp = path.with_name(f"{path.name}.{secrets.token_hex(4)}.tmp")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            try:
+                os.write(fd, json.dumps(entries, sort_keys=True).encode("utf-8"))
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(tmp, path)
+
+    def _journal_update(self, safe_account: str, *, add: tuple[str, int] | None = None, drop: Iterable[str] = ()) -> None:
+        entries = self._journal_read(safe_account)
+        if add is not None:
+            entries[add[0]] = add[1]
+        for ver in drop:
+            entries.pop(ver, None)
+        self._journal_write(safe_account, entries)
+
     def _record_tracked_chunks(
         self,
         safe_account: str,
@@ -902,15 +1006,17 @@ class MacOSKeychainStore:
         )
 
     def _dump_keychain_chunk_accounts(self, safe_account: str) -> list[str]:
-        """Discover orphaned chunk accounts via `security dump-keychain` (real macOS Keychain only)."""
-        if self._runner is not None:
-            return []
+        """Discover orphaned chunk accounts via `security dump-keychain`.
+
+        U8: also runs with an injected runner, so tests exercise this parser; a runner that does not
+        support the command (or fails) simply yields no extra candidates.
+        """
         argv = [self.security_bin, "dump-keychain"]
         if self._keychain is not None:
             argv.append(self._keychain)
         try:
             proc = self._run_security(argv)
-        except OAuthStoreError:
+        except Exception:  # noqa: BLE001 - a scan failure only skips extra clean-up
             return []
         if proc.returncode != 0 or not proc.stdout:
             return []
@@ -1021,14 +1127,36 @@ class MacOSKeychainStore:
         for ver, acct in tracked:
             _add_candidate(acct, ver)
 
-        if run_real_scan and self._runner is None:
+        if run_real_scan:
             for acct in self._dump_keychain_chunk_accounts(safe_account):
                 _add_candidate(acct, self._extract_chunk_ver(safe_account, acct))
 
+        # U8: chunks of a save that never finished (this or an earlier, crashed process). Safe to collect:
+        # the caller holds the account lock, so no writer is between chunk writes now.
+        journal = self._journal_read(safe_account)
+        journal_live = [v for v in journal if v == active_ver]
+        journal_accounts: dict[str, list[str]] = {}
+        for jver, jcount in journal.items():
+            if jver == active_ver:
+                continue
+            accts = [self._chunk_account_v2(safe_account, jver, i) for i in range(jcount)]
+            journal_accounts[jver] = accts
+            for acct in accts:
+                if acct not in active_accounts and acct not in seen:
+                    seen.add(acct)
+                    candidates.append(acct)
+
         if not candidates:
+            if journal_live:
+                self._journal_update(safe_account, drop=journal_live)
             return
 
         cleared = self._delete_accounts_best_effort(candidates)
+        done_vers = journal_live + [
+            jver for jver, accts in journal_accounts.items() if all(a in cleared for a in accts)
+        ]
+        if done_vers:
+            self._journal_update(safe_account, drop=done_vers)
         if cleared:
             with _KEYCHAIN_GC_LOCK:
                 bucket = _KEYCHAIN_TRACKED_CHUNKS.get(key)
@@ -1076,7 +1204,7 @@ class MacOSKeychainStore:
             )
             with _KEYCHAIN_GC_LOCK:
                 has_tracked = bool(_KEYCHAIN_TRACKED_CHUNKS.get(key))
-            if old_manifest is not None or has_tracked:
+            if old_manifest is not None or has_tracked or self._journal_read(safe_account):
                 ok, current_manifest = self._read_current_manifest_strict(safe_account)
                 self._gc_stale_chunks(
                     safe_account,
@@ -1107,6 +1235,8 @@ class MacOSKeychainStore:
             in_flight_set.add(ver)
 
         digest = hashlib.sha256(raw_bytes).hexdigest()
+        # U8: crash breadcrumb that a later save in any process collects (the in-memory one dies with us).
+        self._journal_update(safe_account, add=(ver, new_chunk_count))
         written_chunk_accounts: list[str] = []
         manifest_written_attempted = False
         in_flight_cleared = False
@@ -1165,6 +1295,8 @@ class MacOSKeychainStore:
                         manifest_landed = True
                 if should_delete_new:
                     cleared = self._delete_accounts_best_effort(written_chunk_accounts)
+                    if all(a in cleared for a in written_chunk_accounts):
+                        self._journal_update(safe_account, drop=(ver,))
                     if cleared:
                         with _KEYCHAIN_GC_LOCK:
                             bucket = _KEYCHAIN_TRACKED_CHUNKS.get(key)
@@ -1270,25 +1402,27 @@ class MacOSKeychainStore:
         ).encode("utf-8")
         b64_payload = base64.urlsafe_b64encode(json_bytes).decode("ascii")
         redactions = (record.access_token, record.refresh_token, record.client_secret)
-        self._write_b64_payload(
-            safe_account,
-            json_bytes,
-            b64_payload,
-            single_prefix="b64:",
-            secrets_to_redact=redactions,
-        )
+        with self._account_lock(safe_account):
+            self._write_b64_payload(
+                safe_account,
+                json_bytes,
+                b64_payload,
+                single_prefix="b64:",
+                secrets_to_redact=redactions,
+            )
 
     def delete(self, account: str) -> bool:
         safe_account = _validate_keychain_identifier(account, "account")
-        old_manifest = self._peek_existing_manifest(safe_account)
-        self._gc_stale_chunks(
-            safe_account,
-            active_manifest=None,
-            old_manifest=old_manifest,
-            active_ver_fallback=None,
-            run_real_scan=True,
-        )
-        return self._delete_item_raw(safe_account)
+        with self._account_lock(safe_account):
+            old_manifest = self._peek_existing_manifest(safe_account)
+            self._gc_stale_chunks(
+                safe_account,
+                active_manifest=None,
+                old_manifest=old_manifest,
+                active_ver_fallback=None,
+                run_real_scan=True,
+            )
+            return self._delete_item_raw(safe_account)
 
     def save_raw_secret(self, account: str, secret_str: str) -> None:
         safe_account = _validate_keychain_identifier(account, "account")
@@ -1296,13 +1430,14 @@ class MacOSKeychainStore:
             raise OAuthStoreError("raw secret must be a non-empty string")
         raw_bytes = secret_str.encode("utf-8")
         b64_payload = base64.urlsafe_b64encode(raw_bytes).decode("ascii")
-        self._write_b64_payload(
-            safe_account,
-            raw_bytes,
-            b64_payload,
-            single_prefix="b64:",
-            secrets_to_redact=(secret_str,),
-        )
+        with self._account_lock(safe_account):
+            self._write_b64_payload(
+                safe_account,
+                raw_bytes,
+                b64_payload,
+                single_prefix="b64:",
+                secrets_to_redact=(secret_str,),
+            )
 
     def load_raw_secret(self, account: str) -> str | None:
         safe_account = _validate_keychain_identifier(account, "account")
@@ -1348,8 +1483,531 @@ def _ensure_private_parent_dir(parent: Path) -> None:
             os.chmod(created_dir, 0o700)
 
 
+# U7: a refresh lock is held for at most one token-endpoint deadline (30 s: serve's --upstream-timeout and the
+# CLI's --http-timeout defaults) plus a store save, so a waiter must wait longer than that before giving up.
+REFRESH_LOCK_TIMEOUT_S = 60.0
+_LOCK_ACCOUNT_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
+
+
+def token_store_lock_dir(store: Any) -> Path | None:
+    """U7/U8/U9: the folder for the store's lock and recovery files, derived from the store alone.
+
+    File store: the token file's folder. Keychain store: its `lock_dir` (the config folder in production).
+    `None` when the store has no cross-process identity (in-memory, or a test store without a lock folder).
+    """
+    if store is None:
+        return None
+    store_path = getattr(store, "path", None)
+    if store_path is not None and str(store_path).strip():
+        return Path(store_path).expanduser().parent
+    lock_dir = getattr(store, "lock_dir", None)
+    if lock_dir is not None and str(lock_dir).strip():
+        return Path(lock_dir).expanduser()
+    return None
+
+
+def _lock_account_tag(account: str) -> str:
+    acct = str(account or "")
+    if _LOCK_ACCOUNT_RE.fullmatch(acct) and ".." not in acct:
+        return acct
+    return "h-" + hashlib.sha256(acct.encode("utf-8")).hexdigest()[:24]
+
+
+def refresh_lock_path_for(
+    store: Any,
+    account: str,
+    *,
+    fallback_dir: Path | str | None = None,
+) -> Path | None:
+    """U7: the one cross-process refresh lock file for `account`, shared by the server and the CLI.
+
+    One file per account, so a slow token endpoint for one provider never blocks another provider's
+    refresh. The folder comes from the store first (`token_store_lock_dir`), so the server and the CLI
+    pick the same file whatever `--config`, `--no-config` or socket path either was started with.
+    """
+    base = token_store_lock_dir(store)
+    if base is None and fallback_dir is not None and str(fallback_dir).strip():
+        base = Path(fallback_dir).expanduser()
+    if base is None:
+        return None
+    return base / f"bouncer-refresh.{_lock_account_tag(account)}.lock"
+
+
+def recovery_dir_for(store: Any, account: str, *, fallback_dir: Path | str | None = None) -> Path | None:
+    """U9: the `recovery/` folder for `account`, next to its refresh lock (same for server and CLI)."""
+    lock = refresh_lock_path_for(store, account, fallback_dir=fallback_dir)
+    return lock.parent / "recovery" if lock is not None else None
+
+
+_RECOVERY_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+# V2: a recovery file holds one token record (a few KiB); anything bigger is not one of ours.
+_RECOVERY_MAX_BYTES = 256 * 1024
+_RECOVERY_WARNED: set[tuple[str, str]] = set()
+_RECOVERY_WARNED_LOCK = threading.Lock()
+_RECOVERY_DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+_RECOVERY_DIR_FD_OK = (
+    os.open in os.supports_dir_fd
+    and os.unlink in os.supports_dir_fd
+    and os.rename in os.supports_dir_fd
+    and os.listdir in os.supports_fd
+)
+
+
+def _recovery_safe_name(account: str) -> str:
+    return _RECOVERY_NAME_RE.sub("_", account).strip("._-") or "provider"
+
+
+def _recovery_file_name_re(account: str) -> re.Pattern[str]:
+    """V2: `<safe account>-<seconds>-<tag>.json` (what `write_recovery_file` writes) and its `.bad` quarantine name.
+
+    The tag has no `-`, so the files of account `a` never match those of account `a-1` or `a-b`.
+    """
+    return re.compile(re.escape(_recovery_safe_name(account)) + r"-[0-9]+-[A-Za-z0-9]+\.json(\.bad)?")
+
+
+# A recovery file is written under `.<final name>.tmp` and renamed into place, so no scan ever sees it half
+# written. The leading dot keeps temporary names out of `_recovery_file_name_re` (safe names never start with
+# a dot): they are never imported. A full discard removes them, and a scan removes one left by a crash.
+_RECOVERY_TEMP_MAX_AGE_S = 600.0
+
+
+def _recovery_temp_name_re(account: str) -> re.Pattern[str]:
+    return re.compile(r"\." + re.escape(_recovery_safe_name(account)) + r"-[0-9]+-[A-Za-z0-9]+\.json\.tmp")
+
+
+def _recovery_warn(warn: Callable[[str], None] | None, message: str) -> None:
+    if warn is not None:
+        with contextlib.suppress(Exception):
+            warn(message)
+        return
+    with contextlib.suppress(OSError, ValueError):
+        sys.stderr.write(f"[bouncer] warning: {message}\n")
+        sys.stderr.flush()
+
+
+def _recovery_warn_once(warn: Callable[[str], None] | None, kind: str, path: Path, message: str) -> None:
+    """V2: one warning per process for each refused recovery file or folder (names the path, never the content)."""
+    key = (kind, str(path))
+    with _RECOVERY_WARNED_LOCK:
+        if key in _RECOVERY_WARNED:
+            return
+        _RECOVERY_WARNED.add(key)
+    _recovery_warn(warn, message)
+
+
 @contextlib.contextmanager
-def cross_process_lock(lock_path: Path | str, *, timeout_s: float = 15.0) -> Any:
+def _open_recovery_dir(recovery_dir: Path | str | None, warn: Callable[[str], None] | None) -> Any:
+    """V2: an open descriptor of the recovery folder when it is a real folder owned by this user, else None.
+
+    A folder of ours that group or others can reach is tightened to 0700 (with a warning); a symlink, a
+    non-folder or a folder of another user is not used at all (warning, nothing imported).
+    """
+    if recovery_dir is None:
+        yield None
+        return
+    rdir = Path(recovery_dir).expanduser()
+    try:
+        dfd = os.open(rdir, _RECOVERY_DIR_FLAGS)
+    except FileNotFoundError:
+        yield None
+        return
+    except OSError as exc:
+        _recovery_warn_once(
+            warn, "dir", rdir,
+            f"ignoring recovery folder {rdir}: not a real folder ({exc.strerror or type(exc).__name__})",
+        )
+        yield None
+        return
+    try:
+        st = os.fstat(dfd)
+        if not stat.S_ISDIR(st.st_mode):
+            _recovery_warn_once(warn, "dir", rdir, f"ignoring recovery folder {rdir}: not a folder")
+            yield None
+            return
+        if st.st_uid != os.getuid():
+            _recovery_warn_once(
+                warn, "dir", rdir, f"ignoring recovery folder {rdir}: owned by another user (uid {st.st_uid})"
+            )
+            yield None
+            return
+        if st.st_mode & 0o077:
+            try:
+                os.fchmod(dfd, 0o700)
+            except OSError as exc:
+                _recovery_warn_once(
+                    warn, "dir", rdir,
+                    f"ignoring recovery folder {rdir}: group/other access and it could not be set to 0700 "
+                    f"({exc.strerror or type(exc).__name__})",
+                )
+                yield None
+                return
+            _recovery_warn(
+                warn, f"recovery folder {rdir} was open to group or others (mode {stat.S_IMODE(st.st_mode):o}); set it to 0700"
+            )
+        yield dfd, rdir
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(dfd)
+
+
+def _recovery_dir_op(dfd: int, rdir: Path) -> dict[str, Any]:
+    return {"dir_fd": dfd} if _RECOVERY_DIR_FD_OK else {}
+
+
+def _recovery_entry_path(dfd: int, rdir: Path, name: str) -> str:
+    return name if _RECOVERY_DIR_FD_OK else str(rdir / name)
+
+
+def _scan_recovery_dir(
+    dfd: int,
+    rdir: Path,
+    account: str,
+    warn: Callable[[str], None] | None,
+    others: list[str] | None = None,
+) -> tuple[list[tuple[OAuthTokenRecord, float, str]], list[str]]:
+    """V2: `(records, bad names)` of `account` in an opened recovery folder; quarantines unreadable records.
+
+    Each file is opened `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` and checked on its descriptor: a regular file of
+    this user, no group/other bits, one link, at most `_RECOVERY_MAX_BYTES`. A file that fails is left alone
+    (warned about once). One that passes but is not a JSON recovery record is renamed `<name>.bad` (0600),
+    never read again, and removed with the others when the credential is deleted.
+    """
+    name_re = _recovery_file_name_re(account)
+    temp_re = _recovery_temp_name_re(account)
+    try:
+        names = sorted(os.listdir(dfd if _RECOVERY_DIR_FD_OK else rdir))
+    except OSError:
+        return [], []
+    found: list[tuple[OAuthTokenRecord, float, str]] = []
+    bad: list[str] = []
+    for name in names:
+        if temp_re.fullmatch(name):
+            # A write in progress takes milliseconds; an old temporary file was left by a crash.
+            with contextlib.suppress(OSError):
+                tst = os.lstat(_recovery_entry_path(dfd, rdir, name), **_recovery_dir_op(dfd, rdir))
+                if time.time() - tst.st_mtime > _RECOVERY_TEMP_MAX_AGE_S:
+                    os.unlink(_recovery_entry_path(dfd, rdir, name), **_recovery_dir_op(dfd, rdir))
+            continue
+        m = name_re.fullmatch(name)
+        if m is None:
+            continue
+        if m.group(1):
+            bad.append(name)
+            continue
+        path = rdir / name
+        try:
+            fd = os.open(
+                _recovery_entry_path(dfd, rdir, name),
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+                **_recovery_dir_op(dfd, rdir),
+            )
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            reason = "a symbolic link" if exc.errno == errno.ELOOP else (exc.strerror or type(exc).__name__)
+            _recovery_warn_once(warn, "file", path, f"ignoring recovery file {path}: {reason}")
+            continue
+        try:
+            st = os.fstat(fd)
+            problem = None
+            if not stat.S_ISREG(st.st_mode):
+                problem = "not a regular file"
+            elif st.st_uid != os.getuid():
+                problem = f"owned by another user (uid {st.st_uid})"
+            elif st.st_mode & 0o077:
+                problem = f"open to group or others (mode {stat.S_IMODE(st.st_mode):o})"
+            elif st.st_nlink != 1:
+                problem = f"has {st.st_nlink} hard links"
+            elif st.st_size > _RECOVERY_MAX_BYTES:
+                problem = f"larger than {_RECOVERY_MAX_BYTES} bytes"
+            raw = b""
+            if problem is None:
+                chunks: list[bytes] = []
+                total = 0
+                while total <= _RECOVERY_MAX_BYTES:
+                    chunk = os.read(fd, 65536)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    total += len(chunk)
+                raw = b"".join(chunks)
+                if total > _RECOVERY_MAX_BYTES:
+                    problem = f"larger than {_RECOVERY_MAX_BYTES} bytes"
+            if problem is not None:
+                _recovery_warn_once(warn, "file", path, f"ignoring recovery file {path}: {problem}")
+                continue
+            rec: OAuthTokenRecord | None = None
+            saved_at = 0.0
+            other_account = False
+            try:
+                data = json.loads(raw.decode("utf-8"))
+                if isinstance(data, dict) and isinstance(data.get("account"), str) and data["account"] != account:
+                    other_account = True  # another account whose name maps to the same file prefix
+                elif isinstance(data, dict) and data.get("account") == account and isinstance(data.get("record"), dict):
+                    rec = OAuthTokenRecord.from_dict(data["record"])
+                    saved_at = float(data.get("saved_at") or 0.0)
+                    if not math.isfinite(saved_at):
+                        rec = None
+            except Exception:  # noqa: BLE001 - anything that is not a valid record is quarantined
+                rec = None
+            if other_account:
+                if others is not None:
+                    others.append(name)
+                continue
+            if rec is None:
+                try:
+                    with contextlib.suppress(OSError):
+                        os.fchmod(fd, 0o600)
+                    os.rename(
+                        _recovery_entry_path(dfd, rdir, name),
+                        _recovery_entry_path(dfd, rdir, name + ".bad"),
+                        **({"src_dir_fd": dfd, "dst_dir_fd": dfd} if _RECOVERY_DIR_FD_OK else {}),
+                    )
+                    bad.append(name + ".bad")
+                    _recovery_warn(warn, f"recovery file {path} is not a valid token record; renamed it to {name}.bad")
+                except OSError as exc:
+                    _recovery_warn_once(
+                        warn, "file", path,
+                        f"recovery file {path} is not a valid token record and could not be renamed "
+                        f"({exc.strerror or type(exc).__name__})",
+                    )
+                continue
+            found.append((rec, saved_at, name))
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+    found.sort(key=lambda t: (t[0].generation, t[1]), reverse=True)
+    return found, bad
+
+
+def _unlink_recovery_names(dfd: int, rdir: Path, names: Iterable[str]) -> int:
+    removed = 0
+    for name in names:
+        with contextlib.suppress(OSError):
+            os.unlink(_recovery_entry_path(dfd, rdir, name), **_recovery_dir_op(dfd, rdir))
+            removed += 1
+    return removed
+
+
+def write_recovery_file(account: str, record: OAuthTokenRecord, *, recovery_dir: Path | str) -> Path:
+    """Write a `0o600` recovery JSON file (full record) in a `0o700` folder (T13/U9; decision G5).
+
+    V2: the folder is opened `O_NOFOLLOW` and must be ours; the file is created `O_EXCL | O_NOFOLLOW` in it.
+    """
+    rdir = Path(recovery_dir).expanduser()
+    if rdir.is_symlink():
+        raise OAuthStoreError(f"Refusing symlink recovery directory {rdir}")
+    _ensure_private_parent_dir(rdir.parent)
+    with contextlib.suppress(FileExistsError):
+        os.mkdir(rdir, 0o700)
+    try:
+        dfd = os.open(rdir, _RECOVERY_DIR_FLAGS)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise OAuthStoreError(f"Refusing symlink recovery directory {rdir}") from None
+        raise OAuthStoreError(f"Recovery path is not a directory: {rdir}") from None
+    try:
+        dst = os.fstat(dfd)
+        if not stat.S_ISDIR(dst.st_mode):
+            raise OAuthStoreError(f"Recovery path is not a directory: {rdir}")
+        if dst.st_uid != os.getuid():
+            raise OAuthStoreError(f"Refusing recovery directory owned by another user: {rdir}")
+        os.fchmod(dfd, 0o700)
+        name = f"{_recovery_safe_name(account)}-{int(time.time())}-{secrets.token_hex(4)}.json"
+        tmp_name = f".{name}.tmp"
+        payload = (
+            json.dumps(
+                {"account": account, "saved_at": time.time(), "record": record.to_dict()},
+                indent=2,
+                sort_keys=True,
+                ensure_ascii=True,
+            )
+            + "\n"
+        ).encode("utf-8")
+        fd = os.open(
+            _recovery_entry_path(dfd, rdir, tmp_name),
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+            **_recovery_dir_op(dfd, rdir),
+        )
+        try:
+            try:
+                with contextlib.suppress(OSError):
+                    os.fchmod(fd, 0o600)
+                view = memoryview(payload)
+                written = 0
+                while written < len(payload):
+                    n = os.write(fd, view[written:])
+                    if n <= 0:
+                        raise OSError("short write to recovery file")
+                    written += n
+                os.fsync(fd)
+            finally:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+            # Only a complete file ever carries a recovery name (a scan never sees it half written).
+            os.rename(
+                _recovery_entry_path(dfd, rdir, tmp_name),
+                _recovery_entry_path(dfd, rdir, name),
+                **({"src_dir_fd": dfd, "dst_dir_fd": dfd} if _RECOVERY_DIR_FD_OK else {}),
+            )
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(_recovery_entry_path(dfd, rdir, tmp_name), **_recovery_dir_op(dfd, rdir))
+            raise
+        with contextlib.suppress(OSError):
+            os.fsync(dfd)
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(dfd)
+    return rdir / name
+
+
+def _recovery_files_for(
+    recovery_dir: Path | str | None, account: str, *, warn: Callable[[str], None] | None = None
+) -> list[tuple[OAuthTokenRecord, float, Path]]:
+    """Every recovery record of `account` that passes the V2 checks, newest first."""
+    with _open_recovery_dir(recovery_dir, warn) as opened:
+        if opened is None:
+            return []
+        dfd, rdir = opened
+        found, _bad = _scan_recovery_dir(dfd, rdir, account, warn)
+    return [(rec, saved_at, rdir / name) for rec, saved_at, name in found]
+
+
+def has_recovery_file(recovery_dir: Path | str | None, account: str) -> bool:
+    return bool(_recovery_files_for(recovery_dir, account))
+
+
+def discard_recovery_files(
+    recovery_dir: Path | str | None,
+    account: str,
+    *,
+    up_to_generation: int | None = None,
+    warn: Callable[[str], None] | None = None,
+) -> int:
+    """Delete recovery files for `account` (only those at or below `up_to_generation`, when given).
+
+    V2: without `up_to_generation` (the credential is being deleted) the quarantined `.bad` files go too.
+    """
+    with _open_recovery_dir(recovery_dir, warn) as opened:
+        if opened is None:
+            return 0
+        dfd, rdir = opened
+        others: list[str] = []
+        found, bad = _scan_recovery_dir(dfd, rdir, account, warn, others)
+        if up_to_generation is not None:
+            names = [n for rec, _s, n in found if rec.generation <= up_to_generation]
+            return _unlink_recovery_names(dfd, rdir, names)
+        # The credential is being deleted: every file of the account goes, also those the scan refused
+        # (open to group or others, extra links, too large), quarantined and temporary ones, without
+        # reading them (unlink never follows a symlink). Only a readable record of another account whose
+        # name maps to the same prefix is kept.
+        name_re, temp_re = _recovery_file_name_re(account), _recovery_temp_name_re(account)
+        try:
+            listed = os.listdir(dfd if _RECOVERY_DIR_FD_OK else rdir)
+        except OSError:
+            listed = [n for _r, _s, n in found] + bad
+        keep = set(others)
+        names = [n for n in listed if n not in keep and (name_re.fullmatch(n) or temp_re.fullmatch(n))]
+        return _unlink_recovery_names(dfd, rdir, names)
+
+
+def _record_supersedes(newer: OAuthTokenRecord, older: OAuthTokenRecord) -> bool:
+    """True if `newer` should replace `older` in the store (generation first, then `updated_at`)."""
+    if newer.generation != older.generation:
+        return newer.generation > older.generation
+    if newer.access_token == older.access_token and newer.refresh_token == older.refresh_token:
+        return False
+    return (newer.updated_at or 0.0) > (older.updated_at or 0.0)
+
+
+def import_recovery_file(
+    store: OAuthTokenStore,
+    account: str,
+    *,
+    recovery_dir: Path | str | None,
+    matches: Callable[[OAuthTokenRecord], bool] | None = None,
+    warn: Callable[[str], None] | None = None,
+) -> tuple[str, OAuthTokenRecord | None, str | None]:
+    """U9 (G5): move the newest recovery record for `account` into `store`, then delete the files.
+
+    The caller holds the account's refresh lock. Returns `(status, record, error)`, status one of
+    `none` (no file), `imported` (saved, files deleted), `stale` (the store already holds something at
+    least as new; files deleted) or `failed` (could not be saved; files kept, `record` is the newest one).
+    V2: `matches` is the provider's address-binding check (the one a stored record gets before use); a
+    record it refuses is deleted with a warning and never imported. Only files up to the generation that was
+    imported (or found stale) are deleted, so a newer file written meanwhile survives.
+    """
+    with _open_recovery_dir(recovery_dir, warn) as opened:
+        if opened is None:
+            return "none", None, None
+        dfd, rdir = opened
+        files, _bad = _scan_recovery_dir(dfd, rdir, account, warn)
+        if matches is not None:
+            kept: list[tuple[OAuthTokenRecord, float, str]] = []
+            for rec, saved_at, name in files:
+                ok = False
+                with contextlib.suppress(Exception):
+                    ok = bool(matches(rec))
+                if ok:
+                    kept.append((rec, saved_at, name))
+                    continue
+                _unlink_recovery_names(dfd, rdir, [name])
+                _recovery_warn(
+                    warn, f"deleted recovery file {rdir / name}: its token is bound to another address than the provider"
+                )
+            files = kept
+        if not files:
+            return "none", None, None
+        newest = files[0][0]
+        up_to = newest.generation
+        secrets_to_redact = (newest.access_token, newest.refresh_token, newest.client_secret)
+        try:
+            stored = store.load(account)
+        except Exception as exc:  # noqa: BLE001 - reported to the caller, files kept
+            err = sanitize_secret_text(str(exc) or type(exc).__name__, secrets_to_redact=secrets_to_redact, scrub_b64_slices=True)
+            return "failed", newest, err
+        if stored is not None and not _record_supersedes(newest, stored):
+            _unlink_recovery_names(dfd, rdir, [n for rec, _s, n in files if rec.generation <= up_to])
+            return "stale", None, None
+        try:
+            store.save(account, newest)
+        except Exception as exc:  # noqa: BLE001 - reported to the caller, files kept
+            err = sanitize_secret_text(str(exc) or type(exc).__name__, secrets_to_redact=secrets_to_redact, scrub_b64_slices=True)
+            return "failed", newest, err
+        # V2: only the files this import covers; one written meanwhile with a higher generation stays.
+        found_now, _ = _scan_recovery_dir(dfd, rdir, account, warn)
+        _unlink_recovery_names(dfd, rdir, [n for rec, _s, n in found_now if rec.generation <= up_to])
+    return "imported", newest, None
+
+
+def new_login_generation(
+    store: OAuthTokenStore | None,
+    account: str,
+    *,
+    recovery_dir: Path | str | None,
+    min_generation: int = 0,
+    warn: Callable[[str], None] | None = None,
+) -> int:
+    """V2: the generation of a new login: 1 + the highest one in the stored record and in any recovery file.
+
+    Called under the account lock, then the login is saved and `discard_recovery_files(..., up_to_generation=)`
+    runs, so no older recovery file can ever win the generation comparison against the new login.
+    """
+    gen = max(0, int(min_generation))
+    if store is not None:
+        with contextlib.suppress(Exception):
+            prior = store.load(account)
+            if prior is not None:
+                gen = max(gen, prior.generation + 1)
+    for rec, _saved_at, _path in _recovery_files_for(recovery_dir, account, warn=warn):
+        gen = max(gen, rec.generation + 1)
+    return gen
+
+
+@contextlib.contextmanager
+def cross_process_lock(lock_path: Path | str, *, timeout_s: float = REFRESH_LOCK_TIMEOUT_S) -> Any:
     """Acquire a bounded-deadline thread + cross-process flock on a `0o600` lock file (T13).
 
     Creates missing parent directories with `0o700` without modifying permissions on
@@ -2165,7 +2823,7 @@ def _probe_mcp_www_authenticate(
             "params": {
                 "protocolVersion": "2025-03-26",
                 "capabilities": {},
-                "clientInfo": {"name": "databeets-bouncer", "version": "0.1.2"},
+                "clientInfo": {"name": "databeets-bouncer", "version": __version__},
             },
         }
     ).encode("utf-8")
@@ -2402,6 +3060,83 @@ def _parse_server_metadata(
     )
 
 
+def _credential_url_key(url: Any) -> tuple[str, str, int, str, str, str, bool] | None:
+    """P1: `(scheme, host, port, path, query, fragment, has_userinfo)` of an http(s) URL, normalised the way
+    credential bindings compare: lower-case scheme and host, default port filled in, trailing slashes dropped.
+    None for anything else (no host, bad port, whitespace or control characters)."""
+    if not isinstance(url, str):
+        return None
+    raw = url.strip()
+    if not raw or any(ord(ch) < 0x21 or ord(ch) == 0x7F for ch in raw):
+        return None
+    try:
+        parts = urlsplit(raw)
+        port = parts.port
+    except ValueError:
+        return None
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    if scheme not in ("http", "https") or not host:
+        return None
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    has_userinfo = "@" in parts.netloc
+    return scheme, host, port, (parts.path or "").rstrip("/"), parts.query, parts.fragment, has_userinfo
+
+
+def resource_covers_mcp_url(resource: Any, mcp_url: Any) -> bool:
+    """P1/U1: True if a token issued for the RFC 8707 `resource` may be sent to `mcp_url`.
+
+    The use-time rule for a stored record (`discover_oauth` accepts a narrower set, RFC 9728 §3.3, and
+    every value it accepts also passes this): same scheme, host and port, and the resource path equals the
+    URL path or is a whole-segment prefix of it (`/mcp` covers `/mcp` and `/mcp/x`, not `/mcp2`; the
+    origin covers every path). Refused: userinfo in either, a fragment in the resource, and a resource
+    with a query unless it names exactly the same path and query; for a prefix match also dot segments
+    and look-alikes (`%2e`, `..;`), encoded slashes or backslashes (`%2f`, `%5c`, a backslash) and `%25`
+    in either path.
+    """
+    r = _credential_url_key(resource)
+    u = _credential_url_key(mcp_url)
+    if r is None or u is None or r[6] or u[6] or r[5]:  # a fragment of the URL itself is never sent
+        return False
+    if r[:3] != u[:3]:
+        return False
+    if r[4]:
+        return r[3] == u[3] and r[4] == u[4]
+    if r[3] == u[3]:
+        return True
+    for seg in (r[3] + "/" + u[3]).split("/"):
+        low = seg.lower()
+        if seg.split(";", 1)[0] in (".", "..") or any(t in low for t in ("%2e", "%2f", "%5c", "%25", "\\")):
+            return False
+    return u[3].startswith(r[3] + "/")
+
+
+def record_bound_to_mcp_url(record: OAuthTokenRecord, mcp_url: Any) -> bool:
+    """P1/U1: the rule for whether a stored http credential belongs to the provider at `mcp_url`.
+
+    The record's own `mcp_url` must equal `mcp_url` (scheme, host, port and path, as before), and its
+    `resource`, if any, must cover it (`resource_covers_mcp_url`). A record with neither field matches
+    nothing. An older record with a `resource` but no `mcp_url` matches only when that resource equals
+    `mcp_url` exactly: without the record's own address there is no proof which URL it was obtained for,
+    so widening it to every path under the resource would let it follow a reused name (U1).
+    """
+    u = _credential_url_key(mcp_url)
+    if u is None or u[6]:
+        return False
+    rec_mcp = (record.mcp_url or "").strip()
+    rec_res = (record.resource or "").strip()
+    if rec_mcp:
+        m = _credential_url_key(rec_mcp)
+        if m is None or m[6] or m[:4] != u[:4]:
+            return False
+        return not rec_res or resource_covers_mcp_url(rec_res, mcp_url)
+    if rec_res:
+        r = _credential_url_key(rec_res)
+        return r is not None and not r[6] and not r[5] and r[:4] == u[:4]
+    return False
+
+
 def discover_oauth(
     mcp_url: str,
     *,
@@ -2417,7 +3152,6 @@ def discover_oauth(
     mcp_is_loopback = _is_loopback_url(normalized_mcp_url)
     cleaned_explicit = _opt_str(explicit_resource)
     root_prm_url = f"{mcp_origin}/.well-known/oauth-protected-resource"
-    normalized_origin_url = normalize_mcp_url(mcp_origin)
 
     www_headers, attempted_urls = _probe_mcp_www_authenticate(
         normalized_mcp_url,
@@ -2455,9 +3189,11 @@ def discover_oauth(
             continue
         parsed_prm = _parse_protected_resource_metadata(doc, allow_loopback=mcp_is_loopback)
         if parsed_prm is not None:
-            # C8 + R20: RFC 9728 §3.3 requires PRM `resource` to match the resource identifier
-            # corresponding to the PRM URL fetched (path-specific PRM expects full canonical
-            # MCP URL; root PRM accepts either full canonical MCP URL or origin).
+            # C8 + R20 (RFC 9728 §3.3): a PRM document named by the WWW-Authenticate header or fetched from
+            # the path-specific location must name exactly the MCP URL; only the root document may name the
+            # origin; a `resource` the owner configured is accepted when it covers the URL. P1: the resource
+            # this returns must also pass the use-time rule (checked once, below), so a record written here
+            # is never refused at the next start.
             if parsed_prm.resource is not None:
                 try:
                     prm_resource_norm = normalize_mcp_url(parsed_prm.resource)
@@ -2465,11 +3201,10 @@ def discover_oauth(
                     raise OAuthDiscoveryError(
                         f"protected resource metadata contains invalid 'resource' URL: {parsed_prm.resource!r}"
                     ) from None
-                is_root_prm = candidate.rstrip("/") == root_prm_url
                 expected_resources = {normalized_mcp_url}
-                if is_root_prm:
-                    expected_resources.add(normalized_origin_url)
-                if cleaned_explicit is not None:
+                if candidate.rstrip("/") == root_prm_url:
+                    expected_resources.add(normalize_mcp_url(mcp_origin))
+                if cleaned_explicit is not None:  # it must cover the URL too: checked below for the result
                     with contextlib.suppress(OAuthDiscoveryError):
                         expected_resources.add(normalize_mcp_url(cleaned_explicit))
                 if prm_resource_norm not in expected_resources:
@@ -2533,6 +3268,14 @@ def discover_oauth(
         resolved_resource = protected_resource.resource
     else:
         resolved_resource = normalized_mcp_url
+    # P1 (no drift): whatever is returned and stored must pass the use-time rule, or the record Bouncer
+    # writes is refused at the next start. Refuses a configured `resource` that does not cover the URL and
+    # metadata whose `resource` only normalises to the URL (e.g. with a fragment).
+    if not resource_covers_mcp_url(resolved_resource, normalized_mcp_url):
+        raise OAuthDiscoveryError(
+            "the resource (configured, or named by protected resource metadata) does not cover the MCP URL: "
+            "it must be on the same origin (scheme, host and port) and be the URL or a parent path of it"
+        )
 
     return OAuthDiscoveryResult(
         mcp_url=normalized_mcp_url,
@@ -3001,6 +3744,39 @@ def _request_token_grant(
     return parsed
 
 
+# U20 (C11): the `scope` of an upstream `403 insufficient_scope` challenge is hostile text. Only RFC 6749
+# scope tokens are kept (printable ASCII without space, `"` or `\`), at most 32 of them and 512 characters.
+_SCOPE_TOKEN_RE = re.compile(r"[\x21\x23-\x5B\x5D-\x7E]{1,128}")
+MAX_STEP_UP_SCOPE_LEN = 512
+
+
+def normalize_challenge_scope(raw: Any) -> str | None:
+    """Return the validated, de-duplicated scope string of a challenge, or None if it is absent or invalid."""
+    if not isinstance(raw, str) or len(raw) > 4 * MAX_STEP_UP_SCOPE_LEN:
+        return None
+    tokens: list[str] = []
+    for tok in raw.split(" "):
+        if not tok:
+            continue
+        if _SCOPE_TOKEN_RE.fullmatch(tok) is None:
+            return None
+        if tok not in tokens:
+            tokens.append(tok)
+    out = " ".join(tokens)
+    if not tokens or len(tokens) > 32 or len(out) > MAX_STEP_UP_SCOPE_LEN:
+        return None
+    return out
+
+
+def merge_scopes(base: str | None, extra: str | None) -> str:
+    """Union of two space-separated scope strings, keeping the order of `base` first."""
+    tokens: list[str] = []
+    for tok in f"{base or ''} {extra or ''}".split():
+        if tok not in tokens:
+            tokens.append(tok)
+    return " ".join(tokens)
+
+
 def build_authorization_url(
     discovery: OAuthDiscoveryResult,
     *,
@@ -3009,6 +3785,7 @@ def build_authorization_url(
     code_challenge: str,
     state: str,
     scope: str | None = None,
+    extra_scope: str | None = None,
 ) -> tuple[str, str]:
     """Construct the OAuth 2.1 + PKCE authorization URL and resolved scope string."""
     if scope is not None and scope.strip():
@@ -3019,6 +3796,9 @@ def build_authorization_url(
         scope_str = " ".join(discovery.protected_resource.scopes_supported)
     else:
         scope_str = ""
+    if extra_scope:
+        # U20 (C11): step-up sign-in asks for the usual scope plus the scope an upstream said was missing.
+        scope_str = merge_scopes(scope_str, normalize_challenge_scope(extra_scope))
 
     auth_params: dict[str, str] = {
         "response_type": "code",
@@ -3116,6 +3896,21 @@ def exchange_code(
     )
 
 
+def _reusable_registered_client(
+    record: OAuthTokenRecord | None, server: OAuthServerMetadata
+) -> tuple[str, str | None, str] | None:
+    """U20 (C10): `(client_id, client_secret, auth_method)` of the client a stored record was issued to,
+    if it was registered at this same authorization server (same issuer and token endpoint)."""
+    if record is None or not record.client_id or not record.issuer or not record.token_endpoint:
+        return None
+    if record.issuer != server.issuer or record.token_endpoint != server.token_endpoint:
+        return None
+    auth_method = record.token_endpoint_auth_method or (
+        "client_secret_post" if record.client_secret is not None else "none"
+    )
+    return record.client_id, record.client_secret, auth_method
+
+
 def start_oauth_flow(
     provider: str,
     mcp_url: str,
@@ -3134,6 +3929,8 @@ def start_oauth_flow(
     timeout: float = 15.0,
     ssl_context: ssl.SSLContext | None = None,
     clock: Callable[[], float] = time.time,
+    registered_client: OAuthTokenRecord | None = None,
+    extra_scope: str | None = None,
 ) -> tuple[str, PendingOAuthFlow]:
     """Run OAuth 2.1 metadata discovery + optional RFC 7591 DCR and build a PKCE S256 auth URL.
 
@@ -3147,10 +3944,18 @@ def start_oauth_flow(
         ssl_context=ssl_context,
     )
 
+    # V10 (U1): a stored client is reused only if its record was issued for this same provider URL,
+    # whoever passes it in (CLI `login_provider` loads it by name alone).
+    if registered_client is not None and not record_bound_to_mcp_url(registered_client, discovery.mcp_url):
+        registered_client = None
+    reuse = _reusable_registered_client(registered_client, discovery.server) if not client_id else None
     if client_id:
         resolved_client_id = client_id
         resolved_client_secret = client_secret
         auth_method = _select_configured_auth_method(resolved_client_secret, discovery.server)
+    elif reuse is not None:
+        # U20 (C10): sign in again with the client registered at the last login instead of a new one.
+        resolved_client_id, resolved_client_secret, auth_method = reuse
     else:
         if not discovery.server.registration_endpoint:
             raise OAuthError(
@@ -3175,6 +3980,7 @@ def start_oauth_flow(
         code_challenge=code_challenge,
         state=flow_state,
         scope=scope,
+        extra_scope=extra_scope,
     )
 
     validated_rev_ep = _validate_revocation_endpoint_origin(
@@ -3220,6 +4026,7 @@ def complete_oauth_flow(
     timeout: float = 15.0,
     ssl_context: ssl.SSLContext | None = None,
     clock: Callable[[], float] = time.time,
+    min_generation: int = 0,
 ) -> OAuthTokenRecord:
     """Exchange `code` + PKCE `code_verifier` for a token record and optionally persist it."""
     cleaned_code = code.strip() if isinstance(code, str) else ""
@@ -3258,6 +4065,15 @@ def complete_oauth_flow(
         ssl_context=ssl_context,
         clock=clock,
     )
+    # U9: a new login supersedes whatever is stored (and any copy the caller holds): stored generation + 1.
+    new_gen = max(0, int(min_generation))
+    if store is not None:
+        with contextlib.suppress(Exception):
+            prior = store.load(account or flow.provider)
+            if prior is not None:
+                new_gen = max(new_gen, prior.generation + 1)
+    if new_gen != record.generation:
+        record = replace(record, generation=new_gen)
     if store is not None:
         try:
             store.save(account or flow.provider, record)
@@ -3423,7 +4239,8 @@ def revoke_oauth_token(
         }
 
     deadline = time.monotonic() + float(total_timeout_s)
-    raw_rev_ep = _opt_str(revocation_endpoint) or _opt_str(record.revocation_endpoint)
+    # U20: the record's own endpoint (validated at its login) wins over a provider-level fallback.
+    raw_rev_ep = _opt_str(record.revocation_endpoint) or _opt_str(revocation_endpoint)
     if not raw_rev_ep:
         return {
             "attempted": False,
@@ -3586,12 +4403,21 @@ def login_provider(
     login_timeout: float = 180.0,
     ssl_context: ssl.SSLContext | None = None,
     clock: Callable[[], float] = time.time,
+    extra_scope: str | None = None,
+    persist: bool = True,
 ) -> OAuthTokenRecord:
-    """Run full interactive OAuth 2.1 + PKCE + DCR login and persist tokens for `provider`."""
+    """Run full interactive OAuth 2.1 + PKCE + DCR login and persist tokens for `provider`.
+
+    V2: `persist=False` returns the record unsaved, for a caller that saves it under the account lock.
+    """
     if not math.isfinite(login_timeout) or login_timeout <= 0:
         raise OAuthError("OAuth login timeout must be > 0")
 
     state = secrets.token_urlsafe(32)
+    registered: OAuthTokenRecord | None = None
+    if not client_id:
+        with contextlib.suppress(Exception):
+            registered = store.load(provider)
     with LoopbackCallbackServer(
         callback_host,
         callback_port,
@@ -3615,6 +4441,8 @@ def login_provider(
             timeout=timeout,
             ssl_context=ssl_context,
             clock=clock,
+            registered_client=registered,
+            extra_scope=extra_scope,
         )
 
         if url_callback is not None:
@@ -3651,7 +4479,7 @@ def login_provider(
         auth_code,
         iss=cb_params.get("iss"),
         allow_missing_iss=allow_missing_iss,
-        store=store,
+        store=store if persist else None,
         account=provider,
         timeout=timeout,
         ssl_context=ssl_context,
