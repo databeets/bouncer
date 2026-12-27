@@ -491,6 +491,9 @@ class OAuthTokenRecord:
     auth_scheme: str = "Bearer"
     revocation_endpoint: str | None = None
     generation: int = 0
+    # The redirect URI `client_id` was last used with at the authorization server (for a client made by
+    # dynamic registration: the one it was registered for). None in records written before v0.1.3.
+    redirect_uri: str | None = None
 
     def __repr__(self) -> str:
         return (
@@ -539,6 +542,7 @@ class OAuthTokenRecord:
             "auth_scheme": self.auth_scheme,
             "revocation_endpoint": self.revocation_endpoint,
             "generation": self.generation,
+            "redirect_uri": self.redirect_uri,
         }
 
     @classmethod
@@ -569,6 +573,7 @@ class OAuthTokenRecord:
             auth_scheme=auth_scheme,
             revocation_endpoint=_opt_str(data.get("revocation_endpoint")),
             generation=_opt_nonneg_int(data.get("generation"), "generation", default=0),
+            redirect_uri=_opt_str(data.get("redirect_uri")),
         )
 
     def safe_status_dict(self, now: float | None = None) -> dict[str, Any]:
@@ -3893,17 +3898,26 @@ def exchange_code(
         auth_scheme=auth_scheme,
         revocation_endpoint=validated_rev_ep,
         generation=0,
+        redirect_uri=redirect_uri,
     )
 
 
 def _reusable_registered_client(
-    record: OAuthTokenRecord | None, server: OAuthServerMetadata
+    record: OAuthTokenRecord | None, server: OAuthServerMetadata, redirect_uri: str
 ) -> tuple[str, str | None, str] | None:
     """U20 (C10): `(client_id, client_secret, auth_method)` of the client a stored record was issued to,
-    if it was registered at this same authorization server (same issuer and token endpoint)."""
+    if it was registered at this same authorization server (same issuer and token endpoint).
+
+    A client is registered for one redirect URI, and authorization servers refuse any other. So when the
+    server offers dynamic registration, the stored client is reused only for the redirect URI it is known
+    to have been used with; a record without one (written before v0.1.3) or with another one (a CLI login
+    on its own port, then a Web UI sign-in) gets a new registration instead. Without dynamic registration
+    there is no other client to fall back on, so the stored one is still tried."""
     if record is None or not record.client_id or not record.issuer or not record.token_endpoint:
         return None
     if record.issuer != server.issuer or record.token_endpoint != server.token_endpoint:
+        return None
+    if server.registration_endpoint and record.redirect_uri != redirect_uri:
         return None
     auth_method = record.token_endpoint_auth_method or (
         "client_secret_post" if record.client_secret is not None else "none"
@@ -3948,7 +3962,11 @@ def start_oauth_flow(
     # whoever passes it in (CLI `login_provider` loads it by name alone).
     if registered_client is not None and not record_bound_to_mcp_url(registered_client, discovery.mcp_url):
         registered_client = None
-    reuse = _reusable_registered_client(registered_client, discovery.server) if not client_id else None
+    reuse = (
+        _reusable_registered_client(registered_client, discovery.server, redirect_uri)
+        if not client_id
+        else None
+    )
     if client_id:
         resolved_client_id = client_id
         resolved_client_secret = client_secret

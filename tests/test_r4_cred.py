@@ -10,6 +10,7 @@ import json
 import os
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -1157,18 +1158,28 @@ class U20OAuthLeftoverTests(_CredTestBase):
             cb = f"{q['redirect_uri']}?code=CODE_FAKE&state={q['state']}&iss={fas.B}"
             threading.Thread(target=lambda: urllib.request.urlopen(cb, timeout=10).read(), daemon=True).start()
 
-        def do_login() -> OAuthTokenRecord:
-            return login_provider("p", f"{fas.B}/mcp", store=st, browser_opener=opener, timeout=10, login_timeout=20)
+        def free_port() -> int:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", 0))
+                return int(s.getsockname()[1])
 
-        r1 = do_login()
-        r2 = do_login()
+        def do_login(port: int) -> OAuthTokenRecord:
+            return login_provider("p", f"{fas.B}/mcp", store=st, browser_opener=opener, timeout=10,
+                                  login_timeout=20, callback_port=port)
+
+        # The client is reused only on the redirect URI it was registered for (v0.1.3): same callback port.
+        port = free_port()
+        r1 = do_login(port)
+        r2 = do_login(port)
         self.assertEqual(fas.registrations, 1)
         self.assertEqual(r1.client_id, r2.client_id)
+        self.assertEqual(r2.redirect_uri, f"http://127.0.0.1:{port}/callback")
         # A stored client of another authorization server is never reused.
         other = self.fake_as()
         st.save("p", OAuthTokenRecord(mcp_url=f"{fas.B}/mcp", access_token="AT_FAKE_X", client_id="foreign-client",
-                                      issuer=other.B, token_endpoint=f"{other.B}/token"))
-        r3 = do_login()
+                                      issuer=other.B, token_endpoint=f"{other.B}/token",
+                                      redirect_uri=r2.redirect_uri))
+        r3 = do_login(port)
         self.assertEqual(fas.registrations, 2)
         self.assertNotEqual(r3.client_id, "foreign-client")
 

@@ -634,15 +634,16 @@ class V10BindingRouteTests(_Base):
         up = self.up(mcp_paths=("/mcp", "/mcp-other"), prm=_root_prm(lambda b: b))
         _mock_login(self.core([self.pcfg("oa", f"{up.B}/mcp")]), "oa", up)
         rec = self.store.load("oa")
-        assert rec is not None and rec.client_id
+        assert rec is not None and rec.client_id and rec.redirect_uri
         self.assertEqual(up.registrations, 1)
-        # Same authorization server, same name, another MCP URL (what CLI `login_provider` passes in).
-        _, flow = start_oauth_flow("oa", f"{up.B}/mcp-other", redirect_uri="http://127.0.0.1:1/cb",
+        # Same authorization server, same name, same redirect URI, another MCP URL (what CLI
+        # `login_provider` passes in).
+        _, flow = start_oauth_flow("oa", f"{up.B}/mcp-other", redirect_uri=rec.redirect_uri,
                                    registered_client=rec, timeout=10)
         self.assertNotEqual(flow.client_id, rec.client_id)
         self.assertEqual(up.registrations, 2)
-        # Same URL: still reused (U20 kept).
-        _, flow2 = start_oauth_flow("oa", f"{up.B}/mcp", redirect_uri="http://127.0.0.1:1/cb",
+        # Same URL and redirect URI: still reused (U20 kept).
+        _, flow2 = start_oauth_flow("oa", f"{up.B}/mcp", redirect_uri=rec.redirect_uri,
                                     registered_client=rec, timeout=10)
         self.assertEqual(flow2.client_id, rec.client_id)
         self.assertEqual(up.registrations, 2)

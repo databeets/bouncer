@@ -1784,14 +1784,16 @@ class BouncerCore:
                 safe_key = validate_stdio_secret_env_name(env_name, label="secret_env key")
             except ValueError:
                 continue
+            # A stored token record first (`bouncer auth set`, an OAuth login): the Keychain store returns
+            # a record's whole JSON text from `load_raw_secret`, which must never reach the child.
             val: str | None = None
-            with contextlib.suppress(OAuthStoreError, OSError):
-                val = store.load_raw_secret(acct)
+            with contextlib.suppress(OAuthStoreError, OSError, ValueError, TypeError):
+                rec = store.load(acct)
+                if rec is not None and rec.access_token:
+                    val = rec.access_token
             if not val:
                 with contextlib.suppress(OAuthStoreError, OSError):
-                    rec = store.load(acct)
-                    if rec is not None and rec.access_token:
-                        val = rec.access_token
+                    val = store.load_raw_secret(acct)
             if val:
                 resolved[safe_key] = val
         return resolved
